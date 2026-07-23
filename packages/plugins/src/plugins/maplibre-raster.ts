@@ -1,4 +1,4 @@
-import { useAppStore } from "@geolibre/core";
+import { styleValue, useAppStore } from "@geolibre/core";
 import type { Layer } from "@deck.gl/core";
 import type {
   RasterControl,
@@ -26,10 +26,7 @@ import {
   disposeAllRasterClassification,
   disposeRasterClassification,
 } from "./raster-symbology-texture";
-import {
-  disposeAllPaletteLegends,
-  disposePaletteLegend,
-} from "./raster-palette";
+import { disposeAllPaletteLegends, disposePaletteLegend } from "./raster-palette";
 
 const rasterControlPosition: GeoLibreMapControlPosition = "top-left";
 const RASTER_PANEL_CLASS = "geolibre-raster-panel";
@@ -74,10 +71,19 @@ const SAMPLE_RASTER_DATASETS: RasterSampleDataset[] = [
     url: "https://data.source.coop/giswqs/opengeos/naip_water_train.vrt",
     attribution: "USDA Farm Service Agency (FSA)",
   },
+  {
+    // A STAC FeatureCollection of 2023 North Dakota NAIP scenes, whose assets
+    // resolve to COGs on Azure blob storage: exercises maplibre-gl-raster's
+    // STAC mosaic support (v0.12.0+), which stitches the scenes at read time
+    // rather than requiring a prebuilt VRT or MosaicJSON.
+    label: "NAIP STAC mosaic (North Dakota)",
+    url: "https://data.source.coop/giswqs/opengeos/naip_nd_2023_stac.json",
+    attribution: "USDA Farm Service Agency (FSA)",
+  },
 ];
 
 // This type mirrors undocumented private members of RasterControl from
-// maplibre-gl-raster (re-verified against v0.11.1). All access is optional (?.)
+// maplibre-gl-raster (re-verified against v0.12.0). All access is optional (?.)
 // so a rename in a future release degrades to a no-op rather than a crash --
 // re-verify these names AND the .mlr-control-close selector in
 // wireRasterCloseButton when bumping the dependency.
@@ -97,17 +103,12 @@ type OverlayLike = {
 type MapControlHost = {
   addControl: (control: unknown) => void;
 };
-type MapboxOverlayConstructor = new (
-  props: Record<string, unknown>,
-) => OverlayLike;
+type MapboxOverlayConstructor = new (props: Record<string, unknown>) => OverlayLike;
 type RasterLayerManagerInternals = {
   /** The currently selected raster id (read to restore it after inspect). */
   selectedId?: string | null;
   _deps?: {
-    createOverlay?: (
-      map: MapControlHost,
-      options: OverlayFactoryOptions,
-    ) => OverlayLike;
+    createOverlay?: (map: MapControlHost, options: OverlayFactoryOptions) => OverlayLike;
     removeOverlay?: (map: MapControlHost, overlay: OverlayLike) => void;
     loadGeoTIFF?: (url: string) => Promise<unknown>;
     geolibreTransparentOverlayPatched?: boolean;
@@ -168,9 +169,7 @@ export interface NonTiledRasterRequest {
   dismiss: () => void;
 }
 
-type NonTiledRasterHandler = (
-  request: NonTiledRasterRequest,
-) => void | Promise<void>;
+type NonTiledRasterHandler = (request: NonTiledRasterRequest) => void | Promise<void>;
 
 let nonTiledRasterHandler: NonTiledRasterHandler | null = null;
 // Layer ids currently being handled, so a repeated 'error' event for the same
@@ -193,14 +192,12 @@ const NON_TILED_FETCH_TIMEOUT_MS = 60_000;
  *
  * @param handler - The handler, or `null` to unregister.
  */
-export function setNonTiledRasterHandler(
-  handler: NonTiledRasterHandler | null,
-): void {
+export function setNonTiledRasterHandler(handler: NonTiledRasterHandler | null): void {
   nonTiledRasterHandler = handler;
 }
 
 /** Whether a raster load error is the upstream "striped, not tiled" failure.
- * maplibre-gl-raster (re-verified against v0.11.1) rejects non-tiled GeoTIFFs with a message
+ * maplibre-gl-raster (re-verified against v0.12.0) rejects non-tiled GeoTIFFs with a message
  * containing "not tiled"; this is the only signal it exposes, so the match is
  * coupled to that wording. Re-verify it (and broaden if needed) when bumping the
  * dependency -- a reworded message degrades to the plain error, not a crash. */
@@ -235,10 +232,7 @@ export function openRasterLayerPanel(app: GeoLibreAppAPI): void {
         wireRasterCloseButton(control);
         applyRasterPanelClass(control);
       } catch (error) {
-        console.error(
-          "[GeoLibre] Failed to open the raster layer panel",
-          error,
-        );
+        console.error("[GeoLibre] Failed to open the raster layer panel", error);
       }
     }, 0);
   })().catch((error) => {
@@ -288,10 +282,7 @@ export async function addRasterToMap(
  * @param layerId - The store/raster layer id.
  * @param beforeId - The MapLibre style layer id to draw beneath, or undefined.
  */
-export function applyRasterLayerOrder(
-  layerId: string,
-  beforeId: string | undefined,
-): void {
+export function applyRasterLayerOrder(layerId: string, beforeId: string | undefined): void {
   rasterControl?.setRasterBeforeId(layerId, beforeId ?? null);
 }
 
@@ -330,8 +321,7 @@ let rasterInspectPriorSelection: string | null = null;
  */
 export function setRasterPixelInspect(layerId: string, enabled: boolean): void {
   if (!rasterControl) return;
-  const manager = (rasterControl as unknown as RasterControlInternals)
-    ._layerManager;
+  const manager = (rasterControl as unknown as RasterControlInternals)._layerManager;
   if (enabled) {
     rasterInspectPriorSelection = manager?.selectedId ?? null;
     rasterControl.selectRaster(layerId);
@@ -356,9 +346,7 @@ export function setRasterPixelInspect(layerId: string, enabled: boolean): void {
  * @param app - The GeoLibre app API.
  */
 export function restoreRasterLayers(app: GeoLibreAppAPI): void {
-  const hasRasterLayers = useAppStore
-    .getState()
-    .layers.some(isRasterControlStoreLayer);
+  const hasRasterLayers = useAppStore.getState().layers.some(isRasterControlStoreLayer);
   if (!hasRasterLayers && !rasterControl) return;
 
   void (async () => {
@@ -375,9 +363,7 @@ export function restoreRasterLayers(app: GeoLibreAppAPI): void {
     );
 
     const pending: Promise<unknown>[] = [];
-    const panelCollapsed = rasterPanelCollapsedFromLayers(
-      useAppStore.getState().layers,
-    );
+    const panelCollapsed = rasterPanelCollapsedFromLayers(useAppStore.getState().layers);
     // The suspension covers the synchronous events fired inside this block:
     // removeRaster's rasterremove, and the rasteradd each addRaster emits
     // before it awaits the GeoTIFF header (without it, the first rasteradd
@@ -402,9 +388,7 @@ export function restoreRasterLayers(app: GeoLibreAppAPI): void {
         if (control.getRaster(layer.id)) continue;
 
         const url =
-          typeof layer.source.url === "string" && layer.source.url
-            ? layer.source.url
-            : undefined;
+          typeof layer.source.url === "string" && layer.source.url ? layer.source.url : undefined;
         if (!url) {
           // Console-only on purpose for this first pass: the plugin layer has
           // no toast/notification API today. Surface this through an in-app
@@ -427,14 +411,16 @@ export function restoreRasterLayers(app: GeoLibreAppAPI): void {
                 ...savedRasterState(layer),
                 opacity: layer.opacity,
                 visible: layer.visible,
+                // The zoom range lives on layer.style (the shared Style-panel
+                // control), not in metadata.rasterState, so it is replayed here
+                // to survive a project reload / map reinitialisation.
+                minZoom: styleValue(layer.style, "minZoom"),
+                maxZoom: styleValue(layer.style, "maxZoom"),
               },
               zoomTo: false,
             })
             .catch((error) => {
-              console.error(
-                `[GeoLibre] Failed to restore raster layer "${layer.name}"`,
-                error,
-              );
+              console.error(`[GeoLibre] Failed to restore raster layer "${layer.name}"`, error);
             }),
         );
       }
@@ -464,9 +450,7 @@ export function restoreRasterLayers(app: GeoLibreAppAPI): void {
   });
 }
 
-async function ensureRasterControl(
-  app: GeoLibreAppAPI,
-): Promise<RasterControl | null> {
+async function ensureRasterControl(app: GeoLibreAppAPI): Promise<RasterControl | null> {
   const RasterControlClass = await getRasterControlClass();
 
   rasterControl ??= createRasterControl(RasterControlClass);
@@ -522,9 +506,7 @@ function getMapboxOverlayClass(): Promise<MapboxOverlayConstructor> {
   return mapboxOverlayClassPromise;
 }
 
-function createRasterControl(
-  RasterControlClass: RasterControlConstructor,
-): RasterControl {
+function createRasterControl(RasterControlClass: RasterControlConstructor): RasterControl {
   rasterControlInterleaved = !isTauriRuntime();
   const control = new RasterControlClass({
     className: "geolibre-raster-control",
@@ -609,9 +591,7 @@ function createRasterControl(
                 : undefined,
             );
             if (!response.ok) {
-              throw new Error(
-                `Failed to read raster bytes: ${response.status}`,
-              );
+              throw new Error(`Failed to read raster bytes: ${response.status}`);
             }
             return new Uint8Array(await response.arrayBuffer());
           },
@@ -622,14 +602,12 @@ function createRasterControl(
           },
         }),
       )
-      .catch((error: unknown) =>
-        console.error("[GeoLibre] Non-tiled raster handler failed", error),
-      )
+      .catch((error: unknown) => console.error("[GeoLibre] Non-tiled raster handler failed", error))
       .finally(() => nonTiledInFlight.delete(layerId));
   });
   // syncRasterLayersToStore re-reads getState().collapsed when these fire.
   // Safe: expand()/collapse() delegate to toggle(), which flips
-  // _state.collapsed BEFORE emitting the event (re-verified against v0.11.1) --
+  // _state.collapsed BEFORE emitting the event (re-verified against v0.12.0) --
   // re-verify that ordering when bumping the dependency.
   const panelStateSyncHandler: RasterControlEventHandler = () =>
     syncRasterLayersToStoreForRuntime(control);
@@ -647,9 +625,7 @@ function syncRasterLayersToStoreForRuntime(control: RasterControl): void {
   });
 }
 
-async function patchTauriRasterOverlayFactory(
-  control: RasterControl,
-): Promise<void> {
+async function patchTauriRasterOverlayFactory(control: RasterControl): Promise<void> {
   if (!isTauriRuntime()) return;
 
   const manager = (control as unknown as RasterControlInternals)._layerManager;
@@ -682,8 +658,7 @@ async function patchTauriRasterOverlayFactory(
 
   if (deps.loadGeoTIFF && !deps.geolibreTauriNodataPatched) {
     const loadGeoTIFF = deps.loadGeoTIFF;
-    deps.loadGeoTIFF = async (url) =>
-      patchGeoTiffNumericNodata(await loadGeoTIFF(url));
+    deps.loadGeoTIFF = async (url) => patchGeoTiffNumericNodata(await loadGeoTIFF(url));
     deps.geolibreTauriNodataPatched = true;
   }
 }
@@ -706,10 +681,7 @@ async function patchTauriRasterOverlayFactory(
  * @param app - The host application API (drives the shared overlay).
  * @param control - The mounted maplibre-gl-raster control.
  */
-function patchWebRasterOverlayFactory(
-  app: GeoLibreAppAPI,
-  control: RasterControl,
-): void {
+function patchWebRasterOverlayFactory(app: GeoLibreAppAPI, control: RasterControl): void {
   if (isTauriRuntime()) return;
 
   const manager = (control as unknown as RasterControlInternals)._layerManager;
@@ -731,7 +703,7 @@ function patchWebRasterOverlayFactory(
     };
   };
 
-  // maplibre-gl-raster (re-verified against v0.11.1) calls `_deps.removeOverlay(this._map, this._overlay)`
+  // maplibre-gl-raster (re-verified against v0.12.0) calls `_deps.removeOverlay(this._map, this._overlay)`
   // from its LayerManager teardown (after the last raster is removed / the
   // control is destroyed); re-verify this hook exists when bumping the
   // dependency. Even if a future version stopped calling it, the control still
@@ -844,10 +816,7 @@ function hideRasterControl(control: RasterControl): void {
   if (container) container.style.display = "none";
 }
 
-function applyRestoredRasterPanelState(
-  control: RasterControl,
-  panelCollapsed: boolean,
-): void {
+function applyRestoredRasterPanelState(control: RasterControl, panelCollapsed: boolean): void {
   // A restore queued by an earlier project load must not fire after this
   // one has applied a different panel state to the same control.
   if (restorePanelExpandTimeout !== null) {
@@ -884,8 +853,7 @@ function rasterPanelCollapsedFromLayers(
 ): boolean {
   const panelCollapsed = layers.find(
     (layer) =>
-      isRasterControlStoreLayer(layer) &&
-      typeof layer.metadata.panelCollapsed === "boolean",
+      isRasterControlStoreLayer(layer) && typeof layer.metadata.panelCollapsed === "boolean",
   )?.metadata.panelCollapsed;
   // Older projects did not persist this UI state. Keep them collapsed so
   // loading a raster project does not unexpectedly open the Add Data panel.

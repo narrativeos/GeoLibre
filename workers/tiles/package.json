@@ -2,17 +2,17 @@
   "name": "geolibre-tiles-worker",
   "version": "0.0.0",
   "private": true,
-  "dependencies": {
-    "upng-js": "^2.1.0"
-  },
-  "devDependencies": {
-    "@cloudflare/workers-types": "^5.20260714.1",
-    "@types/upng-js": "^2.1.5",
-    "wrangler": "^4.110.0"
-  },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "upng-js": "^2.1.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20260721.1",
+    "@types/upng-js": "^2.1.5",
+    "wrangler": "^4.112.0"
   }
 }

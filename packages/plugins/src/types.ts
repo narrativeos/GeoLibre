@@ -2,11 +2,7 @@ import type { GeoLibreLayer, LayerStyle } from "@geolibre/core";
 import type { FeatureCollection } from "geojson";
 import type { IControl, Map as MapLibreMap } from "maplibre-gl";
 
-export type GeoLibreMapControlPosition =
-  | "top-left"
-  | "top-right"
-  | "bottom-left"
-  | "bottom-right";
+export type GeoLibreMapControlPosition = "top-left" | "top-right" | "bottom-left" | "bottom-right";
 
 export type GeoLibreBuiltInMapControl =
   | "navigation"
@@ -188,11 +184,7 @@ export interface GeoLibrePickedVectorFile {
 
 export interface GeoLibreAppAPI {
   setBasemap: (styleUrl: string) => void;
-  addGeoJsonLayer: (
-    name: string,
-    data: FeatureCollection,
-    sourcePath?: string,
-  ) => string;
+  addGeoJsonLayer: (name: string, data: FeatureCollection, sourcePath?: string) => string;
   /**
    * Add a native XYZ raster tile layer from a tile URL template (with
    * `{x}`/`{y}`/`{z}` placeholders) and return its layer id. Unlike calling
@@ -202,11 +194,7 @@ export interface GeoLibreAppAPI {
    * for forward-compatibility with host variants, so call it with optional
    * chaining.
    */
-  addTileLayer?: (
-    name: string,
-    url: string,
-    options?: GeoLibreTileLayerOptions,
-  ) => string;
+  addTileLayer?: (name: string, url: string, options?: GeoLibreTileLayerOptions) => string;
   /**
    * Add a native WMTS raster tile layer from a WMTS tile URL template and return
    * its layer id. Behaves like {@link addTileLayer} (the layer is a first-class
@@ -214,11 +202,7 @@ export interface GeoLibreAppAPI {
    * layers labelled distinctly. Typed optional for forward-compatibility, so
    * call it with optional chaining.
    */
-  addWmtsLayer?: (
-    name: string,
-    url: string,
-    options?: GeoLibreTileLayerOptions,
-  ) => string;
+  addWmtsLayer?: (name: string, url: string, options?: GeoLibreTileLayerOptions) => string;
   /**
    * Add a native WMS raster layer and return its layer id. The host builds the
    * GetMap tile URL from {@link GeoLibreWmsLayerOptions.url} and
@@ -238,11 +222,7 @@ export interface GeoLibreAppAPI {
    * rejects if the COG cannot be loaded. Typed optional for
    * forward-compatibility, so call it with optional chaining.
    */
-  addCogLayer?: (
-    name: string,
-    url: string,
-    options?: GeoLibreCogLayerOptions,
-  ) => Promise<string>;
+  addCogLayer?: (name: string, url: string, options?: GeoLibreCogLayerOptions) => Promise<string>;
   getActiveBasemap: () => string;
   onBasemapChange: (callback: (styleUrl: string) => void) => () => void;
   fetchArrayBuffer?: (url: string) => Promise<ArrayBuffer>;
@@ -258,12 +238,17 @@ export interface GeoLibreAppAPI {
    * boundary: the resolved URL grants no access a plugin does not already have,
    * since any plugin can fetch any same-origin URL directly.
    */
-  resolvePluginAssetUrl?: (
-    pluginId: string,
-    relativePath: string,
-  ) => string | null;
+  resolvePluginAssetUrl?: (pluginId: string, relativePath: string) => string | null;
   fitBounds?: (bounds: [number, number, number, number]) => void;
   getMap?: () => MapLibreMap | null;
+  /**
+   * Open an http(s) URL in the system browser. Needed because the Tauri
+   * desktop webview ignores `window.open`/`target="_blank"` and would open the
+   * link inside the app instead; the host routes through the opener plugin
+   * there and falls back to `window.open` on the web build. Non-http(s) URLs
+   * are ignored. Plugins should call this rather than `window.open` directly.
+   */
+  openExternalUrl?: (url: string) => void;
   pickLocalDirectoryFiles?: () => Promise<File[] | null>;
   /**
    * Prompt the user (desktop only) to pick one or more vector files via the
@@ -285,9 +270,7 @@ export interface GeoLibreAppAPI {
    * Resolves to null off the desktop host, or when the file can no longer be
    * read (moved or deleted).
    */
-  readLocalVectorFile?: (
-    path: string,
-  ) => Promise<{
+  readLocalVectorFile?: (path: string) => Promise<{
     file: File;
     companionFiles: File[];
     nativeData?: FeatureCollection;
@@ -299,11 +282,7 @@ export interface GeoLibreAppAPI {
    * Pass `options` to control the file-type label/extensions (defaults to
    * GeoJSON).
    */
-  exportTextFile?: (
-    filename: string,
-    content: string,
-    options?: GeoLibreFileDialogOptions,
-  ) => void;
+  exportTextFile?: (filename: string, content: string, options?: GeoLibreFileDialogOptions) => void;
   /**
    * Prompt the user to pick a text file and return its contents (a native open
    * dialog under Tauri, a file input on the web). Resolves to null when the
@@ -314,25 +293,13 @@ export interface GeoLibreAppAPI {
    * user dismisses the dialog without choosing a file. Under Tauri (the
    * primary desktop target) cancel resolves to null as expected.
    */
-  importTextFile?: (
-    options?: GeoLibreFileDialogOptions,
-  ) => Promise<string | null>;
-  registerExternalNativeLayer?: (
-    layer: GeoLibreExternalNativeLayerRegistration,
-  ) => void;
+  importTextFile?: (options?: GeoLibreFileDialogOptions) => Promise<string | null>;
+  registerExternalNativeLayer?: (layer: GeoLibreExternalNativeLayerRegistration) => void;
   unregisterExternalNativeLayer?: (id: string) => void;
-  addMapControl: (
-    control: IControl,
-    position?: GeoLibreMapControlPosition,
-  ) => boolean;
+  addMapControl: (control: IControl, position?: GeoLibreMapControlPosition) => boolean;
   removeMapControl: (control: IControl) => void;
-  setBuiltInMapControlVisible: (
-    control: GeoLibreBuiltInMapControl,
-    visible: boolean,
-  ) => boolean;
-  getBuiltInMapControlPosition: (
-    control: GeoLibreBuiltInMapControl,
-  ) => GeoLibreMapControlPosition;
+  setBuiltInMapControlVisible: (control: GeoLibreBuiltInMapControl, visible: boolean) => boolean;
+  getBuiltInMapControlPosition: (control: GeoLibreBuiltInMapControl) => GeoLibreMapControlPosition;
   setBuiltInMapControlPosition: (
     control: GeoLibreBuiltInMapControl,
     position: GeoLibreMapControlPosition,
@@ -437,9 +404,7 @@ export interface GeoLibreAppAPI {
    * {@link openFloatingPanel} is called. Unlike a right panel, several floating
    * panels can be open at once and they do not shrink the map.
    */
-  registerFloatingPanel?: (
-    panel: GeoLibreFloatingPanelRegistration,
-  ) => () => void;
+  registerFloatingPanel?: (panel: GeoLibreFloatingPanelRegistration) => () => void;
   /** Remove a registered floating panel (closing it if open). */
   unregisterFloatingPanel?: (id: string) => void;
   /** Open a floating panel (or bring an already-open one to the front). */
@@ -683,10 +648,7 @@ export interface GeoLibrePlugin {
    * invoked. A handler that throws is not counted as handled, so a later
    * dispatch for the same context retries it.
    */
-  handleUrlParameters?: (
-    app: GeoLibreAppAPI,
-    params: URLSearchParams,
-  ) => void | Promise<void>;
+  handleUrlParameters?: (app: GeoLibreAppAPI, params: URLSearchParams) => void | Promise<void>;
   getMapControlPosition?: () => GeoLibreMapControlPosition;
   setMapControlPosition?: (
     app: GeoLibreAppAPI,
@@ -694,6 +656,21 @@ export interface GeoLibrePlugin {
   ) => boolean | void;
   getProjectState?: () => unknown;
   applyProjectState?: (app: GeoLibreAppAPI, state: unknown) => boolean | void;
+  /**
+   * Set when the plugin persists its own panel open/collapsed state through
+   * getProjectState/applyProjectState.
+   *
+   * The project-restore pass collapses every control it adds so a loaded
+   * project does not bury the map under expanded panels (#952). That heuristic
+   * is right for panels which auto-expand on activation and carry no saved
+   * state, but wrong for a plugin whose collapsed state is part of the project:
+   * the blanket collapse overrides the user's saved `collapsed: false` and,
+   * because collapsing mutates the control's live state, a later re-save writes
+   * the collapsed state back into the project file. Declaring this opts out of
+   * the sweep — the restored config is then the only thing deciding whether the
+   * panel opens.
+   */
+  restoresPanelCollapseState?: boolean;
 }
 
 export interface GeoLibreExternalPluginManifest {

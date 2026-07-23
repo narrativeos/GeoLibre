@@ -1,11 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import maplibregl from "maplibre-gl";
-import {
-  DEFAULT_LAYER_STYLE,
-  type GeoLibreLayer,
-  type LayerStyle,
-} from "@geolibre/core";
+import { DEFAULT_LAYER_STYLE, type GeoLibreLayer, type LayerStyle } from "@geolibre/core";
 import { createMapController, MapController } from "../packages/map/src/map-controller";
 
 // Internal shape of MapController we reach into to inject a fake map. The
@@ -95,8 +91,7 @@ function makeFakeMap(initialBasemapLayers: string[] = ["basemap-bg"]): {
       sources.delete(id);
       calls.push({ method: "removeSource", args: [id] });
     },
-    getLayer: (id: string) =>
-      layers.has(id) ? { id, ...layers.get(id) } : undefined,
+    getLayer: (id: string) => (layers.has(id) ? { id, ...layers.get(id) } : undefined),
     addLayer: (spec: Record<string, unknown>, beforeId?: string) => {
       layers.set(spec.id as string, spec);
       insertBefore(spec.id as string, beforeId);
@@ -147,9 +142,7 @@ function makeFakeMap(initialBasemapLayers: string[] = ["basemap-bg"]): {
       // clearing here would starve every layer after the first.
       if (!opts?.layers) return pendingRenderedFeatures;
       return pendingRenderedFeatures.filter((feature) =>
-        opts.layers?.includes(
-          (feature as { layer?: { id?: string } }).layer?.id ?? "",
-        ),
+        opts.layers?.includes((feature as { layer?: { id?: string } }).layer?.id ?? ""),
       );
     },
     getCenter: () => ({ lng: -100, lat: 40 }),
@@ -313,9 +306,7 @@ describe("MapController.syncLayers reconciliation", () => {
 
     controller.syncLayers([pointLayer("a")]);
     const addSourceCalls = () =>
-      fake.calls.filter(
-        (c) => c.method === "addSource" && c.args[0] === srcId("a"),
-      ).length;
+      fake.calls.filter((c) => c.method === "addSource" && c.args[0] === srcId("a")).length;
     assert.equal(addSourceCalls(), 1);
 
     const moved = pointLayer("a");
@@ -343,15 +334,11 @@ describe("MapController.syncLayers reconciliation", () => {
     controller.syncLayers([pointLayer("a")]);
     assert.equal(fake.sources.get(srcId("a"))?.cluster, undefined);
 
-    controller.syncLayers([
-      pointLayer("a", {}, { pointRenderer: "cluster", clusterRadius: 40 }),
-    ]);
+    controller.syncLayers([pointLayer("a", {}, { pointRenderer: "cluster", clusterRadius: 40 })]);
 
     assert.equal(fake.sources.get(srcId("a"))?.cluster, true);
     assert.ok(
-      fake.calls.some(
-        (c) => c.method === "removeSource" && c.args[0] === srcId("a"),
-      ),
+      fake.calls.some((c) => c.method === "removeSource" && c.args[0] === srcId("a")),
       "clustered source recreated",
     );
   });
@@ -379,9 +366,8 @@ describe("MapController.syncLayers reconciliation", () => {
 
     controller.syncLayers([pointLayer("a")]);
     const paintCallCount = () =>
-      fake.calls.filter(
-        (c) => c.method === "setPaintProperty" && c.args[0] === circleId("a"),
-      ).length;
+      fake.calls.filter((c) => c.method === "setPaintProperty" && c.args[0] === circleId("a"))
+        .length;
     const before = paintCallCount();
 
     controller.syncLayers([pointLayer("a", {}, { fillColor: "#ff0000" })]);
@@ -645,10 +631,7 @@ describe("MapController built-in control positions", () => {
     const ok = controller.setBuiltInControlPosition("geolocate", "bottom-right");
 
     assert.equal(ok, true);
-    assert.equal(
-      controller.getBuiltInControlPosition("geolocate"),
-      "bottom-right",
-    );
+    assert.equal(controller.getBuiltInControlPosition("geolocate"), "bottom-right");
   });
 
   it("passes a control through to the map and reports success", () => {
@@ -738,11 +721,9 @@ describe("MapController geolocate permission-denied recovery", () => {
   const originalControl = maplibregl.GeolocateControl;
 
   function withStubbedControl(run: () => Promise<void>): Promise<void> {
-    (maplibregl as { GeolocateControl: unknown }).GeolocateControl =
-      FakeGeolocateControl;
+    (maplibregl as { GeolocateControl: unknown }).GeolocateControl = FakeGeolocateControl;
     return run().finally(() => {
-      (maplibregl as { GeolocateControl: unknown }).GeolocateControl =
-        originalControl;
+      (maplibregl as { GeolocateControl: unknown }).GeolocateControl = originalControl;
     });
   }
 
@@ -802,9 +783,7 @@ describe("MapController geolocate permission-denied recovery", () => {
 
   it("re-creates when the permission query rejects", () =>
     withStubbedControl(async () => {
-      const restore = stubNavigator(null, () =>
-        Promise.reject(new Error("not supported")),
-      );
+      const restore = stubNavigator(null, () => Promise.reject(new Error("not supported")));
       try {
         const { internal, firstControl } = controllerWithGeolocate();
         firstControl.handlers.error({ code: 1 });
@@ -883,9 +862,7 @@ interface LayerLabelWindow {
 // publishLayerDisplayNames is guarded on `window`, which `node --test` lacks,
 // so stub a minimal one for the duration of a test. Dispatched event types are
 // recorded so a test can assert the swipe panel's change event actually fires.
-function withStubbedLabelWindow(
-  run: (win: LayerLabelWindow, dispatched: string[]) => void,
-): void {
+function withStubbedLabelWindow(run: (win: LayerLabelWindow, dispatched: string[]) => void): void {
   const globals = globalThis as { window?: LayerLabelWindow };
   const original = globals.window;
   const dispatched: string[] = [];
@@ -995,10 +972,7 @@ describe("MapController story-map layer helpers", () => {
   it("keeps only http(s) tile templates and drops non-embeddable urls", () => {
     const { controller } = externalRasterSetup({
       type: "raster",
-      tiles: [
-        "https://tiles.example.com/{z}/{x}/{y}.png",
-        "geolibre://local/{z}/{x}/{y}.png",
-      ],
+      tiles: ["https://tiles.example.com/{z}/{x}/{y}.png", "geolibre://local/{z}/{x}/{y}.png"],
       tileSize: 256,
     });
     const spec = controller.getLayerRasterSource("pc-1");
@@ -1041,5 +1015,128 @@ describe("MapController story-map layer helpers", () => {
     const paint = fake.layers.get("pc-1")?.paint as Record<string, unknown>;
     assert.equal(paint["raster-opacity"], 0.4);
     assert.equal(paint["raster-opacity-transition"], undefined);
+  });
+});
+
+// A DOM stub just rich enough for TerrainControl.onAdd, which the fake map's
+// addControl invokes below so the control has a live map to enable terrain on.
+function makeTerrainDomStub(): { createElement: () => unknown } {
+  return {
+    createElement: () => {
+      const classes = new Set<string>();
+      return {
+        className: "",
+        type: "",
+        title: "",
+        setAttribute() {},
+        appendChild: (child: unknown) => child,
+        addEventListener() {},
+        remove() {},
+        classList: {
+          toggle: (name: string, force?: boolean) => {
+            const next = force ?? !classes.has(name);
+            if (next) classes.add(name);
+            else classes.delete(name);
+            return next;
+          },
+        },
+      };
+    },
+  };
+}
+
+describe("MapController terrain auto-enable", () => {
+  it("enables terrain when the Terrain control is turned on, without a click", () => {
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = makeTerrainDomStub();
+    try {
+      let terrain: maplibregl.TerrainSpecification | null = null;
+      const sources = new Set<string>();
+      const map = {
+        // addControl mirrors MapLibre: it runs the control's onAdd so the
+        // control captures the map and can toggle terrain.
+        addControl: (control: maplibregl.IControl) =>
+          control.onAdd(map as unknown as maplibregl.Map),
+        removeControl() {},
+        getSource: (id: string) => (sources.has(id) ? {} : undefined),
+        addSource: (id: string) => {
+          sources.add(id);
+        },
+        getTerrain: () => terrain,
+        setTerrain: (spec: maplibregl.TerrainSpecification | null) => {
+          terrain = spec;
+        },
+        setCenterClampedToGround() {},
+        on() {},
+        off() {},
+      };
+      const controller = createMapController();
+      const internal = controller as unknown as { map: unknown; styleReady: boolean };
+      internal.map = map;
+      internal.styleReady = true;
+
+      const ok = controller.setBuiltInControlVisible("terrain", true);
+
+      assert.equal(ok, true);
+      // Terrain is active immediately — the user never had to click the button.
+      assert.equal(terrain?.source, "geolibre-terrain-dem");
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  });
+
+  it("defers the enable while the style loads, then turns terrain on once ready", () => {
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = makeTerrainDomStub();
+    try {
+      let terrain: maplibregl.TerrainSpecification | null = null;
+      const sources = new Set<string>();
+      const map = {
+        addControl: (control: maplibregl.IControl) =>
+          control.onAdd(map as unknown as maplibregl.Map),
+        removeControl() {},
+        getSource: (id: string) => (sources.has(id) ? {} : undefined),
+        addSource: (id: string) => {
+          sources.add(id);
+        },
+        getTerrain: () => terrain,
+        setTerrain: (spec: maplibregl.TerrainSpecification | null) => {
+          terrain = spec;
+        },
+        setCenterClampedToGround() {},
+        on() {},
+        off() {},
+      };
+      const controller = createMapController();
+      const internal = controller as unknown as {
+        map: unknown;
+        styleReady: boolean;
+        terrainEnablePending: boolean;
+        addTerrainSource(): boolean;
+        autoEnableTerrain(): void;
+      };
+      internal.map = map;
+      // Style not ready: addTerrainSource no-ops, so there is no source yet for
+      // setTerrain to point at. Auto-enable must be deferred, not dropped.
+      internal.styleReady = false;
+
+      controller.setBuiltInControlVisible("terrain", true);
+
+      assert.equal(terrain, null);
+      assert.equal(internal.terrainEnablePending, true);
+
+      // Emulate handleStyleReady: the DEM source lands, and the deferred enable
+      // is reconciled so terrain turns on without the user re-toggling.
+      internal.styleReady = true;
+      internal.addTerrainSource();
+      if (internal.terrainEnablePending) internal.autoEnableTerrain();
+
+      assert.equal(terrain?.source, "geolibre-terrain-dem");
+      assert.equal(internal.terrainEnablePending, false);
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = prevDoc;
+    }
   });
 });

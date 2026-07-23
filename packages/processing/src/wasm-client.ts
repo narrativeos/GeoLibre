@@ -21,10 +21,7 @@ import type {
  * tool's target-CRS coordinates, which the GeoJSON writer would otherwise
  * reproject back to WGS84 for RFC 7946 compliance.
  */
-const VECTOR_OUTPUT_EXTENSION: Record<
-  Exclude<VectorOutputFormat, "geojson">,
-  string
-> = {
+const VECTOR_OUTPUT_EXTENSION: Record<Exclude<VectorOutputFormat, "geojson">, string> = {
   geoparquet: "parquet",
   flatgeobuf: "fgb",
   shapefile: "shp",
@@ -102,12 +99,12 @@ function loadToolsModule(): Promise<ToolsModule> {
   // Reset the memoized promise on failure (e.g. a transient network error) so
   // the next call retries instead of being stuck with a permanently rejected
   // promise for the rest of the session.
-  toolsModulePromise ??= (
-    import("geolibre-wasm/tools") as unknown as Promise<ToolsModule>
-  ).catch((error) => {
-    toolsModulePromise = null;
-    throw error;
-  });
+  toolsModulePromise ??= (import("geolibre-wasm/tools") as unknown as Promise<ToolsModule>).catch(
+    (error) => {
+      toolsModulePromise = null;
+      throw error;
+    },
+  );
   return toolsModulePromise;
 }
 
@@ -142,8 +139,7 @@ function manifestToWhiteboxTool(manifest: ToolManifest): WhiteboxTool {
     summary: manifest.summary,
     category: manifest.category,
     license_tier: manifest.license_tier,
-    source:
-      manifest.source?.toLowerCase() === "geolibre" ? "geolibre" : undefined,
+    source: manifest.source?.toLowerCase() === "geolibre" ? "geolibre" : undefined,
     params: (manifest.params ?? []).map((param) => {
       const mapped: WhiteboxToolParameter = {
         name: param.name,
@@ -190,7 +186,9 @@ export async function listWasmToolManifests(): Promise<WhiteboxTool[]> {
  *
  * Every catalog tool that the WASM binary also implements keeps its catalog
  * metadata but takes the manifest's parameters; the GeoLibre-authored tools that
- * never appear in the catalog are appended.
+ * never appear in the catalog are appended. A manifest that declares *no*
+ * parameters at all is treated as missing metadata rather than as a
+ * parameterless tool — see {@link mergeWasmToolManifests}.
  *
  * @param catalogTools - Tools from the Whitebox catalog snapshot.
  * @param wasmTools - Every WASM tool manifest ({@link listWasmToolManifests}).
@@ -243,15 +241,26 @@ function shouldPreferCatalogKind(
  * Reconcile one tool's WASM manifest params against the catalog's. The WASM
  * params win (names and set), but a same-named catalog param corrects a WASM
  * kind that mislabels a scalar as a dataset/bool (see {@link shouldPreferCatalogKind}).
+ *
+ * A manifest that declares **no** params is a metadata gap, not a parameterless
+ * tool, so the catalog's params are kept instead. geolibre-wasm ships 138 such
+ * manifests (`d8_pointer`, `fill_depressions`, `aspect`, `basins`, every
+ * Hydrology → Flow Routing tool, …) whose `params` array is empty while the
+ * binary still validates and requires them — running one with no arguments
+ * fails with `validation error: missing required parameter '…'` for all 138.
+ * Trusting the empty set rendered "This tool has no parameters." in the
+ * Processing dialog and left the tool impossible to run in local (WASM) mode.
+ * The sidecar path already restores catalog params the same way
+ * (`mergeCatalogParameterFallbacks` in ProcessingDialog), which is why the bug
+ * only ever showed with "Run locally (WASM)" on.
  */
 function reconcileToolParams(
   catalogParams: WhiteboxToolParameter[] | undefined,
   wasmParams: WhiteboxToolParameter[] | undefined,
 ): WhiteboxToolParameter[] {
-  const catalogByName = new Map(
-    (catalogParams ?? []).map((param) => [param.name, param] as const),
-  );
-  return (wasmParams ?? []).map((param) => {
+  if (!wasmParams?.length) return catalogParams ?? [];
+  const catalogByName = new Map((catalogParams ?? []).map((param) => [param.name, param] as const));
+  return wasmParams.map((param) => {
     const catalogParam = catalogByName.get(param.name);
     if (!catalogParam) return param;
     const catalogKind = paramKind(catalogParam);
@@ -273,22 +282,30 @@ export function mergeWasmToolManifests(
     // Consume the match so a WASM-only-appended tool (below) can never duplicate
     // a catalog tool's id.
     wasmById.delete(tool.id);
-    // The WASM binary is authoritative for the parameters (even an empty set)
-    // and for the tool's provenance; keep only the catalog's display metadata
-    // (name, category, …). Preserving `source` matters so a GeoLibre-authored
-    // tool that also has a catalog stub keeps its "geolibre" marker for the
-    // source filter. A same-named catalog param still corrects a WASM kind that
-    // mislabels a scalar expression as a dataset/bool (GeoLibre#1073).
+    // The WASM binary is authoritative for the parameters it declares, and for
+    // the tool's provenance; keep only the catalog's display metadata (name,
+    // category, …). A manifest that declares no params at all keeps the
+    // catalog's instead — see {@link reconcileToolParams}. Preserving `source`
+    // matters so a GeoLibre-authored tool that also has a catalog stub keeps its
+    // "geolibre" marker for the source filter. A same-named catalog param still
+    // corrects a WASM kind that mislabels a scalar expression as a dataset/bool
+    // (GeoLibre#1073).
     return {
       ...tool,
       params: reconcileToolParams(tool.params, wasm.params),
       source: wasm.source ?? tool.source,
     };
   });
-  const geolibreOnly = [...wasmById.values()].filter(
-    (tool) => tool.source === "geolibre",
-  );
-  return [...merged, ...geolibreOnly];
+  // Everything the WASM binary ships that the catalog snapshot does not list,
+  // whatever its provenance. This used to be filtered to `source === "geolibre"`
+  // on the assumption that only GeoLibre-authored tools were missing from the
+  // catalog, but the WASM also carries Whitebox-sourced tools the Whitebox Next
+  // Gen snapshot has never listed (buffer_vector, the variogram/cokriging tools,
+  // greater_than_or_equal_to, less_than_or_equal_to). Those are runnable — the
+  // WASM runner executes them — yet the filter dropped them, so the dialog
+  // listed fewer tools than the binary actually provides.
+  const wasmOnly = [...wasmById.values()];
+  return [...merged, ...wasmOnly];
 }
 
 function datasetParameterKind(dataKind: string, suffix: "in" | "out"): string {
@@ -304,9 +321,7 @@ function datasetParameterKind(dataKind: string, suffix: "in" | "out"): string {
 function paramKind(p: WhiteboxToolParameter): string {
   if (p.kind) return String(p.kind).toLowerCase();
   const schema =
-    p.schema && typeof p.schema === "object"
-      ? (p.schema as Record<string, unknown>)
-      : {};
+    p.schema && typeof p.schema === "object" ? (p.schema as Record<string, unknown>) : {};
   const dataset =
     schema.dataset && typeof schema.dataset === "object"
       ? (schema.dataset as Record<string, unknown>)
@@ -353,9 +368,7 @@ export function fileOutputTargetExtension(
  * @param param - The output parameter.
  * @returns `"csv" | "html" | "json"`, or `null` if no text format is implied.
  */
-export function outputTextFormatHint(
-  param: WhiteboxToolParameter,
-): string | null {
+export function outputTextFormatHint(param: WhiteboxToolParameter): string | null {
   const hint = `${param.name ?? ""} ${param.description ?? ""} ${param.type ?? ""}`;
   if (/\bcsv\b/i.test(hint)) return "csv";
   if (/\bhtml\b/i.test(hint)) return "html";
@@ -368,17 +381,15 @@ export function outputTextFormatHint(
     schema.dataset && typeof schema.dataset === "object"
       ? (schema.dataset as Record<string, unknown>)
       : {};
-  const dataKind = String(
-    param.data_kind ?? dataset.kind ?? param.type ?? "",
-  ).toLowerCase();
+  const dataKind = String(param.data_kind ?? dataset.kind ?? param.type ?? "").toLowerCase();
   return dataKind === "table" ? "csv" : null;
 }
 
 function isFeatureCollection(value: unknown): value is FeatureCollection {
   return Boolean(
     value &&
-      typeof value === "object" &&
-      (value as { type?: unknown }).type === "FeatureCollection",
+    typeof value === "object" &&
+    (value as { type?: unknown }).type === "FeatureCollection",
   );
 }
 
@@ -404,13 +415,7 @@ export function isTiff(b: Uint8Array): boolean {
 
 // LAS/LAZ magic: every LAS and LAZ file begins with the signature "LASF".
 function isLas(b: Uint8Array): boolean {
-  return (
-    b.length >= 4 &&
-    b[0] === 0x4c &&
-    b[1] === 0x41 &&
-    b[2] === 0x53 &&
-    b[3] === 0x46
-  );
+  return b.length >= 4 && b[0] === 0x4c && b[1] === 0x41 && b[2] === 0x53 && b[3] === 0x46;
 }
 
 function describeBytes(b: Uint8Array): string {
@@ -490,9 +495,7 @@ const SUBSET_OUTPUT_TOOL_IDS = new Set([
  * values are inline: a `FeatureCollection` for `vector_out`, or a `Uint8Array`
  * (Cloud Optimized GeoTIFF) for `raster_out` - never a server path.
  */
-export async function runWhiteboxToolWasm(
-  request: RunWhiteboxToolRequest,
-): Promise<WhiteboxJob> {
+export async function runWhiteboxToolWasm(request: RunWhiteboxToolRequest): Promise<WhiteboxJob> {
   const { runTool } = await loadToolsModule();
   const encoder = new TextEncoder();
   const input: Record<string, Uint8Array> = {};
@@ -525,19 +528,13 @@ export async function runWhiteboxToolWasm(
       const file = `${name}.geojson`;
       input[file] = encoder.encode(JSON.stringify(geojson));
       args.push(`--${name}=/work/${file}`);
-    } else if (
-      kind === "raster_in" ||
-      kind === "lidar_in" ||
-      kind === "file_in"
-    ) {
+    } else if (kind === "raster_in" || kind === "lidar_in" || kind === "file_in") {
       // Prefer bytes the caller resolved (the dialog fetches the layer's data);
       // otherwise try to fetch the parameter as a URL.
       const provided = request.parameters[name];
-      const hasValue =
-        typeof provided === "string" ? provided.length > 0 : provided != null;
+      const hasValue = typeof provided === "string" ? provided.length > 0 : provided != null;
       const bytes =
-        request.layer_inputs?.[name]?.bytes ??
-        (hasValue ? await fetchBytes(provided) : null);
+        request.layer_inputs?.[name]?.bytes ?? (hasValue ? await fetchBytes(provided) : null);
       if (!bytes) {
         // An optional data input the user left blank is simply omitted rather
         // than force-fetched: e.g. extract_cog_subset's `input` when a `url` is
@@ -559,8 +556,7 @@ export async function runWhiteboxToolWasm(
           `Input "${name}" is not a readable LAS/LAZ file in the browser (received ${describeBytes(bytes)}). Load a LAS/LAZ file, or use the sidecar.`,
         );
       }
-      const ext =
-        kind === "lidar_in" ? "las" : kind === "file_in" ? "dat" : "tif";
+      const ext = kind === "lidar_in" ? "las" : kind === "file_in" ? "dat" : "tif";
       const file = `${name}.${ext}`;
       input[file] = bytes;
       args.push(`--${name}=/work/${file}`);
@@ -590,9 +586,7 @@ export async function runWhiteboxToolWasm(
       // every such tool fail its own ".csv path" validation regardless of what
       // the user typed (see GeoLibre#1074).
       const ext =
-        kind === "file_out"
-          ? fileOutputTargetExtension(param, request.parameters[name])
-          : "tif";
+        kind === "file_out" ? fileOutputTargetExtension(param, request.parameters[name]) : "tif";
       const file = `${outputBaseName(request.tool_id, name)}.${ext}`;
       outputs.push({ name, file, kind: "bytes" });
       args.push(`--${name}=/work/${file}`);

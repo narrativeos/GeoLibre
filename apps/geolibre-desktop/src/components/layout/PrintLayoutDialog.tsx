@@ -1,11 +1,4 @@
-import {
-  useCallback,
-  useDeferredValue,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   DEFAULT_LEGEND_CONFIG,
@@ -13,7 +6,7 @@ import {
   useAppStore,
   VECTOR_COLOR_RAMPS,
 } from "@geolibre/core";
-import type { MapController } from "@geolibre/map";
+import { loadMarkerSvgImage, type MapController } from "@geolibre/map";
 import { GRATICULE_LABEL_LAYER_ID } from "@geolibre/plugins";
 import {
   Button,
@@ -51,12 +44,29 @@ import {
   drawLayout,
   PAPER_SIZES,
   resolvePageSize,
+  type BodyCorner,
   type CustomSize,
   type LayoutOptions,
   type Orientation,
   type PaperSizeId,
   type SizeUnit,
 } from "../../lib/print-layout";
+import {
+  buildChartBlock,
+  buildTableBlock,
+  DEFAULT_TABLE_COLUMNS,
+  DEFAULT_TABLE_ROWS,
+  layerRows,
+  MAX_TABLE_ROWS,
+  rowsWithinBounds,
+  type ChartBlockType,
+} from "../../lib/print-data-blocks";
+import {
+  categoricalColumns,
+  numericColumns,
+  type BarAggregation,
+  type ChartRow,
+} from "../../lib/attribute-charts";
 import {
   clearPrintExtent,
   drawPrintExtent,
@@ -91,6 +101,8 @@ import {
   parseAtlasFilter,
   stripAtlasTokens,
   substituteAtlasTokens,
+  type AtlasBounds,
+  type AtlasFeatureInfo,
   type AtlasPage,
   type AtlasTokenContext,
 } from "../../lib/print-atlas";
@@ -170,12 +182,8 @@ export function PrintLayoutDialog({
 
   const [title, setTitle] = useState("");
   const [subtitle, setSubtitle] = useState("");
-  const [titlePlacement, setTitlePlacement] = useState<"outside" | "inside">(
-    "outside",
-  );
-  const [titleAlign, setTitleAlign] = useState<"left" | "center" | "right">(
-    "center",
-  );
+  const [titlePlacement, setTitlePlacement] = useState<"outside" | "inside">("outside");
+  const [titleAlign, setTitleAlign] = useState<"left" | "center" | "right">("center");
   const [paperSize, setPaperSize] = useState<PaperSizeId>("a4");
   const [orientation, setOrientation] = useState<Orientation>("landscape");
   const [customWidth, setCustomWidth] = useState(1280);
@@ -192,9 +200,7 @@ export function PrintLayoutDialog({
   const [showDate, setShowDate] = useState(true);
   const [dateText, setDateText] = useState("");
   const [showAttribution, setShowAttribution] = useState(true);
-  const [pageMargin, setPageMargin] = useState<"normal" | "narrow" | "none">(
-    "normal",
-  );
+  const [pageMargin, setPageMargin] = useState<"normal" | "narrow" | "none">("normal");
   const [showPageBorder, setShowPageBorder] = useState(false);
   const [pageBorderColor, setPageBorderColor] = useState("#111827");
   const [pageBorderWidth, setPageBorderWidth] = useState(2);
@@ -219,9 +225,9 @@ export function PrintLayoutDialog({
   const [colorbarMin, setColorbarMin] = useState("0");
   const [colorbarMax, setColorbarMax] = useState("100");
   const [colorbarLabel, setColorbarLabel] = useState("");
-  const [colorbarOrientation, setColorbarOrientation] = useState<
-    "vertical" | "horizontal"
-  >("vertical");
+  const [colorbarOrientation, setColorbarOrientation] = useState<"vertical" | "horizontal">(
+    "vertical",
+  );
   // Bar length as a percentage of the body width/height.
   const [colorbarLength, setColorbarLength] = useState(34);
   // User-defined legend composed in the dialog (like Controls -> Legend).
@@ -254,13 +260,11 @@ export function PrintLayoutDialog({
       setLegendDictError(t("printLayout.customLegend.importError"));
       return;
     }
-    const entries = Object.entries(parsed as Record<string, unknown>).map(
-      ([label, color]) => ({
-        id: `cl-${++customLegendId.current}`,
-        label,
-        color: String(color),
-      }),
-    );
+    const entries = Object.entries(parsed as Record<string, unknown>).map(([label, color]) => ({
+      id: `cl-${++customLegendId.current}`,
+      label,
+      color: String(color),
+    }));
     if (entries.length === 0) {
       setLegendDictError(t("printLayout.customLegend.importError"));
       return;
@@ -272,6 +276,28 @@ export function PrintLayoutDialog({
   const [colorbarPosition, setColorbarPosition] = useState<
     "top-left" | "top-right" | "bottom-left" | "bottom-right"
   >("top-right");
+  // Data blocks: attribute table + chart composed on the page (GH #1324).
+  const [showDataTable, setShowDataTable] = useState(false);
+  const [tableLayerId, setTableLayerId] = useState("");
+  const [tableTitle, setTableTitle] = useState("");
+  // Explicitly checked columns; empty = the layer's first few fields.
+  const [tableColumns, setTableColumns] = useState<string[]>([]);
+  const [tableSortField, setTableSortField] = useState("");
+  const [tableSortDesc, setTableSortDesc] = useState(false);
+  const [tableMaxRows, setTableMaxRows] = useState(DEFAULT_TABLE_ROWS);
+  const [tablePosition, setTablePosition] = useState<BodyCorner>("bottom-left");
+  const [tableFilterToPage, setTableFilterToPage] = useState(true);
+  const [showDataChart, setShowDataChart] = useState(false);
+  const [chartLayerId, setChartLayerId] = useState("");
+  const [chartTitle, setChartTitle] = useState("");
+  const [chartType, setChartType] = useState<ChartBlockType>("bar");
+  const [chartCategoryField, setChartCategoryField] = useState("");
+  const [chartAggregation, setChartAggregation] = useState<BarAggregation>("count");
+  const [chartValueField, setChartValueField] = useState("");
+  // Top-right by default: the scale bar + north arrow duo occupies the
+  // bottom-right corner out of the box.
+  const [chartPosition, setChartPosition] = useState<BodyCorner>("top-right");
+  const [chartFilterToPage, setChartFilterToPage] = useState(true);
   // Cartographic title block ("stempel") fields (GH #522).
   const [showInfoBlock, setShowInfoBlock] = useState(false);
   const [author, setAuthor] = useState("");
@@ -279,9 +305,7 @@ export function PrintLayoutDialog({
   const [crs, setCrs] = useState("");
   const [revision, setRevision] = useState("");
   // Custom print extent drawn on the map (GH #523).
-  const [captureMode, setCaptureMode] = useState<"viewport" | "extent">(
-    "viewport",
-  );
+  const [captureMode, setCaptureMode] = useState<"viewport" | "extent">("viewport");
   const [extentBbox, setExtentBbox] = useState<PrintExtent | null>(null);
   const [drawingExtent, setDrawingExtent] = useState(false);
   // Atlas / map series: one page per coverage-layer feature (GH #1291).
@@ -289,14 +313,10 @@ export function PrintLayoutDialog({
   const [atlasLayerId, setAtlasLayerId] = useState("");
   // Coverage strategy: one page per feature, or pages tiling the layer's line
   // features in fixed-length stretches (GH #1291 follow-up).
-  const [atlasCoverage, setAtlasCoverage] = useState<"features" | "line">(
-    "features",
-  );
+  const [atlasCoverage, setAtlasCoverage] = useState<"features" | "line">("features");
   const [atlasSegmentKm, setAtlasSegmentKm] = useState("20");
   const [atlasNameField, setAtlasNameField] = useState("");
-  const [atlasExtentMode, setAtlasExtentMode] = useState<"margin" | "scale">(
-    "margin",
-  );
+  const [atlasExtentMode, setAtlasExtentMode] = useState<"margin" | "scale">("margin");
   const [atlasMarginPct, setAtlasMarginPct] = useState(10);
   const [atlasScale, setAtlasScale] = useState("50000");
   const [atlasSortField, setAtlasSortField] = useState("");
@@ -316,6 +336,14 @@ export function PrintLayoutDialog({
   // Set when the last atlas capture had to clamp a fixed scale to the map's
   // zoom limits, mirroring the manual scale flow's out-of-range notice.
   const [atlasScaleNotice, setAtlasScaleNotice] = useState<string | null>(null);
+  // The map's actual visible bounds after the last atlas capture, keyed by
+  // page index. The data blocks' page-extent filter prefers this over the
+  // page's nominal bounds: in fixed-scale mode the zoom correction changes
+  // the rendered extent away from the fitted feature box (GH #1324).
+  const [atlasViewBounds, setAtlasViewBounds] = useState<{
+    index: number;
+    bounds: AtlasBounds;
+  } | null>(null);
   // Mirror of atlasActive (derived further down) for the dialog-open effect,
   // which is declared before those derivations exist.
   const atlasActiveRef = useRef(false);
@@ -371,116 +399,101 @@ export function PrintLayoutDialog({
   // Resize the whole dialog from its bottom-right grip. The dialog is centred
   // via a -50% transform, so the right/bottom edges move by half the size
   // change; growing by 2x the pointer delta keeps the grip under the cursor.
-  const startDialogResize = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      event.stopPropagation();
-      event.currentTarget.setPointerCapture?.(event.pointerId);
-      const el = dialogRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      const startX = event.clientX;
-      const startY = event.clientY;
-      const startW = rect.width;
-      const startH = rect.height;
-      let next = { width: startW, height: startH };
-      let frame: number | null = null;
-      const prevCursor = document.body.style.cursor;
-      const prevSelect = document.body.style.userSelect;
-      document.body.style.cursor = "nwse-resize";
-      document.body.style.userSelect = "none";
+  const startDialogResize = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    const el = dialogRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startW = rect.width;
+    const startH = rect.height;
+    let next = { width: startW, height: startH };
+    let frame: number | null = null;
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = "nwse-resize";
+    document.body.style.userSelect = "none";
 
-      const onMove = (e: PointerEvent) => {
-        next = {
-          width: Math.max(
-            480,
-            Math.min(window.innerWidth - 16, startW + (e.clientX - startX) * 2),
-          ),
-          height: Math.max(
-            360,
-            Math.min(window.innerHeight - 16, startH + (e.clientY - startY) * 2),
-          ),
-        };
-        if (frame !== null) return;
-        frame = window.requestAnimationFrame(() => {
-          frame = null;
-          setDialogSize(next);
-        });
+    const onMove = (e: PointerEvent) => {
+      next = {
+        width: Math.max(480, Math.min(window.innerWidth - 16, startW + (e.clientX - startX) * 2)),
+        height: Math.max(360, Math.min(window.innerHeight - 16, startH + (e.clientY - startY) * 2)),
       };
-      const cleanup = () => {
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onUp);
-        if (frame !== null) window.cancelAnimationFrame(frame);
-        document.body.style.cursor = prevCursor;
-        document.body.style.userSelect = prevSelect;
-        resizeCleanupRef.current = null;
-      };
-      const onUp = () => {
-        cleanup();
+      if (frame !== null) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
         setDialogSize(next);
-      };
-      resizeCleanupRef.current = cleanup;
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onUp);
-    },
-    [],
-  );
+      });
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      if (frame !== null) window.cancelAnimationFrame(frame);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      resizeCleanupRef.current = null;
+    };
+    const onUp = () => {
+      cleanup();
+      setDialogSize(next);
+    };
+    resizeCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }, []);
 
   // Drag the splitter between the controls column and the preview. Mirrors the
   // shell's panel-resize idiom: pointer capture so the drag survives leaving the
   // handle, RAF-throttled width updates, and a col-resize body cursor.
-  const startSplitterResize = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      event.currentTarget.setPointerCapture?.(event.pointerId);
-      const startX = event.clientX;
-      const startWidth = controlsWidthRef.current;
-      let nextWidth = startWidth;
-      let frame: number | null = null;
-      const prevCursor = document.body.style.cursor;
-      const prevSelect = document.body.style.userSelect;
-      document.body.style.cursor = "col-resize";
-      document.body.style.userSelect = "none";
+  const startSplitterResize = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    const startX = event.clientX;
+    const startWidth = controlsWidthRef.current;
+    let nextWidth = startWidth;
+    let frame: number | null = null;
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
 
-      const onMove = (e: PointerEvent) => {
-        nextWidth = Math.max(
-          CONTROLS_MIN_WIDTH,
-          Math.min(CONTROLS_MAX_WIDTH, startWidth + e.clientX - startX),
-        );
-        if (frame !== null) return;
-        frame = window.requestAnimationFrame(() => {
-          frame = null;
-          setControlsWidth(nextWidth);
-        });
-      };
-      const cleanup = () => {
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onUp);
-        if (frame !== null) window.cancelAnimationFrame(frame);
-        document.body.style.cursor = prevCursor;
-        document.body.style.userSelect = prevSelect;
-        resizeCleanupRef.current = null;
-      };
-      const onUp = () => {
-        cleanup();
+    const onMove = (e: PointerEvent) => {
+      nextWidth = Math.max(
+        CONTROLS_MIN_WIDTH,
+        Math.min(CONTROLS_MAX_WIDTH, startWidth + e.clientX - startX),
+      );
+      if (frame !== null) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
         setControlsWidth(nextWidth);
-      };
-      resizeCleanupRef.current = cleanup;
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onUp);
-    },
-    [],
-  );
+      });
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      if (frame !== null) window.cancelAnimationFrame(frame);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      resizeCleanupRef.current = null;
+    };
+    const onUp = () => {
+      cleanup();
+      setControlsWidth(nextWidth);
+    };
+    resizeCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }, []);
 
   const isCustom = paperSize === "custom";
-  const paperOptions = useMemo(
-    () => PAPER_SIZES.filter((p) => p.group === "paper"),
-    [],
-  );
+  const paperOptions = useMemo(() => PAPER_SIZES.filter((p) => p.group === "paper"), []);
   const screenOptions = useMemo(
     () => PAPER_SIZES.filter((p) => p.group === "screen" && p.id !== "custom"),
     [],
@@ -495,17 +508,51 @@ export function PrintLayoutDialog({
     () => legendEditorRows(baseLegend, legendConfig),
     [baseLegend, legendConfig],
   );
+
+  // Custom SVG markers must be drawn into legend swatches, but drawLayout is
+  // synchronous while decoding an SVG is not, so preload them here (keyed by the
+  // swatch marker's svg string) and hand drawLayout the ready images -- like the
+  // captured map image. The key is a JSON array of the sorted sources: it
+  // round-trips losslessly (SVG markup and URLs contain spaces/newlines) and,
+  // being stable, avoids reloading on unrelated legend edits (labels, hidden
+  // flags).
+  const markerSvgKey = useMemo(() => {
+    const sources = new Set<string>();
+    for (const entry of baseLegend) {
+      for (const sw of entry.swatches) {
+        if (sw.marker?.shape === "custom" && sw.marker.svg) sources.add(sw.marker.svg);
+      }
+    }
+    return JSON.stringify(Array.from(sources).sort());
+  }, [baseLegend]);
+  const [markerIcons, setMarkerIcons] = useState<Map<string, HTMLImageElement>>(new Map());
+  useEffect(() => {
+    const sources = JSON.parse(markerSvgKey) as string[];
+    if (sources.length === 0) {
+      setMarkerIcons((prev) => (prev.size === 0 ? prev : new Map()));
+      return;
+    }
+    let cancelled = false;
+    void Promise.all(
+      sources.map(async (src) => [src, await loadMarkerSvgImage(src)] as const),
+    ).then((pairs) => {
+      if (cancelled) return;
+      const next = new Map<string, HTMLImageElement>();
+      for (const [src, img] of pairs) if (img) next.set(src, img);
+      setMarkerIcons(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [markerSvgKey]);
   const entryIdsInOrder = useMemo(
-    () =>
-      editorRows.filter((r) => r.kind === "entry").map((r) => r.layerId),
+    () => editorRows.filter((r) => r.kind === "entry").map((r) => r.layerId),
     [editorRows],
   );
 
   const moveEntry = useCallback(
     (layerId: string, direction: "up" | "down") => {
-      setLegendConfig(
-        reorderLegendEntry(legendConfig, entryIdsInOrder, layerId, direction),
-      );
+      setLegendConfig(reorderLegendEntry(legendConfig, entryIdsInOrder, layerId, direction));
     },
     [legendConfig, entryIdsInOrder, setLegendConfig],
   );
@@ -532,11 +579,7 @@ export function PrintLayoutDialog({
       // An explicit override wins (used right after drawing, before state has
       // settled); otherwise clip to the stored extent only in extent mode.
       const clip =
-        clipOverride !== undefined
-          ? clipOverride
-          : captureMode === "extent"
-            ? extentBbox
-            : null;
+        clipOverride !== undefined ? clipOverride : captureMode === "extent" ? extentBbox : null;
       // An active graticule draws coordinate labels at the map edges; fit the
       // captured map with "contain" so the page crop does not trim them.
       setMapFit(map.getLayer(GRATICULE_LABEL_LAYER_ID) ? "contain" : "cover");
@@ -620,10 +663,7 @@ export function PrintLayoutDialog({
   );
 
   const customSize = useMemo<CustomSize | null>(
-    () =>
-      isCustom
-        ? { width: customWidth, height: customHeight, unit: customUnit }
-        : null,
+    () => (isCustom ? { width: customWidth, height: customHeight, unit: customUnit } : null),
     [isCustom, customWidth, customHeight, customUnit],
   );
 
@@ -693,6 +733,7 @@ export function PrintLayoutDialog({
       legend,
       legendTitle: legendConfig.title,
       legendGroupByLayer: legendConfig.groupByLayer,
+      markerIcons,
       metersPerPixel: captured?.metersPerPixel ?? 0,
       bearingDeg: captured?.bearingDeg ?? 0,
       mapImage: captured?.image ?? null,
@@ -746,6 +787,7 @@ export function PrintLayoutDialog({
       revision,
       legend,
       legendConfig,
+      markerIcons,
       captured,
       mapFit,
       t,
@@ -771,17 +813,13 @@ export function PrintLayoutDialog({
   // The per-vertex geometry walk runs once per coverage layer; sort/filter
   // edits below only re-iterate these lightweight per-feature records.
   const atlasFeatureInfos = useMemo(
-    () =>
-      atlasLayer?.geojson ? collectAtlasFeatures(atlasLayer.geojson) : [],
+    () => (atlasLayer?.geojson ? collectAtlasFeatures(atlasLayer.geojson) : []),
     [atlasLayer],
   );
   // Field names come from ALL features (once per layer, cheap over the
   // precomputed records), so sparse attributes past any sample window still
   // appear in the name/sort selectors.
-  const atlasFields = useMemo(
-    () => listAtlasFields(atlasFeatureInfos),
-    [atlasFeatureInfos],
-  );
+  const atlasFields = useMemo(() => listAtlasFields(atlasFeatureInfos), [atlasFeatureInfos]);
   // Reparse (and rebuild the page list below) off React's deferred lane, so
   // typing in the filter box does not synchronously re-iterate a large
   // coverage layer on every keystroke.
@@ -797,9 +835,7 @@ export function PrintLayoutDialog({
   const atlasLineFeatureCount = useMemo(
     () =>
       atlasLayer?.geojson
-        ? atlasLayer.geojson.features.filter((f) =>
-            hasLineGeometry(f.geometry),
-          ).length
+        ? atlasLayer.geojson.features.filter((f) => hasLineGeometry(f.geometry)).length
         : 0,
     [atlasLayer],
   );
@@ -837,27 +873,17 @@ export function PrintLayoutDialog({
   // Order + membership signature of the series: changes when sorting or
   // filtering reshuffles which feature sits at each page, but not when only
   // the display names do (a name-field switch must not re-drive the map).
-  const atlasDriveKey = useMemo(
-    () => atlasPages.map((p) => p.sourceIndex).join(","),
-    [atlasPages],
-  );
+  const atlasDriveKey = useMemo(() => atlasPages.map((p) => p.sourceIndex).join(","), [atlasPages]);
   // The stored index can go stale when a filter/sort change shrinks the list.
-  const clampedAtlasIndex = Math.min(
-    atlasIndex,
-    Math.max(0, atlasPageCount - 1),
-  );
-  const currentAtlasPage = atlasEnabled
-    ? (atlasPages[clampedAtlasIndex] ?? null)
-    : null;
+  const clampedAtlasIndex = Math.min(atlasIndex, Math.max(0, atlasPageCount - 1));
+  const currentAtlasPage = atlasEnabled ? (atlasPages[clampedAtlasIndex] ?? null) : null;
   const atlasActive = atlasEnabled && atlasPageCount > 0;
   atlasActiveRef.current = atlasActive;
   const atlasFilterValid = atlasFilterPredicate !== null;
-  const atlasScaleValid =
-    atlasExtentMode !== "scale" || Number(atlasScale) > 0;
+  const atlasScaleValid = atlasExtentMode !== "scale" || Number(atlasScale) > 0;
   // A floor (not just > 0) keeps a mistyped tiny length from cutting a long
   // line into an enormous synchronous page list.
-  const atlasSegmentValid =
-    atlasCoverage !== "line" || Number(atlasSegmentKm) >= 0.1;
+  const atlasSegmentValid = atlasCoverage !== "line" || Number(atlasSegmentKm) >= 0.1;
   // atlasPages is built from the *deferred* filter/segment values; block the
   // export while an edit is still catching up so a quick click can never
   // export the previous configuration's pages.
@@ -869,10 +895,7 @@ export function PrintLayoutDialog({
   // features / arbitrary extents while the user is looking at an error.
   const atlasConfigBlocked =
     atlasEnabled &&
-    (!atlasFilterValid ||
-      !atlasScaleValid ||
-      !atlasSegmentValid ||
-      atlasDeferredPending);
+    (!atlasFilterValid || !atlasScaleValid || !atlasSegmentValid || atlasDeferredPending);
   const atlasTokenCtx = useMemo<AtlasTokenContext | null>(
     () =>
       currentAtlasPage
@@ -885,24 +908,233 @@ export function PrintLayoutDialog({
         : null,
     [currentAtlasPage, clampedAtlasIndex, atlasPageCount],
   );
+  // ---- Data blocks: attribute table + chart on the page (GH #1324) ----
+  // Any layer with loaded features qualifies (the same eligibility as an atlas
+  // coverage layer: the extent filter needs per-feature geometry).
+  const tableLayer = useMemo(
+    () => atlasLayers.find((l) => l.id === tableLayerId) ?? null,
+    [atlasLayers, tableLayerId],
+  );
+  const chartLayer = useMemo(
+    () => atlasLayers.find((l) => l.id === chartLayerId) ?? null,
+    [atlasLayers, chartLayerId],
+  );
+  const tableFields = useMemo(
+    () => (tableLayer?.geojson ? listAtlasFields(tableLayer.geojson.features) : []),
+    [tableLayer],
+  );
+  const chartFields = useMemo(
+    () => (chartLayer?.geojson ? listAtlasFields(chartLayer.geojson.features) : []),
+    [chartLayer],
+  );
+  const tableAllRows = useMemo(
+    () => (tableLayer?.geojson ? layerRows(tableLayer.geojson) : []),
+    [tableLayer],
+  );
+  const chartAllRows = useMemo(
+    () => (chartLayer?.geojson ? layerRows(chartLayer.geojson) : []),
+    [chartLayer],
+  );
+  // Per-feature bounds for the page-extent filter, walked once per layer so
+  // stepping/exporting an N-page atlas does not redo the vertex walk N times
+  // (the same precompute pattern the atlas page builder uses).
+  const tableFeatureInfos = useMemo(
+    () => (tableLayer?.geojson ? collectAtlasFeatures(tableLayer.geojson) : []),
+    [tableLayer],
+  );
+  const chartFeatureInfos = useMemo(
+    () => (chartLayer?.geojson ? collectAtlasFeatures(chartLayer.geojson) : []),
+    [chartLayer],
+  );
+  const chartCategoricalFields = useMemo(
+    () => categoricalColumns(chartAllRows, chartFields),
+    [chartAllRows, chartFields],
+  );
+  const chartNumericFields = useMemo(
+    () => numericColumns(chartAllRows, chartFields),
+    [chartAllRows, chartFields],
+  );
+  // Category options prefer detected low-cardinality fields but fall back to
+  // every field, so an unusual layer can still be charted.
+  const chartCategoryOptions =
+    chartCategoricalFields.length > 0 ? chartCategoricalFields : chartFields;
+  // Effective selections: the first suitable field stands in until the user
+  // picks one, so enabling a block gives instant feedback.
+  const effectiveCategoryField =
+    chartCategoryField && chartFields.includes(chartCategoryField)
+      ? chartCategoryField
+      : (chartCategoryOptions[0] ?? "");
+  const effectiveValueField =
+    chartValueField && chartNumericFields.includes(chartValueField)
+      ? chartValueField
+      : (chartNumericFields[0] ?? "");
+  const chartNeedsValueField = chartType === "line" || chartAggregation !== "count";
+  const effectiveTableColumns = useMemo(() => {
+    const chosen = tableColumns.filter((c) => tableFields.includes(c));
+    return chosen.length > 0 ? chosen : tableFields.slice(0, DEFAULT_TABLE_COLUMNS);
+  }, [tableColumns, tableFields]);
+
+  // Margin applied when fitting an atlas page's bounds, shared by the real
+  // fit in captureAtlasPage and the pre-capture approximation below so the
+  // two can never desync (fixed-scale mode fits tight and re-zooms after).
+  const atlasFitMarginPct = atlasExtentMode === "margin" ? atlasMarginPct : 0;
+
+  // The extent a data block's "only features on the page" filter tests
+  // against, before the page's real capture is available: the atlas page's
+  // fitted bounds, or the drawn print extent when that is what the capture
+  // clips to. Plain viewport captures don't filter. Once a page has actually
+  // been captured, the map's true visible bounds override this approximation
+  // (the viewBounds handed to rowsForBlock/buildBlocksFromRows) — the fit
+  // expands the box on one axis for the page aspect, and fixed-scale mode
+  // re-zooms after fitting.
+  const dataFilterBounds = useCallback(
+    (page: AtlasPage | null): AtlasBounds | null => {
+      if (page) return expandBounds(page.bounds, atlasFitMarginPct);
+      if (captureMode === "extent" && extentBbox) return extentBbox;
+      return null;
+    },
+    [atlasFitMarginPct, captureMode, extentBbox],
+  );
+
+  // One block's rows after the optional page-extent filter. This is the
+  // O(features) geometry walk, kept apart from the formatting step below so
+  // it only re-runs when the layer, filter toggle, or bounds change.
+  const rowsForBlock = useCallback(
+    (
+      features: readonly AtlasFeatureInfo[],
+      allRows: ChartRow[],
+      filterOn: boolean,
+      bounds: AtlasBounds | null,
+    ): ChartRow[] => (filterOn && bounds ? rowsWithinBounds(features, bounds) : allRows),
+    [],
+  );
+
+  // Formatting-only step: turn already-filtered rows into the drawable specs.
+  // Cosmetic inputs (headings, positions, sort, chart type) only invalidate
+  // this cheap step, not the extent scans above (per-keystroke lag review).
+  const buildBlocksFromRows = useCallback(
+    (
+      tableRows: ChartRow[],
+      chartRows: ChartRow[],
+    ): Pick<LayoutOptions, "dataTable" | "dataChart"> => {
+      let dataTable: LayoutOptions["dataTable"] = null;
+      let dataChart: LayoutOptions["dataChart"] = null;
+      if (showDataTable) {
+        const data = buildTableBlock(tableRows, {
+          columns: effectiveTableColumns,
+          sortField: tableSortField || undefined,
+          sortDescending: tableSortDesc,
+          maxRows: tableMaxRows,
+        });
+        if (data) {
+          dataTable = {
+            title: tableTitle.trim() || undefined,
+            columns: data.columns,
+            rows: data.rows,
+            truncated: data.truncated,
+            // The final hidden-row count depends on how many rows fit the
+            // page, which only the renderer knows; hand it the translation.
+            formatNote: (count) => t("printLayout.dataTable.moreRows", { count }),
+            position: tablePosition,
+          };
+        }
+      }
+      if (showDataChart) {
+        const data = buildChartBlock(chartRows, {
+          type: chartType,
+          categoryField: effectiveCategoryField || undefined,
+          aggregation: chartAggregation,
+          valueField: effectiveValueField || undefined,
+        });
+        if (data) {
+          dataChart = {
+            title: chartTitle.trim() || undefined,
+            position: chartPosition,
+            data,
+            // Translated "+N more" for bar categories past the top-N cap.
+            formatNote: (count) => t("printLayout.dataTable.moreRows", { count }),
+          };
+        }
+      }
+      return { dataTable, dataChart };
+    },
+    [
+      showDataTable,
+      effectiveTableColumns,
+      tableSortField,
+      tableSortDesc,
+      tableMaxRows,
+      tableTitle,
+      tablePosition,
+      showDataChart,
+      chartType,
+      effectiveCategoryField,
+      chartAggregation,
+      effectiveValueField,
+      chartTitle,
+      chartPosition,
+      t,
+    ],
+  );
+
+  // Bounds the display path filters against: the current page's captured view
+  // bounds when they belong to it (while a newly selected page is still
+  // capturing, fall back to its nominal bounds until the auto-drive refresh
+  // lands), or the drawn print extent outside atlas mode.
+  const displayFilterBounds = useMemo<AtlasBounds | null>(() => {
+    const vb =
+      atlasViewBounds && atlasViewBounds.index === clampedAtlasIndex
+        ? atlasViewBounds.bounds
+        : null;
+    return (currentAtlasPage && vb) || dataFilterBounds(currentAtlasPage);
+  }, [atlasViewBounds, clampedAtlasIndex, currentAtlasPage, dataFilterBounds]);
+  const displayTableRows = useMemo(
+    () =>
+      showDataTable
+        ? rowsForBlock(tableFeatureInfos, tableAllRows, tableFilterToPage, displayFilterBounds)
+        : [],
+    [
+      showDataTable,
+      rowsForBlock,
+      tableFeatureInfos,
+      tableAllRows,
+      tableFilterToPage,
+      displayFilterBounds,
+    ],
+  );
+  const displayChartRows = useMemo(
+    () =>
+      showDataChart
+        ? rowsForBlock(chartFeatureInfos, chartAllRows, chartFilterToPage, displayFilterBounds)
+        : [],
+    [
+      showDataChart,
+      rowsForBlock,
+      chartFeatureInfos,
+      chartAllRows,
+      chartFilterToPage,
+      displayFilterBounds,
+    ],
+  );
+  const displayDataBlocks = useMemo(
+    () => buildBlocksFromRows(displayTableRows, displayChartRows),
+    [buildBlocksFromRows, displayTableRows, displayChartRows],
+  );
+
   // Options with this page's atlas tokens resolved, fed to the preview, the
   // clipboard copy, and the single-page exports; the inputs keep the raw
   // template so the tokens stay editable.
-  const displayOptions = useMemo<LayoutOptions>(
-    () =>
-      atlasTokenCtx
-        ? {
-            ...options,
-            title: substituteAtlasTokens(options.title, atlasTokenCtx),
-            subtitle: substituteAtlasTokens(options.subtitle, atlasTokenCtx),
-            footerText: substituteAtlasTokens(
-              options.footerText,
-              atlasTokenCtx,
-            ),
-          }
-        : options,
-    [options, atlasTokenCtx],
-  );
+  const displayOptions = useMemo<LayoutOptions>(() => {
+    const withBlocks = { ...options, ...displayDataBlocks };
+    return atlasTokenCtx
+      ? {
+          ...withBlocks,
+          title: substituteAtlasTokens(options.title, atlasTokenCtx),
+          subtitle: substituteAtlasTokens(options.subtitle, atlasTokenCtx),
+          footerText: substituteAtlasTokens(options.footerText, atlasTokenCtx),
+        }
+      : withBlocks;
+  }, [options, displayDataBlocks, atlasTokenCtx]);
 
   /** Resolve once the map goes idle after an atlas camera move, with a grace
    * timeout because browsers may throttle the occluded canvas behind the
@@ -929,15 +1161,13 @@ export function PrintLayoutDialog({
   // Drive the live map to one atlas page's extent and capture it. Margin mode
   // grows the feature's box before fitting; fixed-scale mode fits first, then
   // corrects the zoom by the log2 ratio difference (like applyScale) and
-  // recaptures.
+  // recaptures. Returns the capture plus the map's final visible bounds, so
+  // the data blocks can filter to what the page actually shows.
   const captureAtlasPage = useCallback(
-    async (page: AtlasPage): Promise<CapturedMap> => {
+    async (page: AtlasPage): Promise<{ cap: CapturedMap; viewBounds: AtlasBounds }> => {
       const map = mapControllerRef.current?.getMap();
       if (!map) throw new Error("Map is not ready");
-      const [w, s, e, n] = expandBounds(
-        page.bounds,
-        atlasExtentMode === "margin" ? atlasMarginPct : 0,
-      );
+      const [w, s, e, n] = expandBounds(page.bounds, atlasFitMarginPct);
       map.fitBounds(
         [
           [w, s],
@@ -986,17 +1216,12 @@ export function PrintLayoutDialog({
         });
         if (target > 0 && ratio > 0) {
           const zoom = map.getZoom() + Math.log2(ratio / target);
-          const clamped = Math.max(
-            map.getMinZoom(),
-            Math.min(map.getMaxZoom(), zoom),
-          );
+          const clamped = Math.max(map.getMinZoom(), Math.min(map.getMaxZoom(), zoom));
           // A clamp means this page renders at the closest reachable scale,
           // not the requested one: surface that (like applyScale's notice)
           // instead of letting the substitution pass silently.
           setAtlasScaleNotice(
-            Math.abs(clamped - zoom) > 1e-3
-              ? t("printLayout.errors.scaleOutOfRange")
-              : null,
+            Math.abs(clamped - zoom) > 1e-3 ? t("printLayout.errors.scaleOutOfRange") : null,
           );
           if (Math.abs(clamped - map.getZoom()) > 1e-3) {
             map.setZoom(clamped);
@@ -1007,12 +1232,16 @@ export function PrintLayoutDialog({
       } else {
         setAtlasScaleNotice(null);
       }
-      return cap;
+      const b = map.getBounds();
+      return {
+        cap,
+        viewBounds: [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()],
+      };
     },
     [
       mapControllerRef,
       atlasExtentMode,
-      atlasMarginPct,
+      atlasFitMarginPct,
       atlasScale,
       atlasPageCount,
       waitForAtlasSettle,
@@ -1028,8 +1257,9 @@ export function PrintLayoutDialog({
       setAtlasBusy(true);
       setError(null);
       try {
-        const cap = await captureAtlasPage(page);
+        const { cap, viewBounds } = await captureAtlasPage(page);
         setCaptured(cap);
+        setAtlasViewBounds({ index, bounds: viewBounds });
         setAtlasIndex(index);
       } catch {
         setError(t("printLayout.errors.captureFailed"));
@@ -1058,6 +1288,26 @@ export function PrintLayoutDialog({
     }
   }, [atlasEnabled, atlasLayerId, atlasLayers]);
 
+  // Same defaulting for the data blocks' layers (GH #1324): fill in the first
+  // eligible layer when a block is enabled without one, or when its selected
+  // layer disappears; the field choices belong to the old layer, so drop them.
+  useEffect(() => {
+    if (!showDataTable || atlasLayers.length === 0) return;
+    if (!atlasLayers.some((l) => l.id === tableLayerId)) {
+      setTableLayerId(atlasLayers[0].id);
+      setTableColumns([]);
+      setTableSortField("");
+    }
+  }, [showDataTable, tableLayerId, atlasLayers]);
+  useEffect(() => {
+    if (!showDataChart || atlasLayers.length === 0) return;
+    if (!atlasLayers.some((l) => l.id === chartLayerId)) {
+      setChartLayerId(atlasLayers[0].id);
+      setChartCategoryField("");
+      setChartValueField("");
+    }
+  }, [showDataChart, chartLayerId, atlasLayers]);
+
   // Latest page index for the auto-drive effect below, so stepping (which
   // sets the index) does not itself re-trigger a capture.
   const atlasIndexRef = useRef(atlasIndex);
@@ -1075,9 +1325,7 @@ export function PrintLayoutDialog({
   useEffect(() => {
     if (!open || !atlasEnabled || atlasPageCount === 0) return;
     const timer = window.setTimeout(() => {
-      void goToAtlasPageRef.current(
-        Math.min(atlasIndexRef.current, atlasPageCount - 1),
-      );
+      void goToAtlasPageRef.current(Math.min(atlasIndexRef.current, atlasPageCount - 1));
     }, 500);
     return () => window.clearTimeout(timer);
   }, [
@@ -1119,12 +1367,7 @@ export function PrintLayoutDialog({
   const applyScale = useCallback(
     (targetRatio: number) => {
       const map = mapControllerRef.current?.getMap();
-      if (
-        captureMode === "extent" ||
-        !map ||
-        !(targetRatio > 0) ||
-        !(currentRatio > 0)
-      ) {
+      if (captureMode === "extent" || !map || !(targetRatio > 0) || !(currentRatio > 0)) {
         return;
       }
       const newZoom = map.getZoom() + Math.log2(currentRatio / targetRatio);
@@ -1137,9 +1380,7 @@ export function PrintLayoutDialog({
       // applied partially: surface that instead of letting the value snap back
       // with no explanation (GH #743). A reachable scale clears the notice.
       setScaleNotice(
-        Math.abs(clampedZoom - newZoom) > 1e-3
-          ? t("printLayout.errors.scaleOutOfRange")
-          : null,
+        Math.abs(clampedZoom - newZoom) > 1e-3 ? t("printLayout.errors.scaleOutOfRange") : null,
       );
       // Drop a still-pending idle handler / fallback timer from a prior applyScale
       // before registering new ones, so two quick scale changes don't both fire.
@@ -1343,9 +1584,7 @@ export function PrintLayoutDialog({
     setExporting(true);
     setError(null);
     try {
-      const base = sanitizeFilename(
-        displayOptions.title || projectName || "map-layout",
-      );
+      const base = sanitizeFilename(displayOptions.title || projectName || "map-layout");
       if (kind === "png") {
         await exportLayoutPng(displayOptions, `${base}.png`);
       } else {
@@ -1382,13 +1621,20 @@ export function PrintLayoutDialog({
         onProgress: (current: number, totalPages: number) =>
           setAtlasProgress({ current, total: totalPages }),
         optionsForPage: async (i: number): Promise<LayoutOptions> => {
-          const cap = await captureAtlasPage(pages[i]);
+          const { cap, viewBounds } = await captureAtlasPage(pages[i]);
           // Mirror progress into the dialog preview as pages are produced.
           setCaptured(cap);
+          setAtlasViewBounds({ index: i, bounds: viewBounds });
           setAtlasIndex(i);
           const ctx = ctxFor(i);
           return {
             ...options,
+            // Each page's table/chart re-filters to the extent the page's
+            // capture actually shows (not just the nominal feature bounds).
+            ...buildBlocksFromRows(
+              rowsForBlock(tableFeatureInfos, tableAllRows, tableFilterToPage, viewBounds),
+              rowsForBlock(chartFeatureInfos, chartAllRows, chartFilterToPage, viewBounds),
+            ),
             title: substituteAtlasTokens(options.title, ctx),
             subtitle: substituteAtlasTokens(options.subtitle, ctx),
             footerText: substituteAtlasTokens(options.footerText, ctx),
@@ -1401,9 +1647,7 @@ export function PrintLayoutDialog({
         },
       };
       // The combined file's name cannot carry any single page's tokens.
-      const base = sanitizeFilename(
-        stripAtlasTokens(title) || projectName || "atlas",
-      );
+      const base = sanitizeFilename(stripAtlasTokens(title) || projectName || "atlas");
       if (kind === "pdf") {
         await exportAtlasPdf(source, `${base}-atlas.pdf`);
       } else {
@@ -1441,9 +1685,7 @@ export function PrintLayoutDialog({
             : undefined
         }
         bodyClassName={
-          dialogSize
-            ? "flex min-h-0 flex-1 flex-col gap-4 overflow-hidden p-4 sm:p-6"
-            : undefined
+          dialogSize ? "flex min-h-0 flex-1 flex-col gap-4 overflow-hidden p-4 sm:p-6" : undefined
         }
         resizeHandle={
           <div
@@ -1495,9 +1737,7 @@ export function PrintLayoutDialog({
               />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="layout-subtitle">
-                {t("printLayout.subtitleLabel")}
-              </Label>
+              <Label htmlFor="layout-subtitle">{t("printLayout.subtitleLabel")}</Label>
               <Input
                 id="layout-subtitle"
                 value={subtitle}
@@ -1508,34 +1748,22 @@ export function PrintLayoutDialog({
 
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label htmlFor="layout-title-placement">
-                  {t("printLayout.titlePlacement")}
-                </Label>
+                <Label htmlFor="layout-title-placement">{t("printLayout.titlePlacement")}</Label>
                 <Select
                   id="layout-title-placement"
                   value={titlePlacement}
-                  onChange={(e) =>
-                    setTitlePlacement(e.target.value as "outside" | "inside")
-                  }
+                  onChange={(e) => setTitlePlacement(e.target.value as "outside" | "inside")}
                 >
-                  <option value="outside">
-                    {t("printLayout.placement.outside")}
-                  </option>
-                  <option value="inside">
-                    {t("printLayout.placement.inside")}
-                  </option>
+                  <option value="outside">{t("printLayout.placement.outside")}</option>
+                  <option value="inside">{t("printLayout.placement.inside")}</option>
                 </Select>
               </div>
               <div className="space-y-1.5">
-                <Label htmlFor="layout-title-align">
-                  {t("printLayout.alignment")}
-                </Label>
+                <Label htmlFor="layout-title-align">{t("printLayout.alignment")}</Label>
                 <Select
                   id="layout-title-align"
                   value={titleAlign}
-                  onChange={(e) =>
-                    setTitleAlign(e.target.value as "left" | "center" | "right")
-                  }
+                  onChange={(e) => setTitleAlign(e.target.value as "left" | "center" | "right")}
                 >
                   <option value="left">{t("printLayout.align.left")}</option>
                   <option value="center">{t("printLayout.align.center")}</option>
@@ -1572,16 +1800,12 @@ export function PrintLayoutDialog({
                 </Select>
               </div>
               <div className="space-y-1.5">
-                <Label htmlFor="layout-orientation">
-                  {t("printLayout.orientation")}
-                </Label>
+                <Label htmlFor="layout-orientation">{t("printLayout.orientation")}</Label>
                 <Select
                   id="layout-orientation"
                   value={orientation}
                   disabled={isCustom}
-                  onChange={(e) =>
-                    setOrientation(e.target.value as Orientation)
-                  }
+                  onChange={(e) => setOrientation(e.target.value as Orientation)}
                 >
                   <option value="portrait">{t("printLayout.portrait")}</option>
                   <option value="landscape">{t("printLayout.landscape")}</option>
@@ -1592,31 +1816,23 @@ export function PrintLayoutDialog({
             {isCustom && (
               <div className="grid grid-cols-3 gap-3">
                 <div className="space-y-1.5">
-                  <Label htmlFor="layout-custom-w">
-                    {t("printLayout.width")}
-                  </Label>
+                  <Label htmlFor="layout-custom-w">{t("printLayout.width")}</Label>
                   <Input
                     id="layout-custom-w"
                     type="number"
                     min={1}
                     value={customWidth}
-                    onChange={(e) =>
-                      setCustomWidth(Math.max(1, Number(e.target.value) || 0))
-                    }
+                    onChange={(e) => setCustomWidth(Math.max(1, Number(e.target.value) || 0))}
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor="layout-custom-h">
-                    {t("printLayout.height")}
-                  </Label>
+                  <Label htmlFor="layout-custom-h">{t("printLayout.height")}</Label>
                   <Input
                     id="layout-custom-h"
                     type="number"
                     min={1}
                     value={customHeight}
-                    onChange={(e) =>
-                      setCustomHeight(Math.max(1, Number(e.target.value) || 0))
-                    }
+                    onChange={(e) => setCustomHeight(Math.max(1, Number(e.target.value) || 0))}
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -1644,26 +1860,16 @@ export function PrintLayoutDialog({
               <Select
                 id="layout-margin"
                 value={pageMargin}
-                onChange={(e) =>
-                  setPageMargin(e.target.value as "normal" | "narrow" | "none")
-                }
+                onChange={(e) => setPageMargin(e.target.value as "normal" | "narrow" | "none")}
               >
-                <option value="normal">
-                  {t("printLayout.marginOption.normal")}
-                </option>
-                <option value="narrow">
-                  {t("printLayout.marginOption.narrow")}
-                </option>
-                <option value="none">
-                  {t("printLayout.marginOption.none")}
-                </option>
+                <option value="normal">{t("printLayout.marginOption.normal")}</option>
+                <option value="narrow">{t("printLayout.marginOption.narrow")}</option>
+                <option value="none">{t("printLayout.marginOption.none")}</option>
               </Select>
             </div>
 
             <div className="space-y-1.5">
-              <Label htmlFor="layout-map-bg">
-                {t("printLayout.mapBackground")}
-              </Label>
+              <Label htmlFor="layout-map-bg">{t("printLayout.mapBackground")}</Label>
               <div className="flex items-center gap-2">
                 <input
                   id="layout-map-bg"
@@ -1678,11 +1884,7 @@ export function PrintLayoutDialog({
                   value={mapBackgroundDraft}
                   onChange={(e) => commitMapBackground(e.target.value)}
                 />
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => commitMapBackground("#e5e7eb")}
-                >
+                <Button variant="ghost" size="sm" onClick={() => commitMapBackground("#e5e7eb")}>
                   {t("common.reset")}
                 </Button>
               </div>
@@ -1691,9 +1893,7 @@ export function PrintLayoutDialog({
             {/* Map frame border (color + thickness; 0 hides it). GH #749. */}
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label htmlFor="layout-map-border-color">
-                  {t("printLayout.mapBorderColor")}
-                </Label>
+                <Label htmlFor="layout-map-border-color">{t("printLayout.mapBorderColor")}</Label>
                 <input
                   id="layout-map-border-color"
                   type="color"
@@ -1703,9 +1903,7 @@ export function PrintLayoutDialog({
                 />
               </div>
               <div className="space-y-1.5">
-                <Label htmlFor="layout-map-border-width">
-                  {t("printLayout.mapBorderWidth")}
-                </Label>
+                <Label htmlFor="layout-map-border-width">{t("printLayout.mapBorderWidth")}</Label>
                 <Input
                   id="layout-map-border-width"
                   type="number"
@@ -1713,9 +1911,7 @@ export function PrintLayoutDialog({
                   max={10}
                   value={mapBorderWidth}
                   onChange={(e) =>
-                    setMapBorderWidth(
-                      Math.max(0, Math.min(10, Number(e.target.value) || 0)),
-                    )
+                    setMapBorderWidth(Math.max(0, Math.min(10, Number(e.target.value) || 0)))
                   }
                 />
               </div>
@@ -1723,9 +1919,7 @@ export function PrintLayoutDialog({
 
             {isMmPage && (
               <div className="space-y-1.5">
-                <Label htmlFor="layout-scale">
-                  {t("printLayout.scaleLabel")}
-                </Label>
+                <Label htmlFor="layout-scale">{t("printLayout.scaleLabel")}</Label>
                 <div className="flex items-center gap-2">
                   <span className="text-sm text-muted-foreground">1:</span>
                   <Input
@@ -1738,23 +1932,15 @@ export function PrintLayoutDialog({
                     onFocus={() => {
                       scaleFocusedRef.current = true;
                     }}
-                    onChange={(e) =>
-                      setScaleDraft(e.target.value.replace(/[^0-9]/g, ""))
-                    }
+                    onChange={(e) => setScaleDraft(e.target.value.replace(/[^0-9]/g, ""))}
                     onBlur={() => {
                       scaleFocusedRef.current = false;
                       const n = Number(scaleDraft);
                       if (n > 0) applyScale(n);
-                      else
-                        setScaleDraft(
-                          currentRatio > 0
-                            ? String(Math.round(currentRatio))
-                            : "",
-                        );
+                      else setScaleDraft(currentRatio > 0 ? String(Math.round(currentRatio)) : "");
                     }}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter")
-                        (e.target as HTMLInputElement).blur();
+                      if (e.key === "Enter") (e.target as HTMLInputElement).blur();
                     }}
                   />
                   <Select
@@ -1774,9 +1960,7 @@ export function PrintLayoutDialog({
                     ))}
                   </Select>
                 </div>
-                {scaleNotice && (
-                  <p className="text-xs text-destructive">{scaleNotice}</p>
-                )}
+                {scaleNotice && <p className="text-xs text-destructive">{scaleNotice}</p>}
               </div>
             )}
 
@@ -1790,16 +1974,12 @@ export function PrintLayoutDialog({
                 onClick={() => void handleDrawExtent()}
               >
                 <Crop className="me-2 h-4 w-4" />
-                {extentBbox
-                  ? t("printLayout.extent.redraw")
-                  : t("printLayout.extent.draw")}
+                {extentBbox ? t("printLayout.extent.redraw") : t("printLayout.extent.draw")}
               </Button>
               {extentBbox && (
                 <div className="space-y-1.5 pt-1">
                   <fieldset className="m-0 space-y-1.5 border-0 p-0">
-                    <legend className="sr-only">
-                      {t("printLayout.extent.label")}
-                    </legend>
+                    <legend className="sr-only">{t("printLayout.extent.label")}</legend>
                     <label className="flex cursor-pointer items-center gap-2 text-sm">
                       <input
                         type="radio"
@@ -1821,28 +2001,20 @@ export function PrintLayoutDialog({
                       {t("printLayout.extent.useCustom")}
                     </label>
                   </fieldset>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={handleClearExtent}
-                  >
+                  <Button variant="ghost" size="sm" onClick={handleClearExtent}>
                     <RotateCcw className="me-1.5 h-3.5 w-3.5" />
                     {t("printLayout.extent.clear")}
                   </Button>
                 </div>
               )}
-              <p className="text-xs text-muted-foreground">
-                {t("printLayout.extent.hint")}
-              </p>
+              <p className="text-xs text-muted-foreground">{t("printLayout.extent.hint")}</p>
             </div>
 
             <Separator />
 
             {/* Atlas / map series: one page per coverage feature (GH #1291). */}
             <div className="space-y-2">
-              <p className="text-sm font-medium">
-                {t("printLayout.atlas.section")}
-              </p>
+              <p className="text-sm font-medium">{t("printLayout.atlas.section")}</p>
               <ToggleField
                 id="atlas-enabled"
                 label={t("printLayout.atlas.enable")}
@@ -1863,9 +2035,7 @@ export function PrintLayoutDialog({
                   ) : (
                     <>
                       <div className="space-y-1.5">
-                        <Label htmlFor="atlas-layer">
-                          {t("printLayout.atlas.coverageLayer")}
-                        </Label>
+                        <Label htmlFor="atlas-layer">{t("printLayout.atlas.coverageLayer")}</Label>
                         <Select
                           id="atlas-layer"
                           value={atlasLayerId}
@@ -1889,26 +2059,20 @@ export function PrintLayoutDialog({
                       {/* Coverage strategy: per feature, or fixed-length
                           stretches along the layer's line features. */}
                       <div className="space-y-1.5">
-                        <Label htmlFor="atlas-coverage">
-                          {t("printLayout.atlas.coverage")}
-                        </Label>
+                        <Label htmlFor="atlas-coverage">{t("printLayout.atlas.coverage")}</Label>
                         <Select
                           id="atlas-coverage"
                           value={atlasCoverage}
                           disabled={atlasBusy}
                           onChange={(e) => {
-                            setAtlasCoverage(
-                              e.target.value as "features" | "line",
-                            );
+                            setAtlasCoverage(e.target.value as "features" | "line");
                             setAtlasIndex(0);
                           }}
                         >
                           <option value="features">
                             {t("printLayout.atlas.coveragePerFeature")}
                           </option>
-                          <option value="line">
-                            {t("printLayout.atlas.coverageAlongLine")}
-                          </option>
+                          <option value="line">{t("printLayout.atlas.coverageAlongLine")}</option>
                         </Select>
                       </div>
                       {atlasCoverage === "line" && (
@@ -1922,9 +2086,7 @@ export function PrintLayoutDialog({
                             disabled={atlasBusy}
                             value={atlasSegmentKm}
                             onChange={(e) =>
-                              setAtlasSegmentKm(
-                                e.target.value.replace(/[^0-9.]/g, ""),
-                              )
+                              setAtlasSegmentKm(e.target.value.replace(/[^0-9.]/g, ""))
                             }
                           />
                           {!atlasSegmentValid && (
@@ -1932,20 +2094,18 @@ export function PrintLayoutDialog({
                               {t("printLayout.atlas.segmentRequired")}
                             </p>
                           )}
-                          {atlasSegmentValid &&
-                            atlasLineFeatureCount === 0 && (
-                              <p className="text-xs text-destructive">
-                                {t("printLayout.atlas.noLineFeatures")}
-                              </p>
-                            )}
-                          {atlasSegmentValid &&
-                            atlasPageCount >= MAX_LINE_ATLAS_PAGES && (
-                              <p className="text-xs text-destructive">
-                                {t("printLayout.atlas.segmentTruncated", {
-                                  count: MAX_LINE_ATLAS_PAGES,
-                                })}
-                              </p>
-                            )}
+                          {atlasSegmentValid && atlasLineFeatureCount === 0 && (
+                            <p className="text-xs text-destructive">
+                              {t("printLayout.atlas.noLineFeatures")}
+                            </p>
+                          )}
+                          {atlasSegmentValid && atlasPageCount >= MAX_LINE_ATLAS_PAGES && (
+                            <p className="text-xs text-destructive">
+                              {t("printLayout.atlas.segmentTruncated", {
+                                count: MAX_LINE_ATLAS_PAGES,
+                              })}
+                            </p>
+                          )}
                         </div>
                       )}
                       <div className="grid grid-cols-2 gap-3">
@@ -1959,9 +2119,7 @@ export function PrintLayoutDialog({
                             disabled={atlasBusy}
                             onChange={(e) => setAtlasNameField(e.target.value)}
                           >
-                            <option value="">
-                              {t("printLayout.atlas.nameFieldNone")}
-                            </option>
+                            <option value="">{t("printLayout.atlas.nameFieldNone")}</option>
                             {atlasFields.map((f) => (
                               <option key={f} value={f}>
                                 {f}
@@ -1978,27 +2136,19 @@ export function PrintLayoutDialog({
                             value={atlasExtentMode}
                             disabled={atlasBusy}
                             onChange={(e) =>
-                              setAtlasExtentMode(
-                                e.target.value as "margin" | "scale",
-                              )
+                              setAtlasExtentMode(e.target.value as "margin" | "scale")
                             }
                           >
-                            <option value="margin">
-                              {t("printLayout.atlas.extentMargin")}
-                            </option>
+                            <option value="margin">{t("printLayout.atlas.extentMargin")}</option>
                             {isMmPage && (
-                              <option value="scale">
-                                {t("printLayout.atlas.extentScale")}
-                              </option>
+                              <option value="scale">{t("printLayout.atlas.extentScale")}</option>
                             )}
                           </Select>
                         </div>
                       </div>
                       {atlasExtentMode === "margin" ? (
                         <div className="space-y-1.5">
-                          <Label htmlFor="atlas-margin">
-                            {t("printLayout.atlas.marginLabel")}
-                          </Label>
+                          <Label htmlFor="atlas-margin">{t("printLayout.atlas.marginLabel")}</Label>
                           <Input
                             id="atlas-margin"
                             type="number"
@@ -2008,34 +2158,23 @@ export function PrintLayoutDialog({
                             value={atlasMarginPct}
                             onChange={(e) =>
                               setAtlasMarginPct(
-                                Math.max(
-                                  0,
-                                  Math.min(100, Number(e.target.value) || 0),
-                                ),
+                                Math.max(0, Math.min(100, Number(e.target.value) || 0)),
                               )
                             }
                           />
                         </div>
                       ) : (
                         <div className="space-y-1.5">
-                          <Label htmlFor="atlas-scale">
-                            {t("printLayout.atlas.scaleLabel")}
-                          </Label>
+                          <Label htmlFor="atlas-scale">{t("printLayout.atlas.scaleLabel")}</Label>
                           <div className="flex items-center gap-2">
-                            <span className="text-sm text-muted-foreground">
-                              1:
-                            </span>
+                            <span className="text-sm text-muted-foreground">1:</span>
                             <Input
                               id="atlas-scale"
                               inputMode="numeric"
                               disabled={atlasBusy}
                               className="flex-1"
                               value={atlasScale}
-                              onChange={(e) =>
-                                setAtlasScale(
-                                  e.target.value.replace(/[^0-9]/g, ""),
-                                )
-                              }
+                              onChange={(e) => setAtlasScale(e.target.value.replace(/[^0-9]/g, ""))}
                             />
                           </div>
                           {!atlasScaleValid && (
@@ -2044,9 +2183,7 @@ export function PrintLayoutDialog({
                             </p>
                           )}
                           {atlasScaleValid && atlasScaleNotice && (
-                            <p className="text-xs text-destructive">
-                              {atlasScaleNotice}
-                            </p>
+                            <p className="text-xs text-destructive">{atlasScaleNotice}</p>
                           )}
                         </div>
                       )}
@@ -2055,18 +2192,14 @@ export function PrintLayoutDialog({
                       {atlasCoverage === "features" && (
                         <div className="grid grid-cols-2 gap-3">
                           <div className="space-y-1.5">
-                            <Label htmlFor="atlas-sort">
-                              {t("printLayout.atlas.sortField")}
-                            </Label>
+                            <Label htmlFor="atlas-sort">{t("printLayout.atlas.sortField")}</Label>
                             <Select
                               id="atlas-sort"
                               value={atlasSortField}
                               disabled={atlasBusy}
                               onChange={(e) => setAtlasSortField(e.target.value)}
                             >
-                              <option value="">
-                                {t("printLayout.atlas.sortNone")}
-                              </option>
+                              <option value="">{t("printLayout.atlas.sortNone")}</option>
                               {atlasFields.map((f) => (
                                 <option key={f} value={f}>
                                   {f}
@@ -2082,24 +2215,16 @@ export function PrintLayoutDialog({
                               id="atlas-sort-dir"
                               value={atlasSortDescending ? "desc" : "asc"}
                               disabled={atlasBusy || !atlasSortField}
-                              onChange={(e) =>
-                                setAtlasSortDescending(e.target.value === "desc")
-                              }
+                              onChange={(e) => setAtlasSortDescending(e.target.value === "desc")}
                             >
-                              <option value="asc">
-                                {t("printLayout.atlas.sortAsc")}
-                              </option>
-                              <option value="desc">
-                                {t("printLayout.atlas.sortDesc")}
-                              </option>
+                              <option value="asc">{t("printLayout.atlas.sortAsc")}</option>
+                              <option value="desc">{t("printLayout.atlas.sortDesc")}</option>
                             </Select>
                           </div>
                         </div>
                       )}
                       <div className="space-y-1.5">
-                        <Label htmlFor="atlas-filter">
-                          {t("printLayout.atlas.filterLabel")}
-                        </Label>
+                        <Label htmlFor="atlas-filter">{t("printLayout.atlas.filterLabel")}</Label>
                         <Input
                           id="atlas-filter"
                           value={atlasFilter}
@@ -2107,8 +2232,7 @@ export function PrintLayoutDialog({
                           placeholder={t("printLayout.atlas.filterPlaceholder")}
                           onChange={(e) => setAtlasFilter(e.target.value)}
                         />
-                        {deferredAtlasFilter.trim() !== "" &&
-                          !atlasFilterPredicate && (
+                        {deferredAtlasFilter.trim() !== "" && !atlasFilterPredicate && (
                           <p className="text-xs text-destructive">
                             {t("printLayout.atlas.filterError")}
                           </p>
@@ -2122,9 +2246,7 @@ export function PrintLayoutDialog({
                           id="atlas-filename"
                           value={atlasFilenamePattern}
                           disabled={atlasBusy}
-                          onChange={(e) =>
-                            setAtlasFilenamePattern(e.target.value)
-                          }
+                          onChange={(e) => setAtlasFilenamePattern(e.target.value)}
                         />
                       </div>
                       <p className="text-sm text-muted-foreground">
@@ -2151,9 +2273,7 @@ export function PrintLayoutDialog({
             <Separator />
 
             <div className="space-y-2">
-              <p className="text-sm font-medium">
-                {t("printLayout.mapElements")}
-              </p>
+              <p className="text-sm font-medium">{t("printLayout.mapElements")}</p>
               <ToggleField
                 id="el-title"
                 label={t("printLayout.element.title")}
@@ -2234,14 +2354,24 @@ export function PrintLayoutDialog({
                 checked={showCustomLegend}
                 onChange={setShowCustomLegend}
               />
+              <ToggleField
+                id="el-data-table"
+                label={t("printLayout.element.dataTable")}
+                checked={showDataTable}
+                onChange={setShowDataTable}
+              />
+              <ToggleField
+                id="el-data-chart"
+                label={t("printLayout.element.dataChart")}
+                checked={showDataChart}
+                onChange={setShowDataChart}
+              />
             </div>
 
             {showCustomLegend && (
               <div className="space-y-3 rounded-md border p-3">
                 <div className="space-y-1.5">
-                  <Label htmlFor="cl-title">
-                    {t("printLayout.customLegend.title")}
-                  </Label>
+                  <Label htmlFor="cl-title">{t("printLayout.customLegend.title")}</Label>
                   <Input
                     id="cl-title"
                     value={customLegendTitle}
@@ -2260,9 +2390,7 @@ export function PrintLayoutDialog({
                         onChange={(e) =>
                           setCustomLegendEntries((prev) =>
                             prev.map((x) =>
-                              x.id === entry.id
-                                ? { ...x, color: e.target.value }
-                                : x,
+                              x.id === entry.id ? { ...x, color: e.target.value } : x,
                             ),
                           )
                         }
@@ -2274,9 +2402,7 @@ export function PrintLayoutDialog({
                         onChange={(e) =>
                           setCustomLegendEntries((prev) =>
                             prev.map((x) =>
-                              x.id === entry.id
-                                ? { ...x, label: e.target.value }
-                                : x,
+                              x.id === entry.id ? { ...x, label: e.target.value } : x,
                             ),
                           )
                         }
@@ -2286,9 +2412,7 @@ export function PrintLayoutDialog({
                         aria-label={t("printLayout.customLegend.removeItem")}
                         className="shrink-0 text-muted-foreground hover:text-foreground"
                         onClick={() =>
-                          setCustomLegendEntries((prev) =>
-                            prev.filter((x) => x.id !== entry.id),
-                          )
+                          setCustomLegendEntries((prev) => prev.filter((x) => x.id !== entry.id))
                         }
                       >
                         <Trash2 className="h-4 w-4" />
@@ -2314,37 +2438,23 @@ export function PrintLayoutDialog({
                   </Button>
                 </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor="cl-position">
-                    {t("printLayout.customLegend.position")}
-                  </Label>
+                  <Label htmlFor="cl-position">{t("printLayout.customLegend.position")}</Label>
                   <Select
                     id="cl-position"
                     value={customLegendPosition}
                     onChange={(e) =>
-                      setCustomLegendPosition(
-                        e.target.value as typeof customLegendPosition,
-                      )
+                      setCustomLegendPosition(e.target.value as typeof customLegendPosition)
                     }
                   >
-                    <option value="top-left">
-                      {t("printLayout.position.topLeft")}
-                    </option>
-                    <option value="top-right">
-                      {t("printLayout.position.topRight")}
-                    </option>
-                    <option value="bottom-left">
-                      {t("printLayout.position.bottomLeft")}
-                    </option>
-                    <option value="bottom-right">
-                      {t("printLayout.position.bottomRight")}
-                    </option>
+                    <option value="top-left">{t("printLayout.position.topLeft")}</option>
+                    <option value="top-right">{t("printLayout.position.topRight")}</option>
+                    <option value="bottom-left">{t("printLayout.position.bottomLeft")}</option>
+                    <option value="bottom-right">{t("printLayout.position.bottomRight")}</option>
                   </Select>
                 </div>
                 <Separator />
                 <div className="space-y-1.5">
-                  <Label htmlFor="cl-dict">
-                    {t("printLayout.customLegend.importFromDict")}
-                  </Label>
+                  <Label htmlFor="cl-dict">{t("printLayout.customLegend.importFromDict")}</Label>
                   <Textarea
                     id="cl-dict"
                     rows={3}
@@ -2353,11 +2463,7 @@ export function PrintLayoutDialog({
                     placeholder={'{"Label A": "#ff6b6b", "Label B": "#4ecdc4"}'}
                     onChange={(e) => setLegendDict(e.target.value)}
                   />
-                  {legendDictError && (
-                    <p className="text-xs text-destructive">
-                      {legendDictError}
-                    </p>
-                  )}
+                  {legendDictError && <p className="text-xs text-destructive">{legendDictError}</p>}
                   <Button
                     variant="outline"
                     size="sm"
@@ -2373,9 +2479,7 @@ export function PrintLayoutDialog({
             {showColorbar && (
               <div className="space-y-3 rounded-md border p-3">
                 <div className="space-y-1.5">
-                  <Label htmlFor="cb-ramp">
-                    {t("printLayout.colorbar.colormap")}
-                  </Label>
+                  <Label htmlFor="cb-ramp">{t("printLayout.colorbar.colormap")}</Label>
                   <Select
                     id="cb-ramp"
                     value={colorbarRamp}
@@ -2390,9 +2494,7 @@ export function PrintLayoutDialog({
                 </div>
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5">
-                    <Label htmlFor="cb-min">
-                      {t("printLayout.colorbar.min")}
-                    </Label>
+                    <Label htmlFor="cb-min">{t("printLayout.colorbar.min")}</Label>
                     <Input
                       id="cb-min"
                       type="number"
@@ -2401,9 +2503,7 @@ export function PrintLayoutDialog({
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <Label htmlFor="cb-max">
-                      {t("printLayout.colorbar.max")}
-                    </Label>
+                    <Label htmlFor="cb-max">{t("printLayout.colorbar.max")}</Label>
                     <Input
                       id="cb-max"
                       type="number"
@@ -2413,9 +2513,7 @@ export function PrintLayoutDialog({
                   </div>
                 </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor="cb-label">
-                    {t("printLayout.colorbar.label")}
-                  </Label>
+                  <Label htmlFor="cb-label">{t("printLayout.colorbar.label")}</Label>
                   <Input
                     id="cb-label"
                     value={colorbarLabel}
@@ -2425,59 +2523,37 @@ export function PrintLayoutDialog({
                 </div>
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5">
-                    <Label htmlFor="cb-orientation">
-                      {t("printLayout.colorbar.orientation")}
-                    </Label>
+                    <Label htmlFor="cb-orientation">{t("printLayout.colorbar.orientation")}</Label>
                     <Select
                       id="cb-orientation"
                       value={colorbarOrientation}
                       onChange={(e) =>
-                        setColorbarOrientation(
-                          e.target.value as "vertical" | "horizontal",
-                        )
+                        setColorbarOrientation(e.target.value as "vertical" | "horizontal")
                       }
                     >
-                      <option value="vertical">
-                        {t("printLayout.colorbar.vertical")}
-                      </option>
-                      <option value="horizontal">
-                        {t("printLayout.colorbar.horizontal")}
-                      </option>
+                      <option value="vertical">{t("printLayout.colorbar.vertical")}</option>
+                      <option value="horizontal">{t("printLayout.colorbar.horizontal")}</option>
                     </Select>
                   </div>
                   <div className="space-y-1.5">
-                    <Label htmlFor="cb-position">
-                      {t("printLayout.colorbar.position")}
-                    </Label>
+                    <Label htmlFor="cb-position">{t("printLayout.colorbar.position")}</Label>
                     <Select
                       id="cb-position"
                       value={colorbarPosition}
                       onChange={(e) =>
-                        setColorbarPosition(
-                          e.target.value as typeof colorbarPosition,
-                        )
+                        setColorbarPosition(e.target.value as typeof colorbarPosition)
                       }
                     >
-                      <option value="top-left">
-                        {t("printLayout.position.topLeft")}
-                      </option>
-                      <option value="top-right">
-                        {t("printLayout.position.topRight")}
-                      </option>
-                      <option value="bottom-left">
-                        {t("printLayout.position.bottomLeft")}
-                      </option>
-                      <option value="bottom-right">
-                        {t("printLayout.position.bottomRight")}
-                      </option>
+                      <option value="top-left">{t("printLayout.position.topLeft")}</option>
+                      <option value="top-right">{t("printLayout.position.topRight")}</option>
+                      <option value="bottom-left">{t("printLayout.position.bottomLeft")}</option>
+                      <option value="bottom-right">{t("printLayout.position.bottomRight")}</option>
                     </Select>
                   </div>
                 </div>
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <Label htmlFor="cb-length">
-                      {t("printLayout.colorbar.length")}
-                    </Label>
+                    <Label htmlFor="cb-length">{t("printLayout.colorbar.length")}</Label>
                     <span className="text-sm tabular-nums text-muted-foreground">
                       {colorbarLength}%
                     </span>
@@ -2495,11 +2571,295 @@ export function PrintLayoutDialog({
               </div>
             )}
 
+            {/* Attribute-table block settings (GH #1324). */}
+            {showDataTable && (
+              <div className="space-y-3 rounded-md border p-3">
+                {atlasLayers.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">{t("printLayout.atlas.noLayers")}</p>
+                ) : (
+                  <>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="dt-layer">{t("printLayout.dataBlocks.layer")}</Label>
+                      <Select
+                        id="dt-layer"
+                        value={tableLayerId}
+                        onChange={(e) => {
+                          setTableLayerId(e.target.value);
+                          // Column/sort choices belong to the previous layer.
+                          setTableColumns([]);
+                          setTableSortField("");
+                        }}
+                      >
+                        {atlasLayers.map((l) => (
+                          <option key={l.id} value={l.id}>
+                            {l.name}
+                          </option>
+                        ))}
+                      </Select>
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="dt-title">{t("printLayout.dataBlocks.titleLabel")}</Label>
+                      <Input
+                        id="dt-title"
+                        value={tableTitle}
+                        placeholder={tableLayer?.name ?? ""}
+                        onChange={(e) => setTableTitle(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label>{t("printLayout.dataTable.columns")}</Label>
+                      <div className="max-h-40 space-y-1 overflow-auto rounded-md border p-2">
+                        {tableFields.map((f) => (
+                          <label key={f} className="flex cursor-pointer items-center gap-2 text-sm">
+                            <input
+                              type="checkbox"
+                              className="h-4 w-4 accent-primary"
+                              checked={effectiveTableColumns.includes(f)}
+                              onChange={(e) => {
+                                const next = new Set(effectiveTableColumns);
+                                if (e.target.checked) next.add(f);
+                                else next.delete(f);
+                                // Normalize to the layer's field order so the
+                                // printed column order is stable.
+                                setTableColumns(tableFields.filter((c) => next.has(c)));
+                              }}
+                            />
+                            {f}
+                          </label>
+                        ))}
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        {t("printLayout.dataTable.columnsHint", {
+                          count: DEFAULT_TABLE_COLUMNS,
+                        })}
+                      </p>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="dt-sort">{t("printLayout.atlas.sortField")}</Label>
+                        <Select
+                          id="dt-sort"
+                          value={tableSortField}
+                          onChange={(e) => setTableSortField(e.target.value)}
+                        >
+                          <option value="">{t("printLayout.atlas.sortNone")}</option>
+                          {tableFields.map((f) => (
+                            <option key={f} value={f}>
+                              {f}
+                            </option>
+                          ))}
+                        </Select>
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="dt-sort-dir">{t("printLayout.atlas.sortOrder")}</Label>
+                        <Select
+                          id="dt-sort-dir"
+                          value={tableSortDesc ? "desc" : "asc"}
+                          disabled={!tableSortField}
+                          onChange={(e) => setTableSortDesc(e.target.value === "desc")}
+                        >
+                          <option value="asc">{t("printLayout.atlas.sortAsc")}</option>
+                          <option value="desc">{t("printLayout.atlas.sortDesc")}</option>
+                        </Select>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="dt-max-rows">{t("printLayout.dataTable.maxRows")}</Label>
+                        <Input
+                          id="dt-max-rows"
+                          type="number"
+                          min={1}
+                          max={MAX_TABLE_ROWS}
+                          value={tableMaxRows}
+                          onChange={(e) =>
+                            setTableMaxRows(
+                              Math.max(1, Math.min(MAX_TABLE_ROWS, Number(e.target.value) || 1)),
+                            )
+                          }
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="dt-position">{t("printLayout.dataBlocks.position")}</Label>
+                        <Select
+                          id="dt-position"
+                          value={tablePosition}
+                          onChange={(e) => setTablePosition(e.target.value as BodyCorner)}
+                        >
+                          <option value="top-left">{t("printLayout.position.topLeft")}</option>
+                          <option value="top-right">{t("printLayout.position.topRight")}</option>
+                          <option value="bottom-left">
+                            {t("printLayout.position.bottomLeft")}
+                          </option>
+                          <option value="bottom-right">
+                            {t("printLayout.position.bottomRight")}
+                          </option>
+                        </Select>
+                      </div>
+                    </div>
+                    <ToggleField
+                      id="dt-filter-page"
+                      label={t("printLayout.dataBlocks.filterToPage")}
+                      checked={tableFilterToPage}
+                      onChange={setTableFilterToPage}
+                    />
+                    <p className="text-xs text-muted-foreground">
+                      {t("printLayout.dataBlocks.filterToPageHint")}
+                    </p>
+                    {!displayDataBlocks.dataTable && (
+                      <p className="text-xs text-muted-foreground">
+                        {t("printLayout.dataTable.noRows")}
+                      </p>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* Chart block settings (GH #1324). */}
+            {showDataChart && (
+              <div className="space-y-3 rounded-md border p-3">
+                {atlasLayers.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">{t("printLayout.atlas.noLayers")}</p>
+                ) : (
+                  <>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="dc-layer">{t("printLayout.dataBlocks.layer")}</Label>
+                      <Select
+                        id="dc-layer"
+                        value={chartLayerId}
+                        onChange={(e) => {
+                          setChartLayerId(e.target.value);
+                          // Field choices belong to the previous layer.
+                          setChartCategoryField("");
+                          setChartValueField("");
+                        }}
+                      >
+                        {atlasLayers.map((l) => (
+                          <option key={l.id} value={l.id}>
+                            {l.name}
+                          </option>
+                        ))}
+                      </Select>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="dc-type">{t("printLayout.dataChart.type")}</Label>
+                        <Select
+                          id="dc-type"
+                          value={chartType}
+                          onChange={(e) => setChartType(e.target.value as ChartBlockType)}
+                        >
+                          <option value="bar">{t("printLayout.dataChart.typeBar")}</option>
+                          <option value="pie">{t("printLayout.dataChart.typePie")}</option>
+                          <option value="line">{t("printLayout.dataChart.typeLine")}</option>
+                        </Select>
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="dc-position">{t("printLayout.dataBlocks.position")}</Label>
+                        <Select
+                          id="dc-position"
+                          value={chartPosition}
+                          onChange={(e) => setChartPosition(e.target.value as BodyCorner)}
+                        >
+                          <option value="top-left">{t("printLayout.position.topLeft")}</option>
+                          <option value="top-right">{t("printLayout.position.topRight")}</option>
+                          <option value="bottom-left">
+                            {t("printLayout.position.bottomLeft")}
+                          </option>
+                          <option value="bottom-right">
+                            {t("printLayout.position.bottomRight")}
+                          </option>
+                        </Select>
+                      </div>
+                    </div>
+                    {chartType !== "line" && (
+                      <div className="grid grid-cols-2 gap-3">
+                        <div className="space-y-1.5">
+                          <Label htmlFor="dc-category">
+                            {t("printLayout.dataChart.categoryField")}
+                          </Label>
+                          <Select
+                            id="dc-category"
+                            value={effectiveCategoryField}
+                            onChange={(e) => setChartCategoryField(e.target.value)}
+                          >
+                            {chartCategoryOptions.map((f) => (
+                              <option key={f} value={f}>
+                                {f}
+                              </option>
+                            ))}
+                          </Select>
+                        </div>
+                        <div className="space-y-1.5">
+                          <Label htmlFor="dc-aggregation">
+                            {t("printLayout.dataChart.aggregation")}
+                          </Label>
+                          <Select
+                            id="dc-aggregation"
+                            value={chartAggregation}
+                            onChange={(e) => setChartAggregation(e.target.value as BarAggregation)}
+                          >
+                            <option value="count">{t("printLayout.dataChart.aggCount")}</option>
+                            <option value="sum">{t("printLayout.dataChart.aggSum")}</option>
+                            <option value="mean">{t("printLayout.dataChart.aggMean")}</option>
+                          </Select>
+                        </div>
+                      </div>
+                    )}
+                    {chartNeedsValueField && (
+                      <div className="space-y-1.5">
+                        <Label htmlFor="dc-value">{t("printLayout.dataChart.valueField")}</Label>
+                        <Select
+                          id="dc-value"
+                          value={effectiveValueField}
+                          disabled={chartNumericFields.length === 0}
+                          onChange={(e) => setChartValueField(e.target.value)}
+                        >
+                          {chartNumericFields.map((f) => (
+                            <option key={f} value={f}>
+                              {f}
+                            </option>
+                          ))}
+                        </Select>
+                        {chartNumericFields.length === 0 && (
+                          <p className="text-xs text-destructive">
+                            {t("printLayout.dataChart.noNumericFields")}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                    <div className="space-y-1.5">
+                      <Label htmlFor="dc-title">{t("printLayout.dataBlocks.titleLabel")}</Label>
+                      <Input
+                        id="dc-title"
+                        value={chartTitle}
+                        placeholder={chartLayer?.name ?? ""}
+                        onChange={(e) => setChartTitle(e.target.value)}
+                      />
+                    </div>
+                    <ToggleField
+                      id="dc-filter-page"
+                      label={t("printLayout.dataBlocks.filterToPage")}
+                      checked={chartFilterToPage}
+                      onChange={setChartFilterToPage}
+                    />
+                    <p className="text-xs text-muted-foreground">
+                      {t("printLayout.dataBlocks.filterToPageHint")}
+                    </p>
+                    {!displayDataBlocks.dataChart && (
+                      <p className="text-xs text-muted-foreground">
+                        {t("printLayout.dataChart.noData")}
+                      </p>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+
             {showFooter && (
               <div className="space-y-1.5">
-                <Label htmlFor="layout-footer">
-                  {t("printLayout.footerTextLabel")}
-                </Label>
+                <Label htmlFor="layout-footer">{t("printLayout.footerTextLabel")}</Label>
                 <Input
                   id="layout-footer"
                   value={footerText}
@@ -2512,9 +2872,7 @@ export function PrintLayoutDialog({
             {showPageBorder && (
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <Label htmlFor="layout-border-color">
-                    {t("printLayout.borderColor")}
-                  </Label>
+                  <Label htmlFor="layout-border-color">{t("printLayout.borderColor")}</Label>
                   <input
                     id="layout-border-color"
                     type="color"
@@ -2524,9 +2882,7 @@ export function PrintLayoutDialog({
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor="layout-border-width">
-                    {t("printLayout.borderWidth")}
-                  </Label>
+                  <Label htmlFor="layout-border-width">{t("printLayout.borderWidth")}</Label>
                   <Input
                     id="layout-border-width"
                     type="number"
@@ -2534,9 +2890,7 @@ export function PrintLayoutDialog({
                     max={10}
                     value={pageBorderWidth}
                     onChange={(e) =>
-                      setPageBorderWidth(
-                        Math.max(1, Math.min(10, Number(e.target.value) || 1)),
-                      )
+                      setPageBorderWidth(Math.max(1, Math.min(10, Number(e.target.value) || 1)))
                     }
                   />
                 </div>
@@ -2546,9 +2900,7 @@ export function PrintLayoutDialog({
             {showInfoBlock && (
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <Label htmlFor="layout-author">
-                    {t("printLayout.info.author")}
-                  </Label>
+                  <Label htmlFor="layout-author">{t("printLayout.info.author")}</Label>
                   <Input
                     id="layout-author"
                     value={author}
@@ -2557,9 +2909,7 @@ export function PrintLayoutDialog({
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor="layout-project">
-                    {t("printLayout.info.project")}
-                  </Label>
+                  <Label htmlFor="layout-project">{t("printLayout.info.project")}</Label>
                   <Input
                     id="layout-project"
                     value={projectNumber}
@@ -2568,9 +2918,7 @@ export function PrintLayoutDialog({
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor="layout-crs">
-                    {t("printLayout.info.crs")}
-                  </Label>
+                  <Label htmlFor="layout-crs">{t("printLayout.info.crs")}</Label>
                   <Input
                     id="layout-crs"
                     value={crs}
@@ -2579,9 +2927,7 @@ export function PrintLayoutDialog({
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor="layout-revision">
-                    {t("printLayout.info.revision")}
-                  </Label>
+                  <Label htmlFor="layout-revision">{t("printLayout.info.revision")}</Label>
                   <Input
                     id="layout-revision"
                     value={revision}
@@ -2597,24 +2943,18 @@ export function PrintLayoutDialog({
                 <Separator />
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <p className="text-sm font-medium">
-                      {t("printLayout.legend.section")}
-                    </p>
+                    <p className="text-sm font-medium">{t("printLayout.legend.section")}</p>
                     <Button
                       variant="ghost"
                       size="sm"
-                      onClick={() =>
-                        setLegendConfig({ ...DEFAULT_LEGEND_CONFIG })
-                      }
+                      onClick={() => setLegendConfig({ ...DEFAULT_LEGEND_CONFIG })}
                     >
                       <RotateCcw className="me-1.5 h-3.5 w-3.5" />
                       {t("common.reset")}
                     </Button>
                   </div>
                   <div className="space-y-1.5">
-                    <Label htmlFor="legend-title">
-                      {t("printLayout.legend.titleLabel")}
-                    </Label>
+                    <Label htmlFor="legend-title">{t("printLayout.legend.titleLabel")}</Label>
                     <Input
                       id="legend-title"
                       value={legendConfig.title}
@@ -2631,15 +2971,11 @@ export function PrintLayoutDialog({
                     id="legend-group"
                     label={t("printLayout.legend.groupByLayer")}
                     checked={legendConfig.groupByLayer}
-                    onChange={(next) =>
-                      setLegendConfig({ ...legendConfig, groupByLayer: next })
-                    }
+                    onChange={(next) => setLegendConfig({ ...legendConfig, groupByLayer: next })}
                   />
 
                   {editorRows.length === 0 ? (
-                    <p className="text-sm text-muted-foreground">
-                      {t("printLayout.legend.empty")}
-                    </p>
+                    <p className="text-sm text-muted-foreground">{t("printLayout.legend.empty")}</p>
                   ) : (
                     <div className="max-h-56 space-y-1 overflow-auto rounded-md border p-2">
                       {editorRows.map((row) => {
@@ -2666,9 +3002,7 @@ export function PrintLayoutDialog({
                                   type="button"
                                   aria-label={t("printLayout.legend.moveDown")}
                                   className="text-muted-foreground hover:text-foreground disabled:opacity-30"
-                                  disabled={
-                                    entryIndex >= entryIdsInOrder.length - 1
-                                  }
+                                  disabled={entryIndex >= entryIdsInOrder.length - 1}
                                   onClick={() => moveEntry(row.layerId, "down")}
                                 >
                                   <ArrowDown className="h-3 w-3" />
@@ -2677,20 +3011,38 @@ export function PrintLayoutDialog({
                             ) : (
                               <span className="w-3 shrink-0" />
                             )}
-                            {row.color ? (
-                              <span
-                                className="h-3.5 w-3.5 shrink-0 rounded-sm border"
-                                style={{ backgroundColor: row.color }}
-                              />
-                            ) : (
-                              <span className="w-3.5 shrink-0" />
-                            )}
+                            {(() => {
+                              const svgSrc =
+                                row.marker?.shape === "custom" && row.marker.svg
+                                  ? markerIcons.get(row.marker.svg)?.src
+                                  : undefined;
+                              if (svgSrc) {
+                                return (
+                                  <span
+                                    className="h-3.5 w-3.5 shrink-0 rounded-sm border bg-contain bg-center bg-no-repeat"
+                                    // Quote the url(): resolveSvgSource encodes markup with
+                                    // encodeURIComponent, which leaves ( ) unescaped, and an
+                                    // unquoted ) (common in SVG: translate(), rgba(), url(#id))
+                                    // would prematurely close the CSS url() token.
+                                    style={{ backgroundImage: `url("${svgSrc}")` }}
+                                  />
+                                );
+                              }
+                              if (row.color) {
+                                return (
+                                  <span
+                                    className="h-3.5 w-3.5 shrink-0 rounded-sm border"
+                                    style={{ backgroundColor: row.color }}
+                                  />
+                                );
+                              }
+                              return <span className="w-3.5 shrink-0" />;
+                            })()}
                             <Input
                               className="h-7 flex-1 text-sm"
                               value={row.label}
                               placeholder={
-                                row.defaultLabel ||
-                                t("printLayout.legend.labelPlaceholder")
+                                row.defaultLabel || t("printLayout.legend.labelPlaceholder")
                               }
                               onChange={(e) =>
                                 setLegendConfig(
@@ -2712,9 +3064,7 @@ export function PrintLayoutDialog({
                               }
                               className="shrink-0 text-muted-foreground hover:text-foreground"
                               onClick={() =>
-                                setLegendConfig(
-                                  toggleLegendItemHidden(legendConfig, row.key),
-                                )
+                                setLegendConfig(toggleLegendItemHidden(legendConfig, row.key))
                               }
                             >
                               {row.hidden ? (
@@ -2765,9 +3115,7 @@ export function PrintLayoutDialog({
             }`}
           >
             <div className="flex w-full items-center justify-between">
-              <span className="text-sm text-muted-foreground">
-                {t("printLayout.preview")}
-              </span>
+              <span className="text-sm text-muted-foreground">{t("printLayout.preview")}</span>
               {/* In atlas mode, recapture must re-drive the current page
                   (never the plain viewport/extent capture, which would clip to
                   an unrelated print-extent box and skip the fixed-scale
@@ -2807,9 +3155,7 @@ export function PrintLayoutDialog({
                   variant="outline"
                   size="sm"
                   aria-label={t("printLayout.atlas.nextPage")}
-                  disabled={
-                    atlasBusy || clampedAtlasIndex >= atlasPageCount - 1
-                  }
+                  disabled={atlasBusy || clampedAtlasIndex >= atlasPageCount - 1}
                   onClick={() => void goToAtlasPage(clampedAtlasIndex + 1)}
                 >
                   <ChevronRight className="h-4 w-4 rtl:rotate-180" />
@@ -2834,11 +3180,7 @@ export function PrintLayoutDialog({
             >
               {/* The canvas width/height (backing + CSS) are set imperatively in
                   the draw effect to fit this pane, so it scales with the dialog. */}
-              <canvas
-                ref={previewRef}
-                className="shadow-md"
-                style={{ imageRendering: "auto" }}
-              />
+              <canvas ref={previewRef} className="shadow-md" style={{ imageRendering: "auto" }} />
             </div>
             {error && <p className="text-sm text-destructive">{error}</p>}
           </div>
@@ -2868,9 +3210,7 @@ export function PrintLayoutDialog({
             ) : (
               <ClipboardCopy className="me-2 h-4 w-4" />
             )}
-            {copied
-              ? t("printLayout.copied")
-              : t("printLayout.copyToClipboard")}
+            {copied ? t("printLayout.copied") : t("printLayout.copyToClipboard")}
           </Button>
           {/* Equal-weight export buttons: neither format is the "primary" one
               (GH #520). In atlas mode they become the whole-series exports:
@@ -2883,14 +3223,10 @@ export function PrintLayoutDialog({
               atlasConfigBlocked ||
               (atlasEnabled ? !atlasActive : !captured)
             }
-            onClick={() =>
-              void (atlasActive ? handleAtlasExport("zip") : handleExport("png"))
-            }
+            onClick={() => void (atlasActive ? handleAtlasExport("zip") : handleExport("png"))}
           >
             <FileImage className="me-2 h-4 w-4" />
-            {atlasActive
-              ? t("printLayout.atlas.exportZip")
-              : t("printLayout.exportPng")}
+            {atlasActive ? t("printLayout.atlas.exportZip") : t("printLayout.exportPng")}
           </Button>
           <Button
             variant="outline"
@@ -2900,9 +3236,7 @@ export function PrintLayoutDialog({
               atlasConfigBlocked ||
               (atlasEnabled ? !atlasActive : !captured)
             }
-            onClick={() =>
-              void (atlasActive ? handleAtlasExport("pdf") : handleExport("pdf"))
-            }
+            onClick={() => void (atlasActive ? handleAtlasExport("pdf") : handleExport("pdf"))}
           >
             <FileText className="me-2 h-4 w-4" />
             {atlasActive

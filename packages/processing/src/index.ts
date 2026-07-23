@@ -5,7 +5,15 @@ export {
   calculateBoundsAlgorithm,
   countFeaturesAlgorithm,
 } from "./registry";
-export { VECTOR_TOOLS, getVectorTool } from "./vector-tools";
+export {
+  VECTOR_TOOLS,
+  getVectorTool,
+  matchFeaturesByLocation,
+  MAX_CLIENT_PAIRS,
+  SELECT_LOCATION_PREDICATES,
+  type LocationMatches,
+  type SelectLocationPredicate,
+} from "./vector-tools";
 export {
   TOPOLOGY_TOOLS,
   TOPOLOGY_RULES,
@@ -25,11 +33,7 @@ export {
   type ModelStepResult,
   type RunModelOptions,
 } from "./runner";
-export {
-  NETWORK_TOOLS,
-  getNetworkTool,
-  layerToSequencedPoints,
-} from "./network-tools";
+export { NETWORK_TOOLS, getNetworkTool, layerToSequencedPoints } from "./network-tools";
 export {
   STATISTICS_TOOLS,
   getStatisticsTool,
@@ -38,13 +42,10 @@ export {
   getisOrdTool,
   averageNearestNeighborTool,
   kernelDensityTool,
+  emergingHotSpotTool,
+  emergingPattern,
 } from "./statistics-tools";
-export {
-  H3_TOOLS,
-  getH3Tool,
-  createH3GridTool,
-  binPointsTool,
-} from "./h3-tools";
+export { H3_TOOLS, getH3Tool, createH3GridTool, binPointsTool } from "./h3-tools";
 export {
   RASTER_TOOLS,
   getRasterTool,
@@ -213,11 +214,7 @@ export {
   type PmtilesExtractResult,
   type PmtilesSourceInfo,
 } from "./pmtiles-extract";
-export {
-  detectObjects,
-  type Detection,
-  type DetectionOptions,
-} from "./object-detection";
+export { detectObjects, type Detection, type DetectionOptions } from "./object-detection";
 export {
   segmentEverything,
   type SegmentMask,
