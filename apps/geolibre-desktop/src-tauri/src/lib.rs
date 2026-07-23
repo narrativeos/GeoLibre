@@ -2570,7 +2570,7 @@ fn is_geolibre_jupyter_process(pid: i32) -> bool {
     command_line.contains("jupyter_server_config.py") && command_line.contains("geolibre_server")
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn terminate_pid(pid: i32, signal: i32) {
     let _ = unsafe { kill(pid, signal) };
 }
