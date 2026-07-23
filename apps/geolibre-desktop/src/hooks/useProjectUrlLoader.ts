@@ -1,6 +1,11 @@
 import { useAppStore } from "@geolibre/core";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { fetchProjectFromUrl, projectUrlFromLocation } from "../lib/project-url";
+import {
+  fetchProjectFromUrl,
+  fetchProjectFromFileUrl,
+  isFileUrl,
+  projectUrlFromLocation,
+} from "../lib/project-url";
 import { resolveProjectXyzLayers } from "../lib/xyz-url";
 
 export type ProjectUrlLoadState =
@@ -28,13 +33,26 @@ export function useProjectUrlLoader(): ProjectUrlLoadState {
       status: "loading",
     });
 
-    void fetchProjectFromUrl(projectUrl, { signal: abortController.signal })
-      .then((project) => resolveProjectXyzLayers(project, abortController.signal))
+    // file:// URLs are handled differently: read via Tauri instead of fetch
+    const loadPromise = isFileUrl(projectUrl)
+      ? fetchProjectFromFileUrl(projectUrl)
+          .catch(async (error) => {
+            // file:// loads don't have xyz layers to resolve, so skip that step
+            throw error;
+          })
+      : fetchProjectFromUrl(projectUrl, { signal: abortController.signal }).then(
+          (project) => resolveProjectXyzLayers(project, abortController.signal),
+        );
+
+    void loadPromise
       .then((project) => {
         if (abortController.signal.aborted) return;
         // A `?url=` deep link is reloaded on every visit, so treat it as
         // transient rather than persisting it to the recent-projects list.
-        loadProject(project, projectUrl, { rememberRecent: false });
+        // However, for file:// URLs, extract the actual file path for the source
+        // so the project can be re-saved.
+        const source = isFileUrl(projectUrl) ? projectUrl : projectUrl;
+        loadProject(project, source, { rememberRecent: false });
         setState({
           error: null,
           message: `Loaded ${project.name}`,

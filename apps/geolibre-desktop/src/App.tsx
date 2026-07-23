@@ -4,6 +4,7 @@ import { DesktopShell } from "./components/layout/DesktopShell";
 import { OnboardingDialog } from "./components/layout/OnboardingDialog";
 import { UpdateNotificationModal } from "./components/layout/UpdateNotificationModal";
 import { useDesktopSettingsPersistence } from "./hooks/useDesktopSettings";
+import { useLaunchProject } from "./hooks/useLaunchProject";
 import { useLayoutOptions } from "./hooks/useLayoutOptions";
 import { useProjectUrlLoader } from "./hooks/useProjectUrlLoader";
 import { useBeforeUnloadGuard } from "./hooks/useBeforeUnloadGuard";
@@ -24,6 +25,11 @@ export default function App() {
   const { i18n } = useTranslation();
   const layoutOptions = useLayoutOptions();
   const { themeMode, toggleThemeMode } = useThemeMode();
+  // Load a project passed as a command-line argument (e.g. `geolibre /path/to/project.geolibre.json`).
+  // This runs before the URL-based loader so a CLI argument takes precedence.
+  const launchProjectState = useLaunchProject();
+  // Load a project from a URL query parameter (e.g. `?url=https://...`).
+  // Also supports `file://` URLs on desktop.
   const projectUrlLoadState = useProjectUrlLoader();
   const { showOnboarding, dismissOnboarding } = useUiProfileBootstrap();
   const { pending: pendingUpdate, remindLater, skipVersion } = useStartupUpdateCheck();

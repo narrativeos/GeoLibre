@@ -176,9 +176,37 @@ impl Drop for JupyterProcess {
     }
 }
 
+/// State that holds the optional project file path passed via the command line
+/// when the desktop app is launched. The frontend reads this once at startup and
+/// loads the project through the normal `read_project_file` path.
+struct LaunchProjectPath {
+    inner: Mutex<Option<String>>,
+}
+
+/// Parse the first positional argument as a project file path, if it is a
+/// valid GeoLibre project path (`.geolibre` or `.geolibre.json`). Returns `None`
+/// when no argument is given or the path is not an allowed project extension.
+fn parse_launch_project_path() -> Option<String> {
+    let mut args = std::env::args();
+    // Skip the binary name (first arg). Everything after `--` is also ignored
+    // for simplicity: stop at the first `--` flag.
+    args.nth(1).filter(|arg| {
+        !arg.starts_with('-') && is_allowed_project_path(arg)
+    })
+}
+
+#[tauri::command]
+fn get_launch_project_path(state: tauri::State<'_, LaunchProjectPath>) -> Option<String> {
+    // Take the value so a second call returns `None` (prevents re-loading on
+    // hot-reload or an effect re-run).
+    state.inner.lock().unwrap().take()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     configure_linux_webkit();
+
+    let launch_path = parse_launch_project_path();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -198,6 +226,9 @@ pub fn run() {
         .plugin(tauri_plugin_geolocation::init())
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_opener::init())
+        .manage(LaunchProjectPath {
+            inner: Mutex::new(launch_path),
+        })
         .manage(EarthEngineOAuthState::default())
         .manage(MartinServerState {
             process: Mutex::new(None),
@@ -212,6 +243,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             close_oauth_popups,
+            get_launch_project_path,
             native_duckdb::count_native_vector_file_features,
             ensure_martin_binary,
             fetch_url_bytes,

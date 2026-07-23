@@ -1,4 +1,6 @@
 import { parseProject, type GeoLibreProject } from "@geolibre/core";
+import { invoke } from "@tauri-apps/api/core";
+import { isTauri } from "./tauri-io";
 import { normalizeProjectUrl } from "./urls";
 import { WHITEBOX_TOOL_PARAM } from "./whitebox-tool-url";
 
@@ -7,13 +9,74 @@ import { WHITEBOX_TOOL_PARAM } from "./whitebox-tool-url";
 export const PROJECT_URL_PARAMS = ["url", "project", "projectUrl", "project_url"];
 
 /**
+ * Check if a URL is a `file://` URL pointing to a GeoLibre project file.
+ */
+function isFileProjectUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  return (
+    lower.startsWith("file://") &&
+    (lower.endsWith(".geolibre.json") || lower.endsWith(".geolibre"))
+  );
+}
+
+/**
+ * Extract a filesystem path from a `file://` URL.
+ * Handles both POSIX (`file:///path/to/file`) and Windows (`file:///C:/path/to/file`)
+ * formats.
+ */
+function filePathFromUrl(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "file:") return null;
+    // On Windows, parsed.pathname is `/C:/path/to/file`, we need `C:\path\to\file`
+    // On POSIX, parsed.pathname is `/path/to/file` which is already correct
+    let path = decodedURIComponent(parsed.pathname);
+    // Normalize Windows paths: `/C:/path` -> `C:\path`
+    if (/^\/[A-Za-z]:\//.test(path)) {
+      path = path.slice(1).replace(/\//g, "\\");
+    }
+    return path;
+  } catch {
+    return null;
+  }
+}
+
+function decodedURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Fetch a project from a `file://` URL by reading the local file through the
+ * Tauri `read_project_file` command. Returns the parsed project, or throws
+ * a descriptive error.
+ */
+export async function fetchProjectFromFileUrl(url: string): Promise<GeoLibreProject> {
+  if (!isTauri()) {
+    throw new Error(
+      `Local file URLs are only supported in the desktop app: ${url}`,
+    );
+  }
+  const path = filePathFromUrl(url);
+  if (!path) {
+    throw new Error(`Could not extract a file path from: ${url}`);
+  }
+  const contents = await invoke("read_project_file", { path });
+  return parseProject(contents as string);
+}
+
+/**
  * Reads a `.geolibre.json` project URL from the current `window.location` query
  * string, if one is present.
  *
  * Accepts any of {@link PROJECT_URL_PARAMS} or a bare `?https://...` query, and
  * normalizes the value via `normalizeProjectUrl` (absolute http/https only).
+ * Also accepts `file://` URLs on desktop (returned as-is, not normalized).
  *
- * @returns The normalized project URL, or `null` when none is present or valid.
+ * @returns The project URL (http/https/file), or `null` when none is present or valid.
  */
 export function projectUrlFromLocation(): string | null {
   if (typeof window === "undefined") return null;
@@ -28,12 +91,25 @@ export function projectUrlFromLocation(): string | null {
   if (params.get(WHITEBOX_TOOL_PARAM)?.trim()) return null;
   for (const key of PROJECT_URL_PARAMS) {
     const value = params.get(key);
+    if (!value) continue;
+    // Check for file:// URLs first (desktop-only, returned as-is)
+    if (isFileProjectUrl(value)) return value;
+    // Fall back to http/https normalization
     const url = normalizeProjectUrl(value);
     if (url) return url;
   }
 
   const bareQuery = search.startsWith("?") ? safeDecodeURIComponent(search.slice(1)).trim() : "";
+  // Also accept bare file:// URLs
+  if (isFileProjectUrl(bareQuery)) return bareQuery;
   return /^https?:\/\//i.test(bareQuery) ? normalizeProjectUrl(bareQuery) : null;
+}
+
+/**
+ * Check if the given URL string is a `file://` URL (case-insensitive scheme).
+ */
+export function isFileUrl(url: string): boolean {
+  return url.toLowerCase().startsWith("file://");
 }
 
 /**
