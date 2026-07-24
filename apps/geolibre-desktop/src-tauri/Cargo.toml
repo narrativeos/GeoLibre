@@ -42,6 +42,9 @@ tauri-plugin-opener = "2"
 # Persists the fs scope the folder picker grants, so Browser-panel pinned
 # folders stay readable across app restarts (no re-pick required).
 tauri-plugin-persisted-scope = "2"
+# Persists window size, position, and maximized state across sessions, so the
+# desktop app remembers the last layout the user had when closing it.
+tauri-plugin-window-state = "2"
 duckdb = { version = "1.10504.0", features = ["bundled", "parquet"], optional = true }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 # rustls-tls stays the default backend for every request. rustls-tls-native-roots
