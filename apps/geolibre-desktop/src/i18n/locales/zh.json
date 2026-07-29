@@ -3878,5 +3878,121 @@
       "valueMap": "值不在允许列表中",
       "constraint": "不满足约束条件"
     }
+  },
+  "knowledgeGraph": {
+    "title": "知识图谱",
+    "description": "编辑知识图谱数据、节点、边和可视化设置。",
+    "interactionHint": "拖拽节点重新排列 · 滚动缩放 · 点击选择",
+    "tabs": {
+      "overview": "概览",
+      "nodes": "节点",
+      "edges": "边",
+      "visualization": "可视化"
+    },
+    "overview": {
+      "title": "图谱元数据",
+      "titleField": "标题",
+      "descriptionField": "描述",
+      "sourceField": "来源",
+      "timestampField": "时间戳",
+      "summary": "{{nodes}} 个节点，{{edges}} 条边",
+      "titlePlaceholder": "输入图谱标题",
+      "descriptionPlaceholder": "输入描述",
+      "sourcePlaceholder": "例如 hanlp_v2"
+    },
+    "nodes": {
+      "add": "添加节点",
+      "edit": "编辑",
+      "remove": "删除",
+      "removeConfirm": "删除节点 \"{{label}}\"？",
+      "empty": "暂无节点。添加一个开始。",
+      "field": {
+        "label": "标签",
+        "category": "类别",
+        "frequency": "频率",
+        "normalized": "标准化",
+        "geoRefs": "地理引用",
+        "mentions": "提及",
+        "id": "ID"
+      },
+      "labelPlaceholder": "节点标签",
+      "geoRefsCount": "{{count}} 个地理引用",
+      "noGeoRefs": "无地理引用",
+      "mentionsCount": "{{count}} 次提及"
+    },
+    "edges": {
+      "add": "添加边",
+      "edit": "编辑",
+      "remove": "删除",
+      "removeConfirm": "删除边 \"{{label}}\"？",
+      "empty": "暂无边。添加一条连接节点。",
+      "filterBySource": "按源节点筛选",
+      "allNodes": "所有节点",
+      "field": {
+        "source": "源",
+        "target": "目标",
+        "type": "类型",
+        "label": "标签",
+        "predicateVerb": "谓词动词",
+        "confidence": "置信度",
+        "provenance": "来源",
+        "id": "ID"
+      },
+      "edgeBuilder": {
+        "title": "构建边",
+        "description": "选择源节点和目标节点，然后填写边的详细信息。",
+        "selectSource": "选择源节点",
+        "selectTarget": "选择目标节点",
+        "sourceHint": "点击节点设置为源",
+        "targetHint": "点击节点设置为目标",
+        "preview": "{{source}} → {{target}}",
+        "confirm": "添加边",
+        "noSource": "未选择源",
+        "noTarget": "未选择目标"
+      }
+    },
+    "visualization": {
+      "layout": "布局",
+      "showGeoNodes": "在地图上显示地理定位节点",
+      "nodeColors": "节点类别颜色",
+      "edgeWidthByConfidence": "按置信度缩放边宽",
+      "poiHighlight": "POI 高亮",
+      "highlightNodes": "高亮节点",
+      "highlightEdges": "高亮边",
+      "highlightBlocks": "高亮文本块"
+    },
+    "geoRef": {
+      "title": "编辑地理引用",
+      "description": "为此节点添加或删除地理引用。",
+      "add": "添加引用",
+      "remove": "删除",
+      "empty": "暂无地理引用。",
+      "field": {
+        "longitude": "经度",
+        "latitude": "纬度",
+        "pickFromMap": "从地图选择"
+      },
+      "osm": {
+        "type": "OSM 类型",
+        "id": "OSM ID",
+        "displayName": "显示名称"
+      },
+      "pickHint": "点击地图设置坐标，或在下方手动输入。"
+    },
+    "common": {
+      "save": "保存更改",
+      "cancel": "取消",
+      "reset": "重置",
+      "close": "关闭",
+      "add": "添加",
+      "confirmRemove": "删除",
+      "back": "← 返回",
+      "flyTo": "飞至位置",
+      "noData": "未加载知识图谱数据。",
+      "nodes": "节点",
+      "edges": "边",
+      "import": "导入",
+      "export": "导出"
+    }
   }
 }

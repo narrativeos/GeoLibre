@@ -3955,6 +3955,7 @@
   "knowledgeGraph": {
     "title": "Knowledge Graph",
     "description": "Edit the knowledge graph data, nodes, edges, and visualization settings.",
+    "interactionHint": "Drag nodes to rearrange · Scroll to zoom · Click to select",
     "tabs": {
       "overview": "Overview",
       "nodes": "Nodes",
