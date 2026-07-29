@@ -182,6 +182,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
   const isDraggingNodeRef = useRef<string | null>(null);
   const lastMouseRef = useRef({ x: 0, y: 0 });
   const animFrameRef = useRef<number>(0);
+  const needsRedrawRef = useRef(false);
 
   const customColors = knowledgegraph?.visualization?.nodeColors;
   const colors = useMemo(() => ({ ...CATEGORY_COLORS, ...customColors }), [customColors]);
@@ -196,7 +197,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
   }, [knowledgegraph]);
 
   // Limit displayed nodes for performance (show top N by frequency)
-  const MAX_DISPLAYED_NODES = 200;
+  const MAX_DISPLAYED_NODES = 100;
   const displayedNodes = useMemo(() => {
     if (!knowledgegraph) return [];
     return knowledgegraph.nodes
@@ -398,6 +399,16 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
     ctx.restore();
   }, [knowledgegraph, selectedNodeId, hoveredNodeId, nodeMap, colors, connectedNodeIds, displayedEdges]);
 
+  // Schedule a redraw using requestAnimationFrame for smooth interactions
+  const scheduleRedraw = useCallback(() => {
+    if (needsRedrawRef.current) return;
+    needsRedrawRef.current = true;
+    animFrameRef.current = requestAnimationFrame(() => {
+      needsRedrawRef.current = false;
+      drawGraph();
+    });
+  }, [drawGraph]);
+
   // Simulate graph layout when data changes
   useEffect(() => {
     if (!knowledgegraph || !canvasRef.current || displayedNodes.length === 0) return;
@@ -469,13 +480,13 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
         node.x += dx / viewTransformRef.current.scale;
         node.y += dy / viewTransformRef.current.scale;
         node.pinned = true;
-        drawGraph();
+        scheduleRedraw();
       }
     } else if (isPanningRef.current) {
       // Pan view
       viewTransformRef.current.offsetX += dx / viewTransformRef.current.scale;
       viewTransformRef.current.offsetY += dy / viewTransformRef.current.scale;
-      drawGraph();
+      scheduleRedraw();
     } else {
       // Hover detection
       const node = findNodeAtPosition(canvasX, canvasY, canvas.width, canvas.height);
@@ -486,7 +497,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
         canvas.style.cursor = node ? 'pointer' : 'grab';
       }
     }
-  }, [drawGraph, findNodeAtPosition, hoveredNodeId]);
+  }, [scheduleRedraw, findNodeAtPosition, hoveredNodeId]);
 
   const handleCanvasMouseUp = useCallback(() => {
     isDraggingNodeRef.current = null;
@@ -557,8 +568,8 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
     transform.offsetX += (graphAfter.x - graphBefore.x);
     transform.offsetY += (graphAfter.y - graphBefore.y);
     
-    drawGraph();
-  }, [drawGraph, screenToGraph]);
+    scheduleRedraw();
+  }, [scheduleRedraw, screenToGraph]);
 
   // Zoom controls
   const handleZoomIn = useCallback(() => {
