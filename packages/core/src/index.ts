@@ -26,6 +26,10 @@ export {
   parseStoryMapCsv,
 } from "./storymap-io";
 export {
+  serializeKnowledgeGraphJson,
+  parseKnowledgeGraphJson,
+} from "./knowledgegraph-io";
+export {
   clearHistory,
   DEFAULT_COLLABORATION_STATE,
   projectPathLabel,

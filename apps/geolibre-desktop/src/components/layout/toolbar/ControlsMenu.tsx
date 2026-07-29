@@ -36,7 +36,7 @@ import {
   DropdownMenuTrigger,
   Slider,
 } from "@geolibre/ui";
-import { Clapperboard, ClipboardList, LocateFixed, SlidersHorizontal, Video } from "lucide-react";
+import { Clapperboard, ClipboardList, LocateFixed, Network, SlidersHorizontal, Video } from "lucide-react";
 import { type MouseEvent as ReactMouseEvent, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ToolbarPanels } from "../../../hooks/useToolbarPanels";
@@ -153,7 +153,8 @@ export function ControlsMenu({
     show("controls.measure") ||
     show("controls.bookmark") ||
     show("controls.minimap") ||
-    show("controls.viewState");
+    show("controls.viewState") ||
+    show("controls.knowledgeGraph");
 
   return (
     <>
@@ -290,6 +291,13 @@ export function ControlsMenu({
             <DropdownMenuItem onSelect={panels.viewState.toggle}>
               {t("toolbar.item.viewState")}
               {panels.viewState.visible ? " ✓" : ""}
+            </DropdownMenuItem>
+          )}
+          {show("controls.knowledgeGraph") && (
+            <DropdownMenuItem onSelect={panels.knowledgeGraph.toggle}>
+              <Network className="me-2 h-3.5 w-3.5" />
+              Knowledge Graph
+              {panels.knowledgeGraph.visible ? " ✓" : ""}
             </DropdownMenuItem>
           )}
           {anyMiddleControls &&

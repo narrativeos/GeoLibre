@@ -23,6 +23,7 @@ import {
   History,
   LayoutGrid,
   Link2,
+  Network,
   Printer,
   Save,
   Share2,
@@ -74,6 +75,7 @@ export function ProjectMenu({
   const forgetRecentProject = useAppStore((s) => s.forgetRecentProject);
   const clearRecentProjects = useAppStore((s) => s.clearRecentProjects);
   const setStorymapPanelOpen = useAppStore((s) => s.setStorymapPanelOpen);
+  const setKnowledgegraphEditorOpen = useAppStore((s) => s.setKnowledgegraphEditorOpen);
   const uiProfile = useDesktopSettingsStore((s) => s.desktopSettings.uiProfile);
   const show = (id: string) => isMenuItemVisible(uiProfile, id);
   // Group-visibility flags so the separators between groups aren't left orphaned
@@ -243,6 +245,12 @@ export function ProjectMenu({
               {t("toolbar.item.storymapEllipsis")}
             </DropdownMenuItem>
           </>
+        )}
+        {show("project.knowledgegraph") && (
+          <DropdownMenuItem onSelect={() => setKnowledgegraphEditorOpen(true)}>
+            <Network className="me-2 h-3.5 w-3.5" />
+            Knowledge Graph
+          </DropdownMenuItem>
         )}
       </DropdownMenuContent>
     </DropdownMenu>

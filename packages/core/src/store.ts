@@ -55,6 +55,7 @@ import {
   type StoryChapter,
   type StoryMap,
   type StyleLibraryEntry,
+  type KnowledgeGraph,
 } from "./types";
 import { hasSimpleStyleProperties } from "./vector-color";
 import {
@@ -186,6 +187,8 @@ export interface AppState {
   projectPlugins: ProjectPluginState | null;
   legend: LegendConfig;
   storymap: StoryMap | null;
+  /** Knowledge graph derived from NLP analysis (entity-relation overlay). */
+  knowledgegraph: KnowledgeGraph | null;
   /** Saved processing pipelines (batch/model chaining; issue #344). */
   models: ProcessingModel[];
   /**
@@ -270,6 +273,10 @@ export interface AppState {
     dashboardOpen: boolean;
     storymapPanelOpen: boolean;
     storymapPresenting: boolean;
+    /** Knowledge Graph editor dialog (Project menu). */
+    knowledgegraphEditorOpen: boolean;
+    /** Knowledge Graph on-map visualization overlay (Controls menu). */
+    knowledgegraphVizEnabled: boolean;
     // True when the active presentation was launched from the editor, so exiting
     // it reopens the Story Map editor instead of dropping to the bare map
     // (#918). Auto-presented projects (opened for viewing) leave this false.
@@ -450,6 +457,9 @@ export interface AppState {
 
   setStorymap: (storymap: StoryMap | null) => void;
   updateStorymapSettings: (patch: Partial<Omit<StoryMap, "chapters">>) => void;
+  setKnowledgegraph: (kg: KnowledgeGraph | null) => void;
+  setKnowledgegraphEditorOpen: (open: boolean) => void;
+  setKnowledgegraphVizEnabled: (enabled: boolean) => void;
   addStoryChapter: (chapter: StoryChapter, atIndex?: number) => void;
   updateStoryChapter: (id: string, patch: Partial<StoryChapter>) => void;
   removeStoryChapter: (id: string) => void;
@@ -757,6 +767,7 @@ export const useAppStore = create<AppState>()(
       projectPlugins: null,
       legend: { ...DEFAULT_LEGEND_CONFIG },
       storymap: null,
+      knowledgegraph: null,
       models: [],
       styleLibrary: [],
       projectStyleLibrary: [],
@@ -800,6 +811,8 @@ export const useAppStore = create<AppState>()(
         dashboardOpen: false,
         storymapPanelOpen: false,
         storymapPresenting: false,
+        knowledgegraphEditorOpen: false,
+        knowledgegraphVizEnabled: false,
         storymapReturnToEditor: false,
         storymapComposingId: null,
         modelBuilderOpen: false,
@@ -1222,6 +1235,14 @@ export const useAppStore = create<AppState>()(
           storymap: { ...(s.storymap ?? DEFAULT_STORY_MAP), ...patch },
           isDirty: true,
         })),
+      setKnowledgegraph: (kg) => {
+        console.log("[KG] setKnowledgegraph:", kg ? `${kg.title} (${kg.nodes.length} nodes, ${kg.edges.length} edges)` : "null");
+        set({ knowledgegraph: kg, isDirty: true });
+      },
+      setKnowledgegraphEditorOpen: (open) =>
+        set((s) => ({ ui: { ...s.ui, knowledgegraphEditorOpen: open } })),
+      setKnowledgegraphVizEnabled: (enabled) =>
+        set((s) => ({ ui: { ...s.ui, knowledgegraphVizEnabled: enabled } })),
       addStoryChapter: (chapter, atIndex) =>
         set((s) => {
           const base = s.storymap ?? DEFAULT_STORY_MAP;

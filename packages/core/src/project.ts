@@ -1,5 +1,6 @@
 import {
   DEFAULT_BASEMAP,
+  DEFAULT_KNOWLEDGE_GRAPH,
   DEFAULT_LAYER_STYLE,
   DEFAULT_LEGEND_CONFIG,
   DEFAULT_PROJECT_PREFERENCES,
@@ -15,6 +16,13 @@ import {
   type DashboardWidgetType,
   type GeoLibreLayer,
   type GeoLibreProject,
+  type KnowledgeGraph,
+  type KGNode,
+  type KGEdge,
+  type KGMention,
+  type KGProvenance,
+  type KGGeoRef,
+  type KGVisualization,
   type LayerGroup,
   type LayerStyle,
   type LegendConfig,
@@ -98,7 +106,11 @@ export function serializeProject(project: GeoLibreProject): string {
 
 export function parseProject(json: string): GeoLibreProject {
   const data = JSON.parse(json) as Partial<GeoLibreProject>;
+  // Support both camelCase (external tools) and lowercase (GeoLibre standard) field names
+  const rawKnowledgeGraph = (data as any).knowledgeGraph ?? data.knowledgegraph;
+  console.log("[KG] parseProject: parsed JSON - has knowledgegraph:", !!rawKnowledgeGraph, "version:", data.version, "name:", data.name);
   if (!data.version || !data.name || !data.mapView) {
+    console.error("[KG] parseProject: missing required fields - version:", !!data.version, "name:", !!data.name, "mapView:", !!data.mapView);
     throw new Error("Invalid GeoLibre project: missing required fields");
   }
   const layerGroups = normalizeLayerGroups(data.layerGroups);
@@ -131,6 +143,7 @@ export function parseProject(json: string): GeoLibreProject {
     plugins: normalizeProjectPlugins(data.plugins) ?? undefined,
     legend: normalizeLegendConfig(data.legend),
     storymap: normalizeStoryMap(data.storymap) ?? undefined,
+    knowledgegraph: normalizeKnowledgeGraph(rawKnowledgeGraph) ?? undefined,
     models: normalizeModels(data.models) ?? undefined,
     processingHistory: normalizeProcessingHistory(data.processingHistory) ?? undefined,
     widgets: normalizeWidgets(data.widgets) ?? undefined,
@@ -224,6 +237,187 @@ function normalizeLegendConfig(legend: unknown): LegendConfig | undefined {
     order,
     overrides,
   };
+}
+
+/**
+ * Validate and coerce a knowledge graph loaded from an untrusted project file.
+ *
+ * Returns null when the value carries no nodes so empty graphs stay out of the
+ * saved project, mirroring how plugins are only persisted when present.
+ *
+ * @param knowledgegraph Raw value read from the project JSON.
+ * @returns A normalized knowledge graph, or null when there is nothing to keep.
+ */
+export function normalizeKnowledgeGraph(knowledgegraph: unknown): KnowledgeGraph | null {
+  if (!knowledgegraph || typeof knowledgegraph !== "object") {
+    console.log("[KG] normalizeKnowledgeGraph: input is not an object, skipping");
+    return null;
+  }
+  const candidate = knowledgegraph as Partial<KnowledgeGraph>;
+  const title = normalizeString(candidate.title);
+  const description = normalizeString(candidate.description);
+  const source = normalizeString(candidate.source);
+  const timestamp = normalizeString(candidate.timestamp);
+  if (!title || !description || !source || !timestamp) {
+    console.log("[KG] normalizeKnowledgeGraph: missing required fields", {
+      title: !!title,
+      description: !!description,
+      source: !!source,
+      timestamp: !!timestamp,
+    });
+    return null;
+  }
+
+  const nodes = Array.isArray(candidate.nodes)
+    ? candidate.nodes.map(normalizeKGNode).filter((n): n is KGNode => Boolean(n))
+    : [];
+  const edges = Array.isArray(candidate.edges)
+    ? candidate.edges.map(normalizeKGEdge).filter((e): e is KGEdge => Boolean(e))
+    : [];
+
+  console.log("[KG] normalizeKnowledgeGraph: normalized", title, "- nodes:", nodes.length, "edges:", edges.length);
+
+  const result: KnowledgeGraph = {
+    title,
+    description,
+    source,
+    timestamp,
+    nodes,
+    edges,
+  };
+  if (candidate.visualization) {
+    const v = normalizeKGVisualization(candidate.visualization);
+    if (v.layout) result.visualization = v as KGVisualization;
+  }
+  return result;
+}
+
+function normalizeKGNode(node: unknown): KGNode | null {
+  if (!node || typeof node !== "object") return null;
+  const candidate = node as Partial<KGNode>;
+  const id = normalizeString(candidate.id);
+  const label = normalizeString(candidate.label);
+  const normalized = normalizeString(candidate.normalized);
+  const category = candidate.category;
+  if (!id || !label || !normalized || !category) return null;
+  const frequency = normalizeNumber(candidate.frequency, 0);
+  const mentions = Array.isArray(candidate.mentions)
+    ? candidate.mentions.map(normalizeKGMention).filter((m): m is KGMention => Boolean(m))
+    : [];
+  return {
+    id,
+    label,
+    normalized,
+    category,
+    frequency,
+    ...(candidate.geoRefs ? { geoRefs: normalizeKGGeoRefs(candidate.geoRefs) } : {}),
+    mentions,
+  };
+}
+
+function normalizeKGMention(raw: unknown): KGMention | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Partial<KGMention>;
+  const blockId = normalizeString(candidate.blockId);
+  if (!blockId) return null;
+  const span = Array.isArray(candidate.span) && candidate.span.length === 2 && candidate.span.every((n) => Number.isFinite(n))
+    ? [Number(candidate.span[0]), Number(candidate.span[1])]
+    : undefined;
+  const confidence = Number.isFinite(candidate.confidence) ? Number(candidate.confidence) : 0;
+  const result: KGMention = {
+    blockId,
+    span: span as [number, number],
+    confidence,
+  };
+  const syntacticRole = normalizeString(candidate.syntacticRole);
+  if (syntacticRole) result.syntacticRole = syntacticRole;
+  const governingVerb = normalizeString(candidate.governingVerb);
+  if (governingVerb) result.governingVerb = governingVerb;
+  return result;
+}
+
+function normalizeKGGeoRefs(value: unknown): KGGeoRef[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((ref): KGGeoRef | null => {
+      if (!ref || typeof ref !== "object") return null;
+      const candidate = ref as Partial<KGGeoRef>;
+      const sourceBlockIds = Array.isArray(candidate.sourceBlockIds)
+        ? uniqueStrings(candidate.sourceBlockIds)
+        : [];
+      if (sourceBlockIds.length === 0) return null;
+      const geoRef: KGGeoRef = { sourceBlockIds };
+      if (candidate.location && typeof candidate.location === "object") {
+        const loc = candidate.location as { lng?: number; lat?: number };
+        if (Number.isFinite(loc.lng) && Number.isFinite(loc.lat)) {
+          geoRef.location = { lng: Number(loc.lng), lat: Number(loc.lat) };
+        }
+      }
+      if (candidate.osm && typeof candidate.osm === "object") {
+        const osm = candidate.osm as { osmType?: string; osmId?: number; placeId?: string; displayName?: string; className?: string; featureType?: string };
+        const osmTypeVal = typeof osm.osmType === "string" ? osm.osmType : "";
+        if (["node", "way", "relation"].includes(osmTypeVal) && Number.isFinite(osm.osmId)) {
+          geoRef.osm = {
+            osmType: osmTypeVal as "node" | "way" | "relation",
+            osmId: Number(osm.osmId),
+            placeId: osm.placeId ?? "",
+            displayName: osm.displayName ?? "",
+            className: osm.className ?? "",
+            featureType: osm.featureType ?? "",
+          };
+        }
+      }
+      return geoRef;
+    })
+    .filter((ref): ref is KGGeoRef => Boolean(ref));
+}
+
+function normalizeKGEdge(edge: unknown): KGEdge | null {
+  if (!edge || typeof edge !== "object") return null;
+  const candidate = edge as Partial<KGEdge>;
+  const id = normalizeString(candidate.id);
+  const sourceId = normalizeString(candidate.sourceId);
+  const targetId = normalizeString(candidate.targetId);
+  const type = candidate.type;
+  const label = normalizeString(candidate.label);
+  if (!id || !sourceId || !targetId || !type || !label) return null;
+  const edgeData: KGEdge = {
+    id,
+    sourceId,
+    targetId,
+    type,
+    label,
+    confidence: Number.isFinite(candidate.confidence) ? Number(candidate.confidence) : 0,
+    provenance: normalizeKGProvenance(candidate.provenance),
+  };
+  const predicateVerb = normalizeString(candidate.predicateVerb);
+  if (predicateVerb) edgeData.predicateVerb = predicateVerb;
+  return edgeData;
+}
+
+function normalizeKGProvenance(value: unknown): KGProvenance {
+  if (!value || typeof value !== "object") return { blockId: "", evidence: "", source: "", confidence: 0 };
+  const candidate = value as Partial<KGProvenance>;
+  return {
+    blockId: normalizeString(candidate.blockId),
+    evidence: normalizeString(candidate.evidence),
+    source: normalizeString(candidate.source),
+    confidence: Number.isFinite(candidate.confidence) ? Number(candidate.confidence) : 0,
+  };
+}
+
+function normalizeKGVisualization(value: unknown): Partial<KGVisualization> {
+  if (!value || typeof value !== "object") return {};
+  const candidate = value as Partial<KGVisualization>;
+  const result: Partial<KGVisualization> = {};
+  if (typeof candidate.layout === "string") result.layout = candidate.layout;
+  if (typeof candidate.showGeoNodes === "boolean") result.showGeoNodes = candidate.showGeoNodes;
+  if (candidate.nodeColors && typeof candidate.nodeColors === "object") {
+    result.nodeColors = candidate.nodeColors as Record<string, string>;
+  }
+  if (typeof candidate.edgeWidthByConfidence === "boolean") result.edgeWidthByConfidence = candidate.edgeWidthByConfidence;
+  if (candidate.poiHighlight && typeof candidate.poiHighlight === "object") result.poiHighlight = candidate.poiHighlight;
+  return result;
 }
 
 /**
@@ -1007,6 +1201,7 @@ export function projectFromStore(state: {
   plugins?: ProjectPluginState | null;
   legend?: LegendConfig | null;
   storymap?: StoryMap | null;
+  knowledgegraph?: KnowledgeGraph | null;
   models?: ProcessingModel[] | null;
   processingHistory?: ProcessingRun[] | null;
   widgets?: DashboardWidget[] | null;
@@ -1025,6 +1220,7 @@ export function projectFromStore(state: {
   const plugins = normalizeProjectPlugins(state.plugins);
   const legend = normalizeLegendConfig(state.legend);
   const storymap = normalizeStoryMap(state.storymap);
+  const knowledgegraph = normalizeKnowledgeGraph(state.knowledgegraph);
   const models = normalizeModels(state.models);
   const processingHistory = normalizeProcessingHistory(state.processingHistory);
   const widgets = normalizeWidgets(state.widgets);
@@ -1062,6 +1258,7 @@ export function projectFromStore(state: {
     ...(plugins ? { plugins } : {}),
     ...(legend ? { legend } : {}),
     ...(storymap ? { storymap } : {}),
+    ...(knowledgegraph ? { knowledgegraph } : {}),
     ...(models ? { models } : {}),
     ...(processingHistory ? { processingHistory } : {}),
     ...(widgets ? { widgets } : {}),
@@ -1175,6 +1372,7 @@ export function applyProjectToStore(project: GeoLibreProject): {
   projectPlugins: ProjectPluginState | null;
   legend: LegendConfig;
   storymap: StoryMap | null;
+  knowledgegraph: KnowledgeGraph | null;
   models: ProcessingModel[];
   processingHistory: ProcessingRun[];
   widgets: DashboardWidget[];
@@ -1228,6 +1426,7 @@ export function applyProjectToStore(project: GeoLibreProject): {
     projectPlugins: normalizeProjectPlugins(project.plugins),
     legend: normalizeLegendConfig(project.legend) ?? { ...DEFAULT_LEGEND_CONFIG },
     storymap: normalizeStoryMap(project.storymap),
+    knowledgegraph: normalizeKnowledgeGraph(project.knowledgegraph),
     models: normalizeModels(project.models) ?? [],
     processingHistory: normalizeProcessingHistory(project.processingHistory) ?? [],
     widgets: normalizeWidgets(project.widgets) ?? [],

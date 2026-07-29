@@ -3951,5 +3951,120 @@
       "valueMap": "Value is not in the allowed list",
       "constraint": "Constraint not satisfied"
     }
+  },
+  "knowledgeGraph": {
+    "title": "Knowledge Graph",
+    "description": "Edit the knowledge graph data, nodes, edges, and visualization settings.",
+    "tabs": {
+      "overview": "Overview",
+      "nodes": "Nodes",
+      "edges": "Edges",
+      "visualization": "Visualization"
+    },
+    "overview": {
+      "title": "Graph Metadata",
+      "titleField": "Title",
+      "descriptionField": "Description",
+      "sourceField": "Source",
+      "timestampField": "Timestamp",
+      "summary": "{{nodes}} nodes, {{edges}} edges",
+      "titlePlaceholder": "Enter graph title",
+      "descriptionPlaceholder": "Enter description",
+      "sourcePlaceholder": "e.g. hanlp_v2"
+    },
+    "nodes": {
+      "add": "Add Node",
+      "edit": "Edit",
+      "remove": "Remove",
+      "removeConfirm": "Remove node \"{{label}}\"?",
+      "empty": "No nodes yet. Add one to get started.",
+      "field": {
+        "label": "Label",
+        "category": "Category",
+        "frequency": "Frequency",
+        "normalized": "Normalized",
+        "geoRefs": "Geo References",
+        "mentions": "Mentions",
+        "id": "ID"
+      },
+      "labelPlaceholder": "Node label",
+      "geoRefsCount": "{{count}} geo refs",
+      "noGeoRefs": "No geo references",
+      "mentionsCount": "{{count}} mentions"
+    },
+    "edges": {
+      "add": "Add Edge",
+      "edit": "Edit",
+      "remove": "Remove",
+      "removeConfirm": "Remove edge \"{{label}}\"?",
+      "empty": "No edges yet. Add one to connect nodes.",
+      "filterBySource": "Filter by source node",
+      "allNodes": "All nodes",
+      "field": {
+        "source": "Source",
+        "target": "Target",
+        "type": "Type",
+        "label": "Label",
+        "predicateVerb": "Predicate Verb",
+        "confidence": "Confidence",
+        "provenance": "Provenance",
+        "id": "ID"
+      },
+      "edgeBuilder": {
+        "title": "Build Edge",
+        "description": "Select source and target nodes, then fill in the edge details.",
+        "selectSource": "Select source node",
+        "selectTarget": "Select target node",
+        "sourceHint": "Click a node to set it as source",
+        "targetHint": "Click a node to set it as target",
+        "preview": "{{source}} → {{target}}",
+        "confirm": "Add Edge",
+        "noSource": "No source selected",
+        "noTarget": "No target selected"
+      }
+    },
+    "visualization": {
+      "layout": "Layout",
+      "showGeoNodes": "Show geo-located nodes on map",
+      "nodeColors": "Node category colors",
+      "edgeWidthByConfidence": "Scale edge width by confidence",
+      "poiHighlight": "POI Highlight",
+      "highlightNodes": "Highlight nodes",
+      "highlightEdges": "Highlight edges",
+      "highlightBlocks": "Highlight blocks"
+    },
+    "geoRef": {
+      "title": "Edit Geo References",
+      "description": "Add or remove geographic references for this node.",
+      "add": "Add Reference",
+      "remove": "Remove",
+      "empty": "No geo references yet.",
+      "field": {
+        "longitude": "Longitude",
+        "latitude": "Latitude",
+        "pickFromMap": "Pick from map"
+      },
+      "osm": {
+        "type": "OSM Type",
+        "id": "OSM ID",
+        "displayName": "Display Name"
+      },
+      "pickHint": "Click on the map to set coordinates, or enter them manually below."
+    },
+    "common": {
+      "save": "Save Changes",
+      "cancel": "Cancel",
+      "reset": "Reset",
+      "close": "Close",
+      "add": "Add",
+      "confirmRemove": "Remove",
+      "back": "← Back",
+      "flyTo": "Fly to Location",
+      "noData": "No knowledge graph data loaded.",
+      "nodes": "nodes",
+      "edges": "edges",
+      "import": "Import",
+      "export": "Export"
+    }
   }
 }

@@ -51,6 +51,7 @@ import {
   subscribeViewStatePanel,
   toggleEarthEnginePanel,
 } from "@geolibre/plugins";
+import { useAppStore } from "@geolibre/core";
 import { useSyncExternalStore } from "react";
 import type { AppApi } from "../components/layout/toolbar/constants";
 
@@ -75,6 +76,7 @@ export interface ToolbarPanels {
   minimap: ToolbarPanel;
   viewState: ToolbarPanel;
   earthEngine: ToolbarPanel;
+  knowledgeGraph: ToolbarPanel;
 }
 
 /**
@@ -272,6 +274,16 @@ export function useToolbarPanels(appApi: AppApi): ToolbarPanels {
     earthEngine: {
       visible: earthEngineVisible,
       toggle: () => toggleEarthEnginePanel(appApi),
+    },
+    knowledgeGraph: {
+      get visible() {
+        return useAppStore.getState().ui.knowledgegraphVizEnabled;
+      },
+      toggle: () => {
+        useAppStore.getState().setKnowledgegraphVizEnabled(
+          !useAppStore.getState().ui.knowledgegraphVizEnabled,
+        );
+      },
     },
   };
 }

@@ -133,6 +133,8 @@ import { Layers, SlidersHorizontal } from "lucide-react";
 import { StoryMapComposeBar } from "../storymap/StoryMapComposeBar";
 import { StoryMapPanel } from "../storymap/StoryMapPanel";
 import { StoryMapPresenter } from "../storymap/StoryMapPresenter";
+import { KnowledgeGraphEditor } from "../knowledgegraph/KnowledgeGraphEditor";
+import { KnowledgeGraphViz } from "../knowledgegraph/KnowledgeGraphViz";
 import { DiagnosticsDialog } from "./DiagnosticsDialog";
 import { FileNamePromptDialog } from "./FileNamePromptDialog";
 import { ProjectPluginTrustDialog } from "./ProjectPluginTrustDialog";
@@ -636,6 +638,18 @@ export function DesktopShell({
   const projectFiles = useProjectFileActions(mapControllerRef);
   const notebookOpen = useAppStore((s) => s.ui.notebookOpen);
   const storymapPresenting = useAppStore((s) => s.ui.storymapPresenting);
+  // Auto-open the knowledge graph viz panel when a project with knowledge graph
+  // data is loaded, so the user sees it on the map without having to find the
+  // Controls menu entry.
+  const knowledgegraph = useAppStore((s) => s.knowledgegraph);
+  const setKnowledgegraphVizEnabled = useAppStore((s) => s.setKnowledgegraphVizEnabled);
+  const knowledgegraphVizEnabled = useAppStore((s) => s.ui.knowledgegraphVizEnabled);
+  useEffect(() => {
+    if (knowledgegraph && !knowledgegraphVizEnabled) {
+      console.log("[KG] DesktopShell: knowledgegraph detected, auto-enabling viz panel - title:", knowledgegraph.title, "nodes:", knowledgegraph.nodes.length, "edges:", knowledgegraph.edges.length);
+      setKnowledgegraphVizEnabled(true);
+    }
+  }, [knowledgegraph, knowledgegraphVizEnabled, setKnowledgegraphVizEnabled]);
   // A plugin panel docks at one of four positions beside the Layers/Style
   // panels and the user steps it between them; the built-in panel on the docked
   // side collapses to its rail while the plugin panel is expanded next to it
@@ -2006,6 +2020,9 @@ export function DesktopShell({
           <SectionErrorBoundary label="Route animation panel">
             <RouteAnimationPanel mapControllerRef={mapControllerRef} />
           </SectionErrorBoundary>
+          <SectionErrorBoundary label="Knowledge graph">
+            <KnowledgeGraphViz mapControllerRef={mapControllerRef} />
+          </SectionErrorBoundary>
           <KnowledgeCardConsentDialog
             open={knowledgeNoticeOpen}
             onOpenChange={(open) => {
@@ -2214,6 +2231,7 @@ export function DesktopShell({
       </Suspense>
       <StoryMapPanel mapControllerRef={mapControllerRef} />
       <StoryMapPresenter mapControllerRef={mapControllerRef} />
+      <KnowledgeGraphEditor mapControllerRef={mapControllerRef} />
       <div
         ref={verticalResizeGuideRef}
         className="pointer-events-none fixed bottom-7 top-11 z-50 hidden w-px bg-primary shadow-[0_0_0_1px_hsl(var(--primary)/0.25)]"
