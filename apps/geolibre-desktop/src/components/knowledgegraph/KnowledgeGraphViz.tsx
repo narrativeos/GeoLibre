@@ -8,8 +8,7 @@ import {
 import type { MapController } from "@geolibre/map";
 import { Button, ScrollArea } from "@geolibre/ui";
 import { GripVertical, Network, X, ChevronUp, ChevronDown } from "lucide-react";
-// @ts-expect-error @antv/g6 v4 lacks TypeScript declarations
-import G6 from "@antv/g6";
+import { Graph } from "@antv/g6";
 
 interface KnowledgeGraphVizProps {
   mapControllerRef: React.RefObject<MapController | null>;
@@ -26,7 +25,7 @@ const CATEGORY_COLORS: Record<string, string> = {
 };
 
 /**
- * Knowledge graph visualization panel using AntV G6.
+ * Knowledge graph visualization panel using AntV G6 v5.
  */
 export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) {
   const { t } = useTranslation();
@@ -46,7 +45,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
   }));
   const panelRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const graphRef = useRef<G6.Graph | null>(null);
+  const graphRef = useRef<Graph | null>(null);
 
   const customColors = knowledgegraph?.visualization?.nodeColors;
   const colors = useMemo(() => ({ ...CATEGORY_COLORS, ...customColors }), [customColors]);
@@ -106,7 +105,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
 
   const selectedNode = selectedNodeId ? nodeMap.get(selectedNodeId) : null;
 
-  // Initialize G6 graph
+  // Initialize G6 v5 graph
   useEffect(() => {
     if (!containerRef.current || !knowledgegraph || displayedNodes.length === 0) return;
 
@@ -120,66 +119,67 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
     const width = container.clientWidth || 640;
     const height = container.clientHeight || 420;
 
-    // Transform data to G6 format
-    const nodes = displayedNodes.map((node) => ({
-      id: node.id,
-      label: node.label,
-      category: node.category,
-      frequency: node.frequency,
-      style: {
-        fill: colors[node.category] || "#888",
-        lineWidth: 1,
-      },
-      size: Math.max(20, Math.min(40, 20 + node.frequency * 2)),
-    }));
+    // Transform data to G6 v5 format
+    const graphData = {
+      nodes: displayedNodes.map((node) => ({
+        id: node.id,
+        data: {
+          label: node.label,
+          category: node.category,
+          frequency: node.frequency,
+        },
+        style: {
+          fill: colors[node.category] || "#888",
+          stroke: '#fff',
+          lineWidth: 2,
+          radius: Math.max(10, Math.min(20, 10 + node.frequency)),
+          labelFill: '#333',
+          labelFontSize: 10,
+        },
+      })),
+      edges: displayedEdges.map((edge) => ({
+        source: edge.sourceId,
+        target: edge.targetId,
+        data: {
+          label: edge.label || edge.type,
+        },
+        style: {
+          stroke: '#a0a0a0',
+          lineWidth: 1,
+        },
+      })),
+    };
 
-    const edges = displayedEdges.map((edge) => ({
-      source: edge.sourceId,
-      target: edge.targetId,
-      label: edge.label || edge.type,
-      style: {
-        stroke: "#a0a0a0",
-        lineWidth: 1,
-        fill: 'transparent',
-      },
-    }));
-
-    const graph = new G6.Graph({
+    const graph = new Graph({
       container,
       width,
       height,
-      modes: {
-        default: ['drag-canvas', 'zoom-canvas', 'drag-node'],
+      data: graphData,
+      node: {
+        type: 'circle-node',
+      },
+      edge: {
+        type: 'line-edge',
       },
       layout: {
         type: 'force',
         preventOverlap: true,
         nodeSize: 30,
         linkDistance: 100,
-        iterate: 300,
+        iterations: 300,
       },
-      defaultEdge: {
-        type: 'line',
-        style: {
-          stroke: '#a0a0a0',
-          lineWidth: 1,
-        },
-      },
-      defaultNode: {
-        type: 'circle',
-        style: {
-          lineWidth: 2,
-        },
-      },
-      animate: true,
+      behaviors: [
+        { type: 'drag-canvas' },
+        { type: 'zoom-canvas' },
+        { type: 'drag-element' },
+      ],
     });
 
-    graph.data({ nodes, edges });
     graph.render();
 
     // Event: node click
     graph.on('node:click', (e: any) => {
-      const nodeId = e.item.getModel().id;
+      const nodeId = e.target.cfg.id;
       const kgNode = nodeMap.get(nodeId);
       if (kgNode) {
         setSelectedNodeId(nodeId);
@@ -209,78 +209,73 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
     };
   }, [knowledgegraph, displayedNodes, displayedEdges, colors, nodeMap, mapControllerRef]);
 
-  // Update selection highlight
+  // Update selection highlight (G6 v5 has incomplete TS types, use any)
   useEffect(() => {
-    if (!graphRef.current) return;
-    const graph = graphRef.current;
+    const graph = graphRef.current as any;
+    if (!graph) return;
 
-    // Clear all highlights
-    graph.getNodes().forEach((node: any) => {
-      node.update((item: any) => {
-        const model = item.getModel();
-        item.update({
-          style: {
-            stroke: '#fff',
-            lineWidth: 2,
-            shadowColor: 'transparent',
-            shadowBlur: 0,
-          },
-        });
+    // Clear all highlights - reset all nodes and edges
+    const nodes = graph.getNodes?.() || [];
+    nodes.forEach((node: any) => {
+      const model = node.getData?.() || node.cfg || {};
+      const color = colors[model?.category] || "#888";
+      node.updateStyle?.({
+        fill: color,
+        stroke: '#fff',
+        lineWidth: 2,
+        shadowColor: 'transparent',
+        shadowBlur: 0,
+        opacity: selectedNodeId ? 0.2 : 1,
       });
     });
-    graph.getEdges().forEach((edge: any) => {
-      edge.update({
-        style: {
-          stroke: '#a0a0a0',
-          lineWidth: 1,
-        },
+
+    const edges = graph.getEdges?.() || [];
+    edges.forEach((edge: any) => {
+      edge.updateStyle?.({
+        stroke: '#a0a0a0',
+        lineWidth: 1,
       });
     });
 
     if (selectedNodeId) {
       // Highlight selected node
-      const selectedNodeItem = graph.findById(selectedNodeId);
+      const selectedNodeItem = graph.findById?.(selectedNodeId) || graph.getElementByID?.(selectedNodeId);
       if (selectedNodeItem) {
-        selectedNodeItem.update({
-          style: {
-            stroke: '#f00',
-            lineWidth: 3,
-            shadowColor: '#f00',
-            shadowBlur: 10,
-          },
+        selectedNodeItem.updateStyle?.({
+          stroke: '#f00',
+          lineWidth: 3,
+          shadowColor: '#f00',
+          shadowBlur: 10,
+          opacity: 1,
         });
       }
 
       // Highlight connected edges and nodes
       const connectedNodeIds = new Set<string>();
       connectedNodeIds.add(selectedNodeId);
-      graph.getEdges().forEach((edge: any) => {
-        const model = edge.getModel();
+      edges.forEach((edge: any) => {
+        const model = edge.getData?.() || edge.cfg || {};
         if (model.source === selectedNodeId || model.target === selectedNodeId) {
-          edge.update({
-            style: {
-              stroke: '#5470c6',
-              lineWidth: 2,
-            },
+          edge.updateStyle?.({
+            stroke: '#5470c6',
+            lineWidth: 2,
           });
           connectedNodeIds.add(model.source);
           connectedNodeIds.add(model.target);
         }
       });
 
-      // Dim non-connected nodes
-      graph.getNodes().forEach((node: any) => {
-        const model = node.getModel();
-        if (!connectedNodeIds.has(model.id)) {
-          node.update({
-            style: {
-              opacity: 0.2,
-            },
+      // Restore connected nodes opacity
+      connectedNodeIds.forEach((id) => {
+        const node = graph.findById?.(id) || graph.getElementByID?.(id);
+        if (node) {
+          node.updateStyle?.({
+            opacity: 1,
           });
         }
       });
     }
-  }, [selectedNodeId]);
+  }, [selectedNodeId, colors]);
 
   // Panel drag
   const handleDragStart = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
