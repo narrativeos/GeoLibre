@@ -60,6 +60,7 @@ import {
   subsetUrlToolKind,
 } from "../../lib/subset-tool-url";
 import { buildWhiteboxToolShareUrl, whiteboxToolShareBase } from "../../lib/whitebox-tool-url";
+import { fieldSourceInputName, isFieldParameterName } from "../../lib/whitebox-field-params";
 import { clearPrintExtent, drawPrintExtent } from "../../lib/print-extent";
 import { startGeoLibreSidecar, stopGeoLibreSidecar } from "../../lib/sidecar";
 import {
@@ -199,6 +200,16 @@ function isSubsetUrlParameter(tool: WhiteboxTool, param: WhiteboxToolParameter):
   return (
     param.name === "url" && parameterKind(param) === "string" && subsetUrlToolKind(tool.id) !== null
   );
+}
+
+// A `*_field` / `*_attribute` string param names a column of one of the tool's
+// vector inputs (points_to_line's `line_field`/`sort_field`, and ~170 other
+// tools), so the dialog can offer the selected layer's attribute names instead
+// of asking the user to recall a column name (GeoLibre#1459). The kind check is
+// what keeps a same-named *dataset* param out (join_tables' `primary_key_field`
+// is a vector input): only a scalar string names a column.
+function isFieldParameter(param: WhiteboxToolParameter): boolean {
+  return parameterKind(param) === "string" && isFieldParameterName(param.name);
 }
 
 function isPathParameter(param: WhiteboxToolParameter): boolean {
@@ -671,6 +682,60 @@ export function ProcessingDialog({ mapControllerRef, onAddRaster }: ProcessingDi
   // source filter — pointless when every tool is from Whitebox.
   const hasGeolibreTools = useMemo(() => tools.some((tool) => tool.source === "geolibre"), [tools]);
 
+  // The selected tool's vector inputs, which decide both the coordinate-units
+  // note and where a field parameter's column names come from.
+  const vectorInputParams = useMemo(
+    () => (selectedTool?.params ?? []).filter((param) => parameterKind(param) === "vector_in"),
+    [selectedTool],
+  );
+
+  // Attribute-field names per layer, memoized on the layer set (and the dialog
+  // being open) so it doesn't recompute on every keystroke. GeoJSON is
+  // schemaless, so sample the first FIELD_SCAN_SAMPLE features rather than
+  // scanning a whole large layer on the React commit path.
+  const fieldsByLayer = useMemo(() => {
+    const FIELD_SCAN_SAMPLE = 1000;
+    const map = new Map<string, string[]>();
+    if (!open) return map;
+    for (const layer of layers) {
+      if (!layer.geojson) continue;
+      const keys = new Set<string>();
+      for (const feature of layer.geojson.features.slice(0, FIELD_SCAN_SAMPLE)) {
+        for (const key of Object.keys(feature.properties ?? {})) keys.add(key);
+      }
+      if (keys.size) map.set(layer.id, [...keys]);
+    }
+    return map;
+  }, [layers, open]);
+
+  // Column names to offer for a `*_field` parameter (GeoLibre#1459): those of
+  // the layer picked for the vector input the parameter names. With a single
+  // vector input that is unambiguous; with several, an unmatched name falls back
+  // to the union of every selected input's columns, so the right column is still
+  // in the list even when the naming doesn't line up. Empty when the input is a
+  // file path rather than a loaded layer — the field stays a plain text box.
+  const fieldOptions = useCallback(
+    (param: WhiteboxToolParameter): string[] => {
+      if (!vectorInputParams.length || !isFieldParameter(param)) return [];
+      const columnsOf = (input: WhiteboxToolParameter): string[] => {
+        const value = values[input.name];
+        if (typeof value !== "string" || !value.startsWith(LAYER_TOKEN_PREFIX)) return [];
+        return fieldsByLayer.get(value.slice(LAYER_TOKEN_PREFIX.length)) ?? [];
+      };
+      const sourceName =
+        vectorInputParams.length === 1
+          ? vectorInputParams[0].name
+          : fieldSourceInputName(
+              param.name,
+              vectorInputParams.map((input) => input.name),
+            );
+      const source = vectorInputParams.find((input) => input.name === sourceName);
+      if (source) return columnsOf(source);
+      return [...new Set(vectorInputParams.flatMap(columnsOf))];
+    },
+    [fieldsByLayer, values, vectorInputParams],
+  );
+
   // A shareable `?tool=` deep link for the selected tool: the tool id plus the
   // parameters the user changed from their defaults. Local file paths
   // (`*_in`/`*_out`) are excluded — they are machine-specific and either useless
@@ -744,12 +809,12 @@ export function ProcessingDialog({ mapControllerRef, onAddRaster }: ProcessingDi
     for (const tool of tools) {
       if (!matchesSource(tool)) continue;
       total += 1;
-      const name = tool.category || "General";
+      const name = tool.category || t("processing.whitebox.categoryGeneral");
       counts.set(name, (counts.get(name) ?? 0) + 1);
     }
     const sorted = [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0]));
     return [
-      { value: "All", label: `All (${total})` },
+      { value: "All", label: t("processing.whitebox.categoryAll", { total }) },
       ...sorted.map(([name, count]) => ({
         value: name,
         label: `${name} (${count})`,
@@ -802,7 +867,7 @@ export function ProcessingDialog({ mapControllerRef, onAddRaster }: ProcessingDi
         setRuntimeMessage(message);
         setTools([]);
         setSelectedToolId("");
-        setError(err instanceof Error ? err.message : "Could not load Whitebox catalog snapshot.");
+        setError(err instanceof Error ? err.message : t("processing.whitebox.errorLoadSnapshot"));
       }
     };
 
@@ -884,7 +949,7 @@ export function ProcessingDialog({ mapControllerRef, onAddRaster }: ProcessingDi
       } catch (err) {
         await applyRemoteCatalogSnapshot(
           `${
-            err instanceof Error ? err.message : "Could not load live catalog."
+            err instanceof Error ? err.message : t("processing.whitebox.errorLoadLive")
           } Showing GitHub catalog only.`,
           true,
         );
@@ -913,7 +978,7 @@ export function ProcessingDialog({ mapControllerRef, onAddRaster }: ProcessingDi
       setRuntimeAvailable(false);
       await applyRemoteCatalogSnapshot(
         `${
-          err instanceof Error ? err.message : "Could not connect to sidecar."
+          err instanceof Error ? err.message : t("processing.whitebox.errorConnect")
         } Showing GitHub catalog only.`,
         false,
       );
@@ -1032,7 +1097,7 @@ export function ProcessingDialog({ mapControllerRef, onAddRaster }: ProcessingDi
         }
       } catch (err) {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : "Could not poll job.");
+          setError(err instanceof Error ? err.message : t("processing.whitebox.errorPoll"));
         }
       }
     };
@@ -1455,7 +1520,7 @@ export function ProcessingDialog({ mapControllerRef, onAddRaster }: ProcessingDi
       }
       setJob(nextJob);
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Could not start Whitebox tool.";
+      const message = err instanceof Error ? err.message : t("processing.whitebox.errorStartTool");
       tracker.finish("error", message);
       setError(message);
     } finally {
@@ -1470,7 +1535,7 @@ export function ProcessingDialog({ mapControllerRef, onAddRaster }: ProcessingDi
       await startGeoLibreSidecar();
       await loadWhitebox();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not start GeoLibre sidecar.");
+      setError(err instanceof Error ? err.message : t("processing.whitebox.errorStartSidecar"));
     } finally {
       setStartingServer(false);
     }
@@ -1485,7 +1550,7 @@ export function ProcessingDialog({ mapControllerRef, onAddRaster }: ProcessingDi
       setRuntimeMessage("GeoLibre sidecar is stopped. Showing GitHub catalog only.");
       setJob(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not stop GeoLibre sidecar.");
+      setError(err instanceof Error ? err.message : t("processing.whitebox.errorStopSidecar"));
     } finally {
       setStoppingServer(false);
     }
@@ -1677,7 +1742,9 @@ export function ProcessingDialog({ mapControllerRef, onAddRaster }: ProcessingDi
                   Loading
                 </div>
               ) : filteredTools.length === 0 ? (
-                <div className="p-3 text-sm text-muted-foreground">No tools found.</div>
+                <div className="p-3 text-sm text-muted-foreground">
+                  {t("processing.whitebox.noToolsFound")}
+                </div>
               ) : (
                 filteredTools.map((tool) => (
                   <button
@@ -1710,7 +1777,7 @@ export function ProcessingDialog({ mapControllerRef, onAddRaster }: ProcessingDi
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <h3 className="truncate text-base font-semibold">
-                  {selectedTool ? toolLabel(selectedTool) : "No tool selected"}
+                  {selectedTool ? toolLabel(selectedTool) : t("processing.whitebox.noToolSelected")}
                 </h3>
                 <p className="mt-1 text-xs text-muted-foreground">
                   {selectedTool?.id}
@@ -1773,8 +1840,21 @@ export function ProcessingDialog({ mapControllerRef, onAddRaster }: ProcessingDi
 
           <ScrollArea className="min-h-0">
             <div className="grid gap-4 pb-2 pe-5">
+              {/* Local (WASM) mode hands every vector input to the runner as
+                  GeoJSON, which RFC 7946 fixes to WGS84 — so a tool's distance,
+                  spacing or tolerance parameter is measured in degrees, not
+                  metres. Nothing in the tool descriptions says so, which is how
+                  a 0.1 "spacing" (≈ 11 km) yielded a handful of points on a
+                  city-scale line (GeoLibre#1458). */}
+              {runLocal && vectorInputParams.length > 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  {t("processing.whitebox.vectorUnitsNote")}
+                </p>
+              ) : null}
               {(selectedTool?.params ?? []).length === 0 ? (
-                <p className="text-sm text-muted-foreground">This tool has no parameters.</p>
+                <p className="text-sm text-muted-foreground">
+                  {t("processing.whitebox.noParameters")}
+                </p>
               ) : (
                 selectedTool?.params?.map((param) => (
                   <ParameterField
@@ -1784,6 +1864,7 @@ export function ProcessingDialog({ mapControllerRef, onAddRaster }: ProcessingDi
                     toolId={selectedTool.id}
                     runLocal={runLocal}
                     value={values[param.name]}
+                    fieldOptions={fieldOptions(param)}
                     onChange={(value) => updateValue(param.name, value)}
                     onPickFile={(fileName, bytes) =>
                       handlePickInputFile(param.name, fileName, bytes)
@@ -1856,6 +1937,7 @@ export function ProcessingDialog({ mapControllerRef, onAddRaster }: ProcessingDi
 }
 
 function JobOutputPanel({ job }: { job: WhiteboxJob }) {
+  const { t } = useTranslation();
   const outputs = outputEntries(job.outputs);
   const hasMessages = job.messages.length > 0;
   const hasOutputs = outputs.length > 0;
@@ -1875,7 +1957,7 @@ function JobOutputPanel({ job }: { job: WhiteboxJob }) {
       </p>
       <ScrollArea className="h-24 rounded-md border bg-muted/30 p-2 font-mono text-xs">
         {!hasMessages && !hasOutputs ? (
-          <span className="text-muted-foreground">No output yet.</span>
+          <span className="text-muted-foreground">{t("processing.whitebox.noOutput")}</span>
         ) : null}
         {job.messages.map((line, index) => (
           <div key={`${index}-${line}`}>{line}</div>
@@ -1891,6 +1973,8 @@ function JobOutputPanel({ job }: { job: WhiteboxJob }) {
 interface ParameterFieldProps {
   param: WhiteboxToolParameter;
   layers: GeoLibreLayer[];
+  /** Attribute names to offer for a `*_field` parameter; empty keeps it free text. */
+  fieldOptions?: string[];
   onChange: (value: unknown) => void;
   onPickFile?: (fileName: string, bytes: Uint8Array) => void;
   /** When set, renders a "Use map extent" button that fills this bbox field
@@ -1912,6 +1996,7 @@ interface ParameterFieldProps {
 function ParameterField({
   param,
   layers,
+  fieldOptions,
   onChange,
   onPickFile,
   onUseMapExtent,
@@ -1937,7 +2022,9 @@ function ParameterField({
         <Label htmlFor={`whitebox-${param.name}`}>{label}</Label>
         <span className="shrink-0 text-xs text-muted-foreground">
           {kind}
-          {param.required && !isOutputParameter(param) ? " | required" : ""}
+          {param.required && !isOutputParameter(param)
+            ? t("processing.whitebox.requiredSuffix")
+            : ""}
         </span>
       </div>
 
@@ -1949,7 +2036,7 @@ function ParameterField({
             checked={Boolean(value)}
             onChange={(event) => onChange(event.target.checked)}
           />
-          Enabled
+          {t("processing.whitebox.enabled")}
         </label>
       ) : param.options?.length ? (
         <Select
@@ -1957,7 +2044,7 @@ function ParameterField({
           value={valueText}
           onChange={(event) => onChange(event.target.value)}
         >
-          {!param.required && <option value="">Default</option>}
+          {!param.required && <option value="">{t("processing.whitebox.optionDefault")}</option>}
           {param.options.map((option) => (
             <option key={option} value={option}>
               {option}
@@ -2063,6 +2150,32 @@ function ParameterField({
             </p>
           )}
         </div>
+      ) : fieldOptions?.length ? (
+        // A `*_field` parameter with a layer chosen for its vector input: offer
+        // that layer's attribute names so the column need not be typed from
+        // memory (GeoLibre#1459). The text box stays editable alongside the
+        // picker, so a column the property sample missed can still be typed.
+        <div className="grid grid-cols-[minmax(150px,200px)_minmax(0,1fr)] gap-2">
+          <Select
+            aria-label={t("processing.whitebox.selectField")}
+            value={fieldOptions.includes(valueText) ? valueText : ""}
+            onChange={(event) => onChange(event.target.value)}
+          >
+            <option value="">{t("processing.whitebox.selectField")}</option>
+            {fieldOptions.map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+          </Select>
+          <Input
+            id={`whitebox-${param.name}`}
+            type="text"
+            value={valueText}
+            placeholder={t("processing.whitebox.fieldName")}
+            onChange={(event: ChangeEvent<HTMLInputElement>) => onChange(event.target.value)}
+          />
+        </div>
       ) : isPathParameter(param) ? (
         <PathPickerInput
           id={`whitebox-${param.name}`}
@@ -2159,11 +2272,12 @@ function LayerOrPathInput({
   param,
   value,
 }: LayerOrPathInputProps) {
+  const { t } = useTranslation();
   const usingLayer = value.startsWith(LAYER_TOKEN_PREFIX);
   return (
     <div className="grid grid-cols-[minmax(150px,200px)_minmax(0,1fr)_2.25rem] gap-2">
       <Select value={usingLayer ? value : ""} onChange={(event) => onChange(event.target.value)}>
-        <option value="">Path</option>
+        <option value="">{t("processing.whitebox.optionPath")}</option>
         {layers.map((layer) => (
           <option key={layer.id} value={`${LAYER_TOKEN_PREFIX}${layer.id}`}>
             {layer.name}
@@ -2173,7 +2287,9 @@ function LayerOrPathInput({
       <Input
         id={id}
         value={usingLayer ? "" : value}
-        placeholder={usingLayer ? "Selected layer" : "File path"}
+        placeholder={
+          usingLayer ? t("processing.whitebox.selectedLayer") : t("processing.whitebox.filePath")
+        }
         disabled={usingLayer}
         onChange={(event) => onChange(event.target.value)}
       />
@@ -2198,12 +2314,17 @@ interface PathPickerInputProps {
 }
 
 function PathPickerInput({ id, onChange, onPickFile, param, toolId, value }: PathPickerInputProps) {
+  const { t } = useTranslation();
   return (
     <div className="grid grid-cols-[minmax(0,1fr)_2.25rem] gap-2">
       <Input
         id={id}
         value={value}
-        placeholder={isOutputParameter(param) ? "Auto" : "File path"}
+        placeholder={
+          isOutputParameter(param)
+            ? t("processing.whitebox.auto")
+            : t("processing.whitebox.filePath")
+        }
         onChange={(event) => onChange(event.target.value)}
       />
       <PathBrowseButton
@@ -2234,6 +2355,7 @@ function PathBrowseButton({
   param,
   toolId = "whitebox",
 }: PathBrowseButtonProps) {
+  const { t } = useTranslation();
   const pickPath = async () => {
     const filters = pathFiltersForParameter(param);
     if (mode === "save") {
@@ -2277,7 +2399,11 @@ function PathBrowseButton({
       variant="outline"
       size="icon"
       disabled={disabled}
-      title={mode === "save" ? "Choose output path" : "Choose input path"}
+      title={
+        mode === "save"
+          ? t("processing.whitebox.chooseOutputPath")
+          : t("processing.whitebox.chooseInputPath")
+      }
       onClick={() => void pickPath()}
     >
       {mode === "save" ? <Save className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}

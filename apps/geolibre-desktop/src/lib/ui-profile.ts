@@ -90,6 +90,12 @@ export const DATA_SOURCE_CATALOG: readonly DataSourceCatalogEntry[] = [
   { id: "wfs", section: "webServices", labelKey: "toolbar.layerType.wfs", tier: "intermediate" },
   { id: "wmts", section: "webServices", labelKey: "toolbar.layerType.wmts", tier: "intermediate" },
   {
+    id: "ogc-features",
+    section: "webServices",
+    labelKey: "toolbar.layerType.ogcFeatures",
+    tier: "intermediate",
+  },
+  {
     id: "ogc-vector-tiles",
     section: "webServices",
     labelKey: "toolbar.layerType.ogcVectorTiles",
@@ -177,6 +183,7 @@ export const PLUGIN_TIERS: Record<string, ComplexityTier> = {
   "maplibre-gl-enviroatlas": "advanced",
   "maplibre-gl-national-map": "advanced",
   "maplibre-gl-source-coop": "advanced",
+  "maplibre-gl-huggingface": "advanced",
   "maplibre-gl-esri-wayback": "advanced",
   "maplibre-gl-geoagent": "advanced",
   "maplibre-gl-usgs-lidar": "advanced",
@@ -550,6 +557,12 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     labelKey: "toolbar.mapControl.logo",
     tier: "advanced",
   },
+  {
+    id: "controls.mapControl.maptoolkit-logo",
+    menuId: "controls",
+    labelKey: "toolbar.mapControl.maptoolkitLogo",
+    tier: "advanced",
+  },
   // Controls — overlays and panels
   // Basic so Beginners keep the toggle: Atmospheric Effects is activeByDefault,
   // so hiding it would leave the effect on with no way to turn it off.
@@ -564,6 +577,12 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     id: "controls.routeAnimation",
     menuId: "controls",
     labelKey: "toolbar.item.routeAnimation",
+    tier: "intermediate",
+  },
+  {
+    id: "controls.flightSimulator",
+    menuId: "controls",
+    labelKey: "toolbar.item.flightSimulator",
     tier: "intermediate",
   },
   {

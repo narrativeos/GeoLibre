@@ -237,7 +237,31 @@ function rasterLayer(id: string, patch: Partial<GeoLibreLayer> = {}): GeoLibreLa
   };
 }
 
+// An Add Vector Layer entry: the maplibre-gl-vector control owns the paint and
+// creates the native style layers itself, so the store layer only names them.
+function controlVectorLayer(id: string, patch: Partial<GeoLibreLayer> = {}): GeoLibreLayer {
+  return {
+    id,
+    name: id,
+    type: "geojson",
+    source: { type: "geojson" },
+    visible: true,
+    opacity: 1,
+    style: { ...DEFAULT_LAYER_STYLE },
+    metadata: {
+      controlOwnsPaint: true,
+      customLayerType: "fill",
+      externalNativeLayer: true,
+      nativeLayerIds: [`${id}-fill`, `${id}-outline`],
+      sourceIds: [`${id}-source`],
+      sourceKind: "maplibre-gl-vector",
+    },
+    ...patch,
+  };
+}
+
 const circleId = (id: string) => `layer-${id}-circle`;
+const rasterId = (id: string) => `layer-${id}-raster`;
 const srcId = (id: string) => `source-${id}`;
 
 describe("MapController.syncLayers reconciliation", () => {
@@ -298,6 +322,30 @@ describe("MapController.syncLayers reconciliation", () => {
       fake.calls.some((c) => c.method === "moveLayer"),
       "reorder is applied via moveLayer, not a teardown",
     );
+  });
+
+  it("restacks every layer in one pass when a control adds its style layers late", () => {
+    const { map, fake } = makeFakeMap();
+    const controller = controllerWith(map);
+    // Bottom to top: a raster underlay, an Add Vector Layer polygon layer, and a
+    // point overlay, the shape of the shared project in opengeos/GeoLibre#1404.
+    const layers = [rasterLayer("under"), controlVectorLayer("vec"), pointLayer("over")];
+    const userOrder = () => fake.order.filter((id) => id !== "basemap-bg");
+
+    controller.syncLayers(layers);
+    // The control's data is still loading, so its native layers do not exist yet.
+    assert.deepEqual(userOrder(), [rasterId("under"), circleId("over")]);
+
+    // maplibre-gl-vector finishes loading and adds its layers on top of the
+    // style; the store write that follows drives one more sync pass.
+    const styled = map as unknown as {
+      addLayer: (spec: Record<string, unknown>) => void;
+    };
+    styled.addLayer({ id: "vec-fill", type: "fill", paint: {} });
+    styled.addLayer({ id: "vec-outline", type: "line", paint: {} });
+    controller.syncLayers(layers);
+
+    assert.deepEqual(userOrder(), [rasterId("under"), "vec-fill", "vec-outline", circleId("over")]);
   });
 
   it("updates data in place via setData rather than recreating the source", () => {
@@ -390,6 +438,107 @@ describe("MapController.syncLayers reconciliation", () => {
     assert.ok(!fake.sources.has(srcId("a")), "geojson source torn down");
     assert.ok(fake.layers.has("layer-r-raster"), "raster layer added");
     assert.deepEqual(internals(controller).layerIds, ["r"]);
+  });
+});
+
+function vectorTileLayer(id: string, patch: Partial<GeoLibreLayer> = {}): GeoLibreLayer {
+  return {
+    id,
+    name: id,
+    type: "vector-tiles",
+    source: {
+      type: "vector",
+      tiles: ["https://example.com/{z}/{x}/{y}.pbf"],
+      sourceLayer: "buildings",
+      sourceLayers: ["buildings"],
+    },
+    visible: true,
+    opacity: 1,
+    style: { ...DEFAULT_LAYER_STYLE },
+    metadata: {},
+    ...patch,
+  };
+}
+
+const POLYGON_GEOMETRY_FILTER = [
+  "match",
+  ["geometry-type"],
+  ["Polygon", "MultiPolygon"],
+  true,
+  false,
+];
+
+describe("MapController.syncLayers vector-tile time filtering", () => {
+  // A Time Slider window on a tile layer is a filter expression evaluated per
+  // feature as each tile decodes, so binding needs no local copy of the data.
+  const timeFilter = ["all", [">=", ["to-number", ["get", "year"]], 1950]];
+
+  it("leaves the geometry filter alone when no time filter is set", () => {
+    const { map, fake } = makeFakeMap();
+    const controller = controllerWith(map);
+
+    controller.syncLayers([vectorTileLayer("vt")]);
+
+    assert.deepEqual(fake.layers.get("layer-vt-vector")?.filter, POLYGON_GEOMETRY_FILTER);
+  });
+
+  it("combines the time window with each sub-layer's geometry filter", () => {
+    const { map, fake } = makeFakeMap();
+    const controller = controllerWith(map);
+
+    controller.syncLayers([vectorTileLayer("vt", { timeFilter })]);
+
+    assert.deepEqual(fake.layers.get("layer-vt-vector")?.filter, [
+      "all",
+      POLYGON_GEOMETRY_FILTER,
+      timeFilter,
+    ]);
+    assert.deepEqual(fake.layers.get("layer-vt-vector-line")?.filter, [
+      "all",
+      [
+        "match",
+        ["geometry-type"],
+        ["LineString", "MultiLineString", "Polygon", "MultiPolygon"],
+        true,
+        false,
+      ],
+      timeFilter,
+    ]);
+    assert.deepEqual(fake.layers.get("layer-vt-vector-circle")?.filter, [
+      "all",
+      ["match", ["geometry-type"], ["Point", "MultiPoint"], true, false],
+      timeFilter,
+    ]);
+  });
+
+  it("applies the window to an extruded tile layer", () => {
+    const { map, fake } = makeFakeMap();
+    const controller = controllerWith(map);
+
+    controller.syncLayers([
+      vectorTileLayer("vt", {
+        timeFilter,
+        style: { ...DEFAULT_LAYER_STYLE, extrusionEnabled: true },
+      }),
+    ]);
+
+    assert.deepEqual(fake.layers.get("layer-vt-vector-extrusion")?.filter, [
+      "all",
+      POLYGON_GEOMETRY_FILTER,
+      timeFilter,
+    ]);
+  });
+
+  it("drops the window again when the layer is unbound", () => {
+    const { map, fake } = makeFakeMap();
+    const controller = controllerWith(map);
+
+    controller.syncLayers([vectorTileLayer("vt", { timeFilter })]);
+    // Unbinding clears the transient filter; the next sync must restore the
+    // bare geometry filter rather than leave the last window applied.
+    controller.syncLayers([vectorTileLayer("vt", { timeFilter: undefined })]);
+
+    assert.deepEqual(fake.layers.get("layer-vt-vector")?.filter, POLYGON_GEOMETRY_FILTER);
   });
 });
 
@@ -617,6 +766,28 @@ describe("MapController built-in control positions", () => {
     const controller = createMapController();
     assert.equal(controller.getBuiltInControlPosition("navigation"), "top-right");
     assert.equal(controller.getBuiltInControlPosition("scale"), "bottom-left");
+    // The Maptoolkit logo shares the bottom-left corner with the MapLibre logo.
+    assert.equal(controller.getBuiltInControlPosition("maptoolkit-logo"), "bottom-left");
+  });
+
+  it("adds and removes the Maptoolkit logo control on toggle", () => {
+    const { map, fake } = makeFakeMap();
+    const controller = controllerWith(map);
+
+    const shown = controller.setBuiltInControlVisible("maptoolkit-logo", true);
+    assert.equal(shown, true);
+    const addCall = fake.calls.find((c) => c.method === "addControl");
+    assert.ok(addCall, "the logo control is added to the map");
+    assert.equal(addCall.args[1], "bottom-left");
+    assert.equal(
+      (addCall.args[0] as { constructor: { name: string } }).constructor.name,
+      "MaptoolkitLogoControl",
+    );
+
+    controller.setBuiltInControlVisible("maptoolkit-logo", false);
+    const removeCall = fake.calls.find((c) => c.method === "removeControl");
+    assert.ok(removeCall, "the same logo control is removed from the map");
+    assert.equal(removeCall.args[0], addCall.args[0]);
   });
 
   it("records a new position even when the control is hidden", () => {
@@ -1046,6 +1217,37 @@ function makeTerrainDomStub(): { createElement: () => unknown } {
 }
 
 describe("MapController terrain auto-enable", () => {
+  it("lets a plugin enable and restore terrain while the map control is hidden", () => {
+    let terrain: maplibregl.TerrainSpecification | null = null;
+    let centerClamped = true;
+    const sources = new Set<string>();
+    const map = {
+      getSource: (id: string) => (sources.has(id) ? {} : undefined),
+      addSource: (id: string) => {
+        sources.add(id);
+      },
+      getTerrain: () => terrain,
+      setTerrain: (spec: maplibregl.TerrainSpecification | null) => {
+        terrain = spec;
+      },
+      setCenterClampedToGround: (value: boolean) => {
+        centerClamped = value;
+      },
+    };
+    const controller = createMapController();
+    const internal = controller as unknown as { map: unknown; styleReady: boolean };
+    internal.map = map;
+    internal.styleReady = true;
+
+    assert.equal(controller.setTerrainEnabled(true), true);
+    assert.equal(terrain?.source, "geolibre-terrain-dem");
+    assert.equal(centerClamped, false);
+
+    assert.equal(controller.setTerrainEnabled(false), true);
+    assert.equal(terrain, null);
+    assert.equal(centerClamped, true);
+  });
+
   it("enables terrain when the Terrain control is turned on, without a click", () => {
     const prevDoc = (globalThis as { document?: unknown }).document;
     (globalThis as { document?: unknown }).document = makeTerrainDomStub();
@@ -1138,5 +1340,113 @@ describe("MapController terrain auto-enable", () => {
       if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
       else (globalThis as { document?: unknown }).document = prevDoc;
     }
+  });
+});
+
+describe("MapController Mapbox descriptor requests", () => {
+  const MAPBOX_STREETS = "https://api.mapbox.com/styles/v1/mapbox/streets-v12?access_token=tok";
+  const MAPBOX_DARK = "https://api.mapbox.com/styles/v1/mapbox/dark-v11?access_token=tok";
+  const OPENFREEMAP = "https://tiles.openfreemap.org/styles/liberty";
+
+  /** Minimal map stub: setStyle/remove are all the Mapbox path touches. */
+  function mapboxController(): { controller: MapController; styles: unknown[] } {
+    const styles: unknown[] = [];
+    const map = {
+      setStyle: (style: unknown) => {
+        styles.push(style);
+      },
+      remove: () => {},
+      addControl: () => {},
+      removeControl: () => {},
+      getTerrain: () => null,
+      setTerrain: () => {},
+      once: () => {},
+      on: () => {},
+      off: () => {},
+    };
+    const controller = createMapController();
+    const internal = controller as unknown as MapControllerInternals;
+    internal.map = map;
+    internal.styleReady = true;
+    return { controller, styles };
+  }
+
+  /**
+   * Runs `body` with a fetch that never settles on its own, so a descriptor
+   * request stays in flight until something aborts its signal. Every signal
+   * handed to fetch is collected in order.
+   */
+  async function withPendingFetch(
+    body: (signals: (AbortSignal | undefined)[]) => Promise<void> | void,
+  ): Promise<void> {
+    const signals: (AbortSignal | undefined)[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = ((_input: unknown, init?: { signal?: AbortSignal }) => {
+      signals.push(init?.signal);
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    }) as typeof globalThis.fetch;
+    try {
+      await body(signals);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+
+  it("aborts a descriptor request the next basemap supersedes", async () => {
+    await withPendingFetch(async (signals) => {
+      const warnings: unknown[] = [];
+      const originalWarn = console.warn;
+      console.warn = (...args: unknown[]) => warnings.push(args);
+      const { controller } = mapboxController();
+      try {
+        controller.setStyle(MAPBOX_STREETS);
+        controller.setStyle(MAPBOX_DARK);
+
+        assert.equal(signals.length, 2);
+        assert.equal(signals[0]?.aborted, true);
+        assert.equal(signals[1]?.aborted, false);
+
+        // The abort rejection is this controller cancelling its own request,
+        // so it must not surface as a failed-style warning.
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.deepEqual(warnings, []);
+      } finally {
+        console.warn = originalWarn;
+        controller.destroy();
+      }
+    });
+  });
+
+  it("aborts a pending descriptor request when a non-Mapbox style is applied", async () => {
+    await withPendingFetch((signals) => {
+      const { controller, styles } = mapboxController();
+      try {
+        controller.setStyle(MAPBOX_STREETS);
+        controller.setStyle(OPENFREEMAP);
+
+        // The plain URL resolves synchronously, and no second fetch is made.
+        assert.deepEqual(styles, [OPENFREEMAP]);
+        assert.equal(signals.length, 1);
+        assert.equal(signals[0]?.aborted, true);
+      } finally {
+        controller.destroy();
+      }
+    });
+  });
+
+  it("aborts a pending descriptor request on destroy", async () => {
+    await withPendingFetch((signals) => {
+      const { controller } = mapboxController();
+      controller.setStyle(MAPBOX_STREETS);
+      assert.equal(signals[0]?.aborted, false);
+
+      controller.destroy();
+      assert.equal(signals[0]?.aborted, true);
+    });
   });
 });

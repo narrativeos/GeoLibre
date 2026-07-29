@@ -1,8 +1,11 @@
 import {
   DEFAULT_LAYER_STYLE,
   type GeoLibreLayer,
+  type ExternalNativePaintBridge,
   geojsonHasZCoordinates,
+  getExternalNativePaintBridge,
   type LayerStyle,
+  pluginOwnsPaint,
   proportionalRadiusExpression,
   ruleBasedVisibilityFilter,
   shouldUseTiledRendering,
@@ -147,6 +150,12 @@ function unclusteredPointFilter(hasTextMarkers: boolean): maplibregl.FilterSpeci
  * `["all", ...]` wrap would drop every cluster whenever a window or rule filter
  * is active. Per-feature layers (fill, line, point, heatmap, text) filter
  * correctly.
+ *
+ * Tile-backed layers (vector tiles, vector MBTiles) use this too. The filter is
+ * an expression evaluated per feature as each tile decodes, so it needs no local
+ * copy of the data and stays correct for tiles loaded later; control-owned
+ * PMTiles layers reach the same behavior through
+ * {@link applyExternalNativeFeatureFilters}.
  *
  * @param layer - The store layer being synced.
  * @param geometryFilter - The sub-layer's own geometry-type filter.
@@ -412,11 +421,30 @@ function syncExternalNativeLayer(
     ensurePMTilesExternalLayer(map, layer, nativeLayerIds, beforeId);
   }
 
+  // A plugin-painted layer (a MapLibre CustomLayerInterface) has no paint
+  // properties to set, so the panel's opacity/visibility only reach it through
+  // the setters the registration supplied. Forward them before the branches
+  // below, which cover the native visibility/zoom/order work the custom layer
+  // still honors.
+  applyExternalNativePaintBridge(layer);
+
   // Custom render layers (e.g. 3D Tiles) manage their own visibility, opacity,
   // and zoom behavior through the control that registered them, so the standard
   // visibility/paint/zoom-range sync below must be skipped — only ordering is
   // handled here.
   if (isExternalCustomLayer(layer)) {
+    // Controls whose native fills are ordinary vector polygons (e.g. Overture
+    // Maps buildings) opt into GeoLibre-owned 3D extrusion. The Style panel
+    // offers the 3D mode to these layers, so without this the toggle would
+    // silently no-op on the ordering-only path below.
+    if (
+      supportsNativeFillExtrusion(layer) &&
+      syncExternalNativeExtrusion(map, layer, nativeLayerIds, beforeId)
+    ) {
+      return;
+    }
+    clearExternalNativeExtrusion(map, layer, nativeLayerIds);
+
     for (const nativeLayerId of nativeLayerIds) {
       moveLayer(map, nativeLayerId, beforeId);
       // Control-painted vector layers (e.g. Add Vector Layer's circle/fill/line
@@ -469,50 +497,14 @@ function syncExternalNativeLayer(
 
   ensureExternalGeoJsonNativeLayer(map, layer, nativeLayerIds, beforeId);
 
-  const nativeFillLayerSpecs = nativeLayerIds
-    .map((nativeLayerId) => getStyleLayerSpec(map, nativeLayerId))
-    .filter(isFillStyleLayerSpec);
-
-  if (layer.style.extrusionEnabled && nativeFillLayerSpecs.length > 0 && !controlOwnsPaint(layer)) {
-    for (const nativeLayerId of nativeLayerIds) {
-      setNativeLayerVisibility(map, nativeLayerId, "none");
-    }
-
-    for (const fillLayerSpec of nativeFillLayerSpecs) {
-      const extrusionLayerId = externalExtrusionLayerId(fillLayerSpec.id);
-      // The synthetic extrusion layer must honor the same per-feature filters
-      // (Time Slider window, rule-based hide-unmatched) as the fill it
-      // replaces. The copied fill filter may still carry a previously pushed
-      // combined filter, so prefer the tracked base — the fill's own filter —
-      // and re-apply the current extras on top so they never compound or go
-      // stale.
-      const tracked = nativeFilterStatesFor(map).get(fillLayerSpec.id);
-      const baseFilter = tracked
-        ? tracked.base
-        : ((fillLayerSpec.filter as maplibregl.FilterSpecification) ?? null);
-      const filter = combineExternalFilters(baseFilter, externalFeatureFilterExtras(layer));
-      ensureLayer(
-        map,
-        extrusionLayerId,
-        {
-          id: extrusionLayerId,
-          type: "fill-extrusion",
-          source: fillLayerSpec.source,
-          "source-layer": fillLayerSpec["source-layer"],
-          filter: filter ?? undefined,
-          ...intersectZoomRange(fillLayerSpec, layer.style),
-          paint: fillExtrusionPaint(layer.style, layer.opacity),
-          layout: { visibility: layer.visible ? "visible" : "none" },
-        },
-        beforeId,
-      );
-    }
+  if (
+    !controlOwnsPaint(layer) &&
+    syncExternalNativeExtrusion(map, layer, nativeLayerIds, beforeId)
+  ) {
     return;
   }
 
-  for (const nativeLayerId of nativeLayerIds) {
-    removeIfExists(map, externalExtrusionLayerId(nativeLayerId));
-  }
+  clearExternalNativeExtrusion(map, layer, nativeLayerIds);
 
   for (const nativeLayerId of nativeLayerIds) {
     const nativeLayer = map.getLayer(nativeLayerId);
@@ -686,6 +678,15 @@ function isExternalCustomLayer(layer: GeoLibreLayer): boolean {
   return typeof layer.metadata.customLayerType === "string";
 }
 
+// Opt-in for control-managed layers (`customLayerType`, the ordering-only path)
+// whose native fill layers are plain vector polygons GeoLibre can re-render as
+// fill-extrusions. Controls that implement extrusion themselves — Add Vector
+// Layer and DuckDB push `extrusionEnabled` into their own control style — must
+// leave this unset, or both would extrude the same features.
+function supportsNativeFillExtrusion(layer: GeoLibreLayer): boolean {
+  return layer.metadata.nativeFillExtrusion === true;
+}
+
 // External controls that paint their native layers with data-driven MapLibre
 // expressions (selection-based color, radius, opacity, ...) cannot express that
 // paint through GeoLibre's flat per-layer style. They opt in with this flag so
@@ -694,7 +695,39 @@ function isExternalCustomLayer(layer: GeoLibreLayer): boolean {
 // drops the layer onto an ordering-only path, these layers still respond to the
 // panel's show/hide and reorder controls.
 function controlOwnsPaint(layer: GeoLibreLayer): boolean {
-  return layer.metadata.controlOwnsPaint === true;
+  return layer.metadata.controlOwnsPaint === true || pluginOwnsPaint(layer);
+}
+
+// Last opacity/visibility handed to a layer's paint bridge, so a sync pass that
+// changed nothing (a reorder, a basemap swap) does not call the plugin's setters
+// again — each call typically triggers a WebGL repaint. Keyed by bridge identity
+// as well as layer id: a re-registration (project reload, unregister →
+// register) installs a new bridge whose renderer has never been told the current
+// values, so it must get a fresh apply even when the store values did not move.
+const appliedBridgeState = new Map<
+  string,
+  { bridge: ExternalNativePaintBridge; opacity: number; visible: boolean }
+>();
+
+// Forward the panel's generic controls to a plugin-painted layer's own API. The
+// setters are optional, so a plugin can bridge opacity only (the common case:
+// visibility already works, MapLibre honors it on a custom layer).
+function applyExternalNativePaintBridge(layer: GeoLibreLayer): void {
+  const bridge = getExternalNativePaintBridge(layer.id);
+  if (!bridge) {
+    appliedBridgeState.delete(layer.id);
+    return;
+  }
+
+  const applied = appliedBridgeState.get(layer.id);
+  const sameBridge = applied?.bridge === bridge;
+  if (!sameBridge || applied.opacity !== layer.opacity) {
+    bridge.setOpacity?.(layer.opacity);
+  }
+  if (!sameBridge || applied.visible !== layer.visible) {
+    bridge.setVisibility?.(layer.visible);
+  }
+  appliedBridgeState.set(layer.id, { bridge, opacity: layer.opacity, visible: layer.visible });
 }
 
 function ensurePMTilesExternalLayer(
@@ -1395,6 +1428,111 @@ function isFillStyleLayerSpec(
 
 export function externalExtrusionLayerId(nativeLayerId: string): string {
   return `${nativeLayerId}-geolibre-extrusion`;
+}
+
+// Native layers hidden to make room for a synthetic fill-extrusion layer.
+// Tracked so switching 3D extrusion back off can restore them on the
+// control-managed path, which otherwise never writes visibility (the control
+// owns it) and would leave the layer invisible. Keyed per map (like
+// `nativeFilterStatesFor`) because native layer ids are only unique within one
+// map: two live maps showing the same control would otherwise share entries,
+// and one clearing extrusion would strand the other's fill hidden.
+const extrusionHiddenNativeLayerIdsByMap = new WeakMap<maplibregl.Map, Set<string>>();
+
+function extrusionHiddenNativeLayerIdsFor(map: maplibregl.Map): Set<string> {
+  let ids = extrusionHiddenNativeLayerIdsByMap.get(map);
+  if (!ids) {
+    ids = new Set();
+    extrusionHiddenNativeLayerIdsByMap.set(map, ids);
+  }
+  return ids;
+}
+
+/**
+ * Render an external control's native `fill` layers as GeoLibre-owned
+ * `fill-extrusion` layers built from the same source and source layer.
+ *
+ * The natives are hidden rather than restyled, so the control keeps owning
+ * them and a later toggle back to 2D restores its rendering untouched.
+ *
+ * @param map: The MapLibre map to reconcile against.
+ * @param layer: The store layer whose style drives the extrusion paint.
+ * @param nativeLayerIds: Native layer ids registered by the control.
+ * @param beforeId: Layer id the extrusion layers are inserted before.
+ * @returns True when extrusion layers were applied, false when the layer is
+ *     not extruded or exposes no native fill layer to extrude.
+ */
+function syncExternalNativeExtrusion(
+  map: maplibregl.Map,
+  layer: GeoLibreLayer,
+  nativeLayerIds: string[],
+  beforeId?: string,
+): boolean {
+  if (!layer.style.extrusionEnabled) return false;
+
+  const nativeFillLayerSpecs = nativeLayerIds
+    .map((nativeLayerId) => getStyleLayerSpec(map, nativeLayerId))
+    .filter(isFillStyleLayerSpec);
+  if (nativeFillLayerSpecs.length === 0) return false;
+
+  const hiddenNativeLayerIds = extrusionHiddenNativeLayerIdsFor(map);
+  for (const nativeLayerId of nativeLayerIds) {
+    setNativeLayerVisibility(map, nativeLayerId, "none");
+    hiddenNativeLayerIds.add(nativeLayerId);
+  }
+
+  for (const fillLayerSpec of nativeFillLayerSpecs) {
+    const extrusionLayerId = externalExtrusionLayerId(fillLayerSpec.id);
+    // The synthetic extrusion layer must honor the same per-feature filters
+    // (Time Slider window, rule-based hide-unmatched) as the fill it
+    // replaces. The copied fill filter may still carry a previously pushed
+    // combined filter, so prefer the tracked base — the fill's own filter —
+    // and re-apply the current extras on top so they never compound or go
+    // stale.
+    const tracked = nativeFilterStatesFor(map).get(fillLayerSpec.id);
+    const baseFilter = tracked
+      ? tracked.base
+      : ((fillLayerSpec.filter as maplibregl.FilterSpecification) ?? null);
+    const filter = combineExternalFilters(baseFilter, externalFeatureFilterExtras(layer));
+    ensureLayer(
+      map,
+      extrusionLayerId,
+      {
+        id: extrusionLayerId,
+        type: "fill-extrusion",
+        source: fillLayerSpec.source,
+        "source-layer": fillLayerSpec["source-layer"],
+        filter: filter ?? undefined,
+        ...intersectZoomRange(fillLayerSpec, layer.style),
+        paint: fillExtrusionPaint(layer.style, layer.opacity),
+        layout: { visibility: layer.visible ? "visible" : "none" },
+      },
+      beforeId,
+    );
+  }
+  return true;
+}
+
+/**
+ * Drop the synthetic extrusion layers for `nativeLayerIds` and un-hide any
+ * native layer {@link syncExternalNativeExtrusion} hid for them.
+ *
+ * @param map: The MapLibre map to reconcile against.
+ * @param layer: The store layer, read for its current visibility.
+ * @param nativeLayerIds: Native layer ids registered by the control.
+ */
+function clearExternalNativeExtrusion(
+  map: maplibregl.Map,
+  layer: GeoLibreLayer,
+  nativeLayerIds: string[],
+): void {
+  const hiddenNativeLayerIds = extrusionHiddenNativeLayerIdsFor(map);
+  for (const nativeLayerId of nativeLayerIds) {
+    removeIfExists(map, externalExtrusionLayerId(nativeLayerId));
+    if (hiddenNativeLayerIds.delete(nativeLayerId)) {
+      setNativeLayerVisibility(map, nativeLayerId, layer.visible ? "visible" : "none");
+    }
+  }
 }
 
 /**
@@ -2725,6 +2863,37 @@ function proxyWmsTileUrl(tileUrl: string): string {
   return `${WMS_PROXY_PATH}?url=${encodedUrl}`;
 }
 
+/** The parts of MapLibre's `VectorTileSource` this module reads and updates. */
+interface VectorSourceLike {
+  url?: string;
+  tiles?: string[];
+  setUrl?: (url: string) => unknown;
+  setTiles?: (tiles: string[]) => unknown;
+}
+
+/**
+ * Point an existing vector source at a new endpoint, if it moved.
+ *
+ * `setUrl`/`setTiles` reload the source, which drops its cached tiles and
+ * re-requests them, so this is deliberately a no-op when nothing changed — a
+ * needless reload would blank the layer for a frame on every sync.
+ */
+function updateVectorSourceEndpoint(
+  source: VectorSourceLike,
+  url: string | undefined,
+  tiles: string[] | undefined,
+): void {
+  if (url) {
+    if (source.url !== url && typeof source.setUrl === "function") source.setUrl(url);
+    return;
+  }
+  if (!tiles || tiles.length === 0 || typeof source.setTiles !== "function") return;
+  const current = Array.isArray(source.tiles) ? source.tiles : [];
+  const unchanged = current.length === tiles.length && current.every((t, i) => t === tiles[i]);
+  if (unchanged) return;
+  source.setTiles(tiles);
+}
+
 function syncVectorTileLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId?: string): void {
   const src = sourceId(layer.id);
   const url = layer.source.url as string | undefined;
@@ -2737,7 +2906,8 @@ function syncVectorTileLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId
       )
     : undefined;
   if (!url && !(tiles && tiles.length > 0)) return;
-  if (!map.getSource(src)) {
+  const existingSource = map.getSource(src) as VectorSourceLike | undefined;
+  if (!existingSource) {
     if (url) {
       map.addSource(src, { type: "vector", url });
     } else {
@@ -2752,6 +2922,14 @@ function syncVectorTileLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId
           : {}),
       });
     }
+  } else {
+    // The source already exists, so a changed endpoint has to be pushed into it:
+    // MapLibre keeps serving whatever it has already cached otherwise, and the
+    // store update alone would never reach the map. This is what makes a
+    // re-signed tile URL (GeoLens mints short-lived tokens) take effect, and
+    // what re-renders already-loaded zoom levels after the underlying data
+    // changes — without it only zooms the user had not visited yet look updated.
+    updateVectorSourceEndpoint(existingSource, url, tiles);
   }
   const visibility = layer.visible ? "visible" : "none";
   const sourceLayers = getVectorTileSourceLayers(layer);
@@ -2772,7 +2950,13 @@ function syncVectorTileLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId
           source: src,
           "source-layer": sourceLayer,
           ...styleLayerZoomRange(layer.style),
-          filter: ["match", ["geometry-type"], ["Polygon", "MultiPolygon"], true, false],
+          filter: withFeatureFilters(layer, [
+            "match",
+            ["geometry-type"],
+            ["Polygon", "MultiPolygon"],
+            true,
+            false,
+          ]),
           paint: fillExtrusionPaint(layer.style, layer.opacity),
           layout: { visibility },
         },
@@ -2789,7 +2973,13 @@ function syncVectorTileLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId
           source: src,
           "source-layer": sourceLayer,
           ...styleLayerZoomRange(layer.style),
-          filter: ["match", ["geometry-type"], ["Polygon", "MultiPolygon"], true, false],
+          filter: withFeatureFilters(layer, [
+            "match",
+            ["geometry-type"],
+            ["Polygon", "MultiPolygon"],
+            true,
+            false,
+          ]),
           paint: fillPaint(layer.style, layer.opacity),
           layout: { visibility },
         },
@@ -2804,13 +2994,13 @@ function syncVectorTileLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId
           source: src,
           "source-layer": sourceLayer,
           ...styleLayerZoomRange(layer.style),
-          filter: [
+          filter: withFeatureFilters(layer, [
             "match",
             ["geometry-type"],
             ["LineString", "MultiLineString", "Polygon", "MultiPolygon"],
             true,
             false,
-          ],
+          ]),
           paint: linePaint(layer.style, layer.opacity),
           layout: { visibility },
         },
@@ -2825,7 +3015,13 @@ function syncVectorTileLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId
           source: src,
           "source-layer": sourceLayer,
           ...styleLayerZoomRange(layer.style),
-          filter: ["match", ["geometry-type"], ["Point", "MultiPoint"], true, false],
+          filter: withFeatureFilters(layer, [
+            "match",
+            ["geometry-type"],
+            ["Point", "MultiPoint"],
+            true,
+            false,
+          ]),
           paint: circlePaint(layer.style, layer.opacity),
           layout: { visibility },
         },
@@ -2884,7 +3080,13 @@ function syncMbtilesVectorLayer(
           source: src,
           "source-layer": sourceLayer,
           ...styleLayerZoomRange(layer.style),
-          filter: ["match", ["geometry-type"], ["Polygon", "MultiPolygon"], true, false],
+          filter: withFeatureFilters(layer, [
+            "match",
+            ["geometry-type"],
+            ["Polygon", "MultiPolygon"],
+            true,
+            false,
+          ]),
           paint: fillExtrusionPaint(layer.style, layer.opacity),
           layout: { visibility },
         },
@@ -2901,7 +3103,13 @@ function syncMbtilesVectorLayer(
           source: src,
           "source-layer": sourceLayer,
           ...styleLayerZoomRange(layer.style),
-          filter: ["match", ["geometry-type"], ["Polygon", "MultiPolygon"], true, false],
+          filter: withFeatureFilters(layer, [
+            "match",
+            ["geometry-type"],
+            ["Polygon", "MultiPolygon"],
+            true,
+            false,
+          ]),
           paint: fillPaint(layer.style, layer.opacity),
           layout: { visibility },
         },
@@ -2921,13 +3129,13 @@ function syncMbtilesVectorLayer(
           source: src,
           "source-layer": sourceLayer,
           ...styleLayerZoomRange(layer.style),
-          filter: [
+          filter: withFeatureFilters(layer, [
             "match",
             ["geometry-type"],
             ["LineString", "MultiLineString", "Polygon", "MultiPolygon"],
             true,
             false,
-          ],
+          ]),
           paint: linePaint(layer.style, layer.opacity),
           layout: { visibility },
         },
@@ -2942,7 +3150,13 @@ function syncMbtilesVectorLayer(
           source: src,
           "source-layer": sourceLayer,
           ...styleLayerZoomRange(layer.style),
-          filter: ["match", ["geometry-type"], ["Point", "MultiPoint"], true, false],
+          filter: withFeatureFilters(layer, [
+            "match",
+            ["geometry-type"],
+            ["Point", "MultiPoint"],
+            true,
+            false,
+          ]),
           paint: circlePaint(layer.style, layer.opacity),
           layout: { visibility },
         },
@@ -3178,6 +3392,17 @@ function ensureLayer(
           ...(strippedLayout ? { layout: strippedLayout } : {}),
         }
       : spec;
+  // An explicit `filter: undefined` key fails MapLibre's add-time validation
+  // ("array expected, undefined found") and the layer is dropped without
+  // throwing — only an `error` event reports it. Callers that compute an
+  // optional filter still need the key present on the update branch above, so
+  // it is dropped here, on first add, where "no filter" must mean "absent".
+  const hasUndefinedFilter = "filter" in addSpec && addSpec.filter === undefined;
+  if (hasUndefinedFilter) {
+    const { filter: _filter, ...withoutFilter } = addSpec;
+    map.addLayer(withoutFilter as typeof addSpec, validBeforeId);
+    return;
+  }
   map.addLayer(addSpec, validBeforeId);
 }
 

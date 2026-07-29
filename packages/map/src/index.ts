@@ -41,6 +41,7 @@ export {
   lineDecorationColorValue,
 } from "./derived-geometry";
 export { ResetBearingControl } from "./reset-bearing-control";
+export { MaptoolkitLogoControl } from "./maptoolkit-logo-control";
 export { isPlaceholderLayer, placeholderMessage } from "./placeholders";
 export {
   buildProtomapsBasemapStyle,
@@ -52,6 +53,14 @@ export {
   type ProtomapsFlavor,
   type ProtomapsBasemapStyleOptions,
 } from "./protomaps-basemap";
+export {
+  isMapboxStyleUrl,
+  loadMapboxStyle,
+  mapboxAccessTokenFromStyleUrl,
+  redactMapboxStyleUrl,
+  resolveMapboxInternalUrl,
+  transformMapboxStyle,
+} from "./mapbox-style";
 export {
   ensureRemotePMTilesArchive,
   hasPMTilesArchive,
