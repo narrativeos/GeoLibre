@@ -136,14 +136,13 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
 
       if (width === 0 || height === 0) return;
 
-      // Transform data to G6 v5 format with dynamic node types
+      // Transform data to G6 v5 format
       const graphData = {
         nodes: displayedNodes.map((node) => ({
           id: node.id,
           label: node.label,
           category: node.category,
           frequency: node.frequency,
-          type: CATEGORY_SHAPES[node.category] || 'circle',
         })),
         edges: displayedEdges.map((edge, index) => ({
           id: edge.id || `${edge.sourceId}-${edge.targetId}-${index}`,
@@ -162,7 +161,10 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           height,
           data: graphData,
           node: {
-            type: 'circle',
+            type: (d: any) => {
+              const cat = d?.data?.category || d?.category;
+              return CATEGORY_SHAPES[cat] || 'circle';
+            },
             style: {
               fill: (d: any) => {
                 const cat = d?.data?.category || d?.category;
