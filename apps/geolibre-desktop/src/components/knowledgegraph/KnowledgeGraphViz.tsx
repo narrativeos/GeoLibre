@@ -24,6 +24,17 @@ const CATEGORY_COLORS: Record<string, string> = {
   TIME: "#6dc879",
 };
 
+// 节点形状映射
+const CATEGORY_SHAPES: Record<string, string> = {
+  LOCATION: 'circle',
+  ORGANIZATION: 'rect',
+  PERSON: 'diamond',
+  EVENT: 'ellipse',
+  CONCEPT: 'hexagon',
+  ARTIFACT: 'triangle',
+  TIME: 'star',
+};
+
 /**
  * Knowledge graph visualization panel using AntV G6 v5.
  */
@@ -125,13 +136,14 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
 
       if (width === 0 || height === 0) return;
 
-      // Transform data to G6 v5 format
+      // Transform data to G6 v5 format with dynamic node types
       const graphData = {
         nodes: displayedNodes.map((node) => ({
           id: node.id,
           label: node.label,
           category: node.category,
           frequency: node.frequency,
+          type: CATEGORY_SHAPES[node.category] || 'circle',
         })),
         edges: displayedEdges.map((edge, index) => ({
           id: edge.id || `${edge.sourceId}-${edge.targetId}-${index}`,
