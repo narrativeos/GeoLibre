@@ -59,8 +59,8 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
     return map;
   }, [knowledgegraph]);
 
-  // Limit displayed nodes for performance
-  const MAX_DISPLAYED_NODES = 100;
+  // Limit displayed nodes for performance - increased for better visualization
+  const MAX_DISPLAYED_NODES = 500;
   const displayedNodes = useMemo(() => {
     if (!knowledgegraph) return [];
     return knowledgegraph.nodes
@@ -156,29 +156,71 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                 const cat = d?.data?.category || d?.category;
                 return colors[cat] || '#5470c6';
               },
-              stroke: '#fff',
-              lineWidth: 2,
+              stroke: (d: any) => {
+                const freq = d?.data?.frequency || d?.frequency || 1;
+                return freq > 10 ? '#333' : '#fff';
+              },
+              lineWidth: (d: any) => {
+                const freq = d?.data?.frequency || d?.frequency || 1;
+                return freq > 10 ? 2 : 1;
+              },
               radius: (d: any) => {
                 const freq = d?.data?.frequency || d?.frequency || 1;
-                return Math.max(8, Math.min(20, 8 + freq));
+                return Math.max(4, Math.min(15, Math.log(freq + 1) * 5));
               },
-              labelFontSize: 10,
+              labelFontSize: 0,
               labelFill: '#333',
             },
           },
           edge: {
             type: 'line',
             style: {
-              stroke: '#a0a0a0',
-              lineWidth: 1,
+              stroke: (d: any) => {
+                const source = d?.data?.source;
+                const target = d?.data?.target;
+                // Highlight edges between high-frequency nodes
+                const sourceNode = displayedNodes.find(n => n.id === source);
+                const targetNode = displayedNodes.find(n => n.id === target);
+                if ((sourceNode?.frequency || 0) > 5 && (targetNode?.frequency || 0) > 5) {
+                  return '#666';
+                }
+                return '#ccc';
+              },
+              lineWidth: (d: any) => {
+                const source = d?.data?.source;
+                const target = d?.data?.target;
+                const sourceNode = displayedNodes.find(n => n.id === source);
+                const targetNode = displayedNodes.find(n => n.id === target);
+                if ((sourceNode?.frequency || 0) > 5 && (targetNode?.frequency || 0) > 5) {
+                  return 1.5;
+                }
+                return 0.5;
+              },
+              opacity: 0.6,
             },
           },
           layout: {
             type: 'force',
             preventOverlap: true,
-            nodeSize: 30,
-            linkDistance: 100,
-            iterations: 300,
+            nodeSize: (d: any) => {
+              const freq = d?.data?.frequency || d?.frequency || 1;
+              return Math.max(6, Math.min(20, Math.log(freq + 1) * 5));
+            },
+            linkDistance: (d: any) => {
+              // Shorter distance for high-frequency connections
+              const source = d?.data?.source;
+              const target = d?.data?.target;
+              const sourceNode = displayedNodes.find(n => n.id === source);
+              const targetNode = displayedNodes.find(n => n.id === target);
+              const avgFreq = (((sourceNode?.frequency || 0) + 1) + ((targetNode?.frequency || 0) + 1)) / 2;
+              return Math.max(40, 120 - avgFreq * 5);
+            },
+            nodeStrength: -30,
+            linkStrength: 0.3,
+            vertexRadius: 50,
+            alphaDecay: 0.02,
+            alphaMin: 0.001,
+            iterations: 500,
           },
           behaviors: [
             { type: 'drag-canvas' },
