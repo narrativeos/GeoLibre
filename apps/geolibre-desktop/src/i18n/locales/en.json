@@ -1575,6 +1575,97 @@
       "miles": "mi"
     }
   },
+  "knowledgeGraph": {
+    "title": "Knowledge Graph",
+    "common": {
+      "nodes": "nodes",
+      "edges": "edges",
+      "save": "Save",
+      "cancel": "Cancel",
+      "close": "Close",
+      "reset": "Reset",
+      "import": "Import",
+      "export": "Export",
+      "add": "Add"
+    },
+    "tabs": {
+      "overview": "Overview",
+      "nodes": "Nodes",
+      "edges": "Edges",
+      "visualization": "Visualization"
+    },
+    "overview": {
+      "titleField": "Title",
+      "titlePlaceholder": "Enter a title",
+      "descriptionField": "Description",
+      "descriptionPlaceholder": "Enter a description",
+      "sourceField": "Source",
+      "sourcePlaceholder": "Enter the source",
+      "timestampField": "Timestamp",
+      "summary": "{{nodes}} nodes, {{edges}} edges"
+    },
+    "nodes": {
+      "add": "Add Node",
+      "empty": "No nodes yet. Add one to get started.",
+      "removeConfirm": "Remove node \"{{label}}\"?",
+      "field": {
+        "label": "Label",
+        "category": "Category",
+        "frequency": "Frequency"
+      },
+      "labelPlaceholder": "e.g. San Francisco"
+    },
+    "edges": {
+      "add": "Add Edge",
+      "empty": "No edges yet.",
+      "removeConfirm": "Remove edge \"{{label}}\"?",
+      "filterBySource": "Filter by source",
+      "allNodes": "All nodes",
+      "field": {
+        "source": "Source",
+        "target": "Target",
+        "type": "Type",
+        "label": "Label",
+        "predicateVerb": "Predicate verb",
+        "confidence": "Confidence"
+      },
+      "edgeBuilder": {
+        "title": "Create Edge",
+        "description": "Select a source and target node, then fill in the edge details.",
+        "sourceHint": "Click to select the source node",
+        "targetHint": "Click to select the target node",
+        "noSource": "No source selected",
+        "noTarget": "No target selected",
+        "confirm": "Create"
+      }
+    },
+    "geoRef": {
+      "title": "Geographic References",
+      "description": "Link this node to real-world coordinates.",
+      "add": "Add manually",
+      "empty": "No geographic references yet.",
+      "pickHint": "Click on the map to pick a location.",
+      "field": {
+        "pickFromMap": "Pick from map",
+        "longitude": "Longitude",
+        "latitude": "Latitude"
+      },
+      "osm": {
+        "type": "Type",
+        "id": "ID"
+      }
+    },
+    "visualization": {
+      "layout": "Layout",
+      "showGeoNodes": "Show geo nodes on map",
+      "edgeWidthByConfidence": "Edge width by confidence",
+      "nodeColors": "Node colors",
+      "poiHighlight": "POI Highlight",
+      "highlightNodes": "Highlight nodes",
+      "highlightEdges": "Highlight edges",
+      "highlightBlocks": "Highlight blocks"
+    }
+  },
   "knowledgeCard": {
     "title": "Place info",
     "loading": "Looking up this place…",
