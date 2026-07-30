@@ -16,6 +16,8 @@ import {
   createEmptyProject,
   DEFAULT_PROJECT_NAME,
 } from "./project";
+import { DEFAULT_KNOWLEDGE_GRAPH, type KnowledgeGraph } from "./types";
+import { initialLayerStyle } from "./layer-defaults";
 import { DEFAULT_LAYER_GROUP_OPACITY, normalizeGroupContiguity } from "./layer-groups";
 import {
   DEFAULT_BASEMAP,
@@ -55,7 +57,7 @@ import {
   type StoryChapter,
   type StoryMap,
   type StyleLibraryEntry,
-  type KnowledgeGraph,
+  type ProjectTemplateEntry,
 } from "./types";
 import { hasSimpleStyleProperties } from "./vector-color";
 import {
@@ -166,6 +168,8 @@ export interface GpsStatusFix {
   lat: number;
   /** Horizontal accuracy radius in meters. */
   accuracy: number;
+  /** Satellites used for the fix, or null when the provider does not report it. */
+  satellites: number | null;
   /** Ground speed in m/s, or null when the device doesn't report one. */
   speed: number | null;
   /** Fix time in epoch milliseconds. */
@@ -187,16 +191,20 @@ export interface AppState {
   projectPlugins: ProjectPluginState | null;
   legend: LegendConfig;
   storymap: StoryMap | null;
-  /** Knowledge graph derived from NLP analysis (entity-relation overlay). */
-  knowledgegraph: KnowledgeGraph | null;
   /** Saved processing pipelines (batch/model chaining; issue #344). */
   models: ProcessingModel[];
+  /** Knowledge graph derived from NLP analysis (entity-relation overlay). */
+  knowledgegraph: KnowledgeGraph | null;
   /**
    * App-level Style Manager library (issue #1294). Lives outside the project
    * lifecycle: never serialized into the project file, untouched by
    * newProject/loadProject, and persisted by the desktop app (IndexedDB).
    */
   styleLibrary: StyleLibraryEntry[];
+  /**
+   * App-level Template Library. Persisted by the desktop app (IndexedDB).
+   */
+  templateLibrary: ProjectTemplateEntry[];
   /**
    * Project-scoped Style Manager entries (issue #1294), serialized into the
    * `.geolibre.json` `styleLibrary` array and replaced on project load.
@@ -273,10 +281,6 @@ export interface AppState {
     dashboardOpen: boolean;
     storymapPanelOpen: boolean;
     storymapPresenting: boolean;
-    /** Knowledge Graph editor dialog (Project menu). */
-    knowledgegraphEditorOpen: boolean;
-    /** Knowledge Graph on-map visualization overlay (Controls menu). */
-    knowledgegraphVizEnabled: boolean;
     // True when the active presentation was launched from the editor, so exiting
     // it reopens the Story Map editor instead of dropping to the bare map
     // (#918). Auto-presented projects (opened for viewing) leave this false.
@@ -312,6 +316,8 @@ export interface AppState {
     // local toolbar state) so the on-canvas session-status badge can reopen the
     // Collaborate dialog from outside the toolbar's component tree (#754).
     collaborateDialogOpen: boolean;
+    /** Knowledge Graph visualization panel visibility (local fork feature). */
+    knowledgegraphVizEnabled: boolean;
   };
 
   setPointerCoords: (coords: [number, number] | null) => void;
@@ -408,6 +414,8 @@ export interface AppState {
   setProcessingRerun: (request: ProcessingRerunRequest | null) => void;
   setCollaborateDialogOpen: (open: boolean) => void;
   setZoomToSelectedFeature: (enabled: boolean) => void;
+  setKnowledgegraphVizEnabled: (enabled: boolean) => void;
+  setKnowledgegraph: (kg: KnowledgeGraph | null) => void;
 
   setStyleManagerOpen: (open: boolean) => void;
   /**
@@ -431,6 +439,13 @@ export interface AppState {
    * removes the id from both lists.
    */
   deleteStyleLibraryEntry: (id: string, scope?: "app" | "project") => void;
+
+  /** Replace the app-level template library wholesale. */
+  setTemplateLibrary: (templates: ProjectTemplateEntry[]) => void;
+  /** Insert or replace a template in the Template Library. */
+  saveTemplateEntry: (entry: ProjectTemplateEntry) => void;
+  /** Remove a template entry by id from the Template Library. */
+  deleteTemplateEntry: (id: string) => void;
 
   /** Insert a new model or replace an existing one matching by `id`. */
   saveModel: (model: ProcessingModel) => void;
@@ -457,9 +472,6 @@ export interface AppState {
 
   setStorymap: (storymap: StoryMap | null) => void;
   updateStorymapSettings: (patch: Partial<Omit<StoryMap, "chapters">>) => void;
-  setKnowledgegraph: (kg: KnowledgeGraph | null) => void;
-  setKnowledgegraphEditorOpen: (open: boolean) => void;
-  setKnowledgegraphVizEnabled: (enabled: boolean) => void;
   addStoryChapter: (chapter: StoryChapter, atIndex?: number) => void;
   updateStoryChapter: (id: string, patch: Partial<StoryChapter>) => void;
   removeStoryChapter: (id: string) => void;
@@ -767,9 +779,10 @@ export const useAppStore = create<AppState>()(
       projectPlugins: null,
       legend: { ...DEFAULT_LEGEND_CONFIG },
       storymap: null,
-      knowledgegraph: null,
       models: [],
+      knowledgegraph: null,
       styleLibrary: [],
+      templateLibrary: [],
       projectStyleLibrary: [],
       processingHistory: [],
       widgets: [],
@@ -811,8 +824,6 @@ export const useAppStore = create<AppState>()(
         dashboardOpen: false,
         storymapPanelOpen: false,
         storymapPresenting: false,
-        knowledgegraphEditorOpen: false,
-        knowledgegraphVizEnabled: false,
         storymapReturnToEditor: false,
         storymapComposingId: null,
         modelBuilderOpen: false,
@@ -825,6 +836,7 @@ export const useAppStore = create<AppState>()(
         processingRerun: null,
         zoomToSelectedFeature: false,
         collaborateDialogOpen: false,
+        knowledgegraphVizEnabled: false,
       },
 
       setPointerCoords: (coords) => set({ pointerCoords: coords }),
@@ -1114,6 +1126,9 @@ export const useAppStore = create<AppState>()(
         set((s) => ({ ui: { ...s.ui, collaborateDialogOpen: open } })),
       setZoomToSelectedFeature: (enabled) =>
         set((s) => ({ ui: { ...s.ui, zoomToSelectedFeature: enabled } })),
+      setKnowledgegraphVizEnabled: (enabled) =>
+        set((s) => ({ ui: { ...s.ui, knowledgegraphVizEnabled: enabled } })),
+      setKnowledgegraph: (kg) => set({ knowledgegraph: kg, isDirty: true }),
 
       setStyleManagerOpen: (open) => set((s) => ({ ui: { ...s.ui, styleManagerOpen: open } })),
       setStyleLibrary: (entries) => set({ styleLibrary: entries }),
@@ -1147,6 +1162,18 @@ export const useAppStore = create<AppState>()(
             isDirty: s.isDirty || inProject,
           };
         }),
+
+      setTemplateLibrary: (templates) => set({ templateLibrary: templates }),
+      saveTemplateEntry: (entry) =>
+        set((s) => ({
+          templateLibrary: s.templateLibrary.some((t) => t.id === entry.id)
+            ? s.templateLibrary.map((t) => (t.id === entry.id ? entry : t))
+            : [...s.templateLibrary, entry],
+        })),
+      deleteTemplateEntry: (id) =>
+        set((s) => ({
+          templateLibrary: s.templateLibrary.filter((t) => t.id !== id),
+        })),
 
       saveModel: (model) =>
         set((s) => {
@@ -1235,14 +1262,6 @@ export const useAppStore = create<AppState>()(
           storymap: { ...(s.storymap ?? DEFAULT_STORY_MAP), ...patch },
           isDirty: true,
         })),
-      setKnowledgegraph: (kg) => {
-        console.log("[KG] setKnowledgegraph:", kg ? `${kg.title} (${kg.nodes.length} nodes, ${kg.edges.length} edges)` : "null");
-        set({ knowledgegraph: kg, isDirty: true });
-      },
-      setKnowledgegraphEditorOpen: (open) =>
-        set((s) => ({ ui: { ...s.ui, knowledgegraphEditorOpen: open } })),
-      setKnowledgegraphVizEnabled: (enabled) =>
-        set((s) => ({ ui: { ...s.ui, knowledgegraphVizEnabled: enabled } })),
       addStoryChapter: (chapter, atIndex) =>
         set((s) => {
           const base = s.storymap ?? DEFAULT_STORY_MAP;
@@ -1486,10 +1505,13 @@ export const useAppStore = create<AppState>()(
           source: { type: "geojson" },
           visible: true,
           opacity: 1,
-          style: {
-            ...DEFAULT_LAYER_STYLE,
-            simpleStyleEnabled: hasSimpleStyleProperties(geojson),
-          },
+          // Its own palette color and geometry-appropriate sizing (#1519), so a
+          // stack of freshly added layers is legible without restyling each one.
+          style: initialLayerStyle({
+            geojson,
+            layers: get().layers,
+            overrides: { simpleStyleEnabled: hasSimpleStyleProperties(geojson) },
+          }),
           metadata: {},
           geojson,
           sourcePath,
