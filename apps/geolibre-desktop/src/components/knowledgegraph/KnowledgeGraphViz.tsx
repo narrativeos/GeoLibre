@@ -115,97 +115,119 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
       graphRef.current = null;
     }
 
-    const container = containerRef.current;
-    const width = container.clientWidth || 640;
-    const height = container.clientHeight || 420;
+    // Use setTimeout to ensure container has been rendered
+    const timer = setTimeout(() => {
+      const container = containerRef.current;
+      if (!container) return;
 
-    // Transform data to G6 v5 format
-    const graphData = {
-      nodes: displayedNodes.map((node) => ({
-        id: node.id,
-        data: {
+      const width = container.clientWidth || 640;
+      const height = container.clientHeight || 320;
+
+      if (width === 0 || height === 0) return;
+
+      // Transform data to G6 v5 format
+      const graphData = {
+        nodes: displayedNodes.map((node) => ({
+          id: node.id,
           label: node.label,
           category: node.category,
           frequency: node.frequency,
-        },
-        style: {
-          fill: colors[node.category] || "#888",
-          stroke: '#fff',
-          lineWidth: 2,
-          radius: Math.max(10, Math.min(20, 10 + node.frequency)),
-          labelFill: '#333',
-          labelFontSize: 10,
-        },
-      })),
-      edges: displayedEdges.map((edge) => ({
-        source: edge.sourceId,
-        target: edge.targetId,
-        data: {
+        })),
+        edges: displayedEdges.map((edge, index) => ({
+          id: edge.id || `${edge.sourceId}-${edge.targetId}-${index}`,
+          source: edge.sourceId,
+          target: edge.targetId,
           label: edge.label || edge.type,
-        },
-        style: {
-          stroke: '#a0a0a0',
-          lineWidth: 1,
-        },
-      })),
-    };
+        })),
+      };
 
-    const graph = new Graph({
-      container,
-      width,
-      height,
-      data: graphData,
-      node: {
-        type: 'circle-node',
-      },
-      edge: {
-        type: 'line-edge',
-      },
-      layout: {
-        type: 'force',
-        preventOverlap: true,
-        nodeSize: 30,
-        linkDistance: 100,
-        iterations: 300,
-      },
-      behaviors: [
-        { type: 'drag-canvas' },
-        { type: 'zoom-canvas' },
-        { type: 'drag-element' },
-      ],
-    });
+      let graph: Graph | null = null;
 
-    graph.render();
+      try {
+        graph = new Graph({
+          container,
+          width,
+          height,
+          data: graphData,
+          node: {
+            type: 'circle',
+            style: {
+              fill: (d: any) => {
+                const cat = d?.data?.category || d?.category;
+                return colors[cat] || '#5470c6';
+              },
+              stroke: '#fff',
+              lineWidth: 2,
+              radius: (d: any) => {
+                const freq = d?.data?.frequency || d?.frequency || 1;
+                return Math.max(8, Math.min(20, 8 + freq));
+              },
+              labelFontSize: 10,
+              labelFill: '#333',
+            },
+          },
+          edge: {
+            type: 'line',
+            style: {
+              stroke: '#a0a0a0',
+              lineWidth: 1,
+            },
+          },
+          layout: {
+            type: 'force',
+            preventOverlap: true,
+            nodeSize: 30,
+            linkDistance: 100,
+            iterations: 300,
+          },
+          behaviors: [
+            { type: 'drag-canvas' },
+            { type: 'zoom-canvas' },
+            { type: 'drag-element' },
+          ],
+        });
 
-    // Event: node click
-    graph.on('node:click', (e: any) => {
-      const nodeId = e.target.cfg.id;
-      const kgNode = nodeMap.get(nodeId);
-      if (kgNode) {
-        setSelectedNodeId(nodeId);
-        if (kgNode.geoRefs && kgNode.geoRefs.length > 0 && kgNode.geoRefs[0].location) {
-          const loc = kgNode.geoRefs[0].location;
-          const controller = mapControllerRef.current;
-          if (controller) {
-            controller.flyTo({
-              center: [loc.lng, loc.lat],
-              zoom: 14,
-            });
+        graph.render();
+
+        // Event: node click
+        graph.on('node:click', (e: any) => {
+          const nodeId = e.target?.getId?.() || e.target?.attr?.('id');
+          const kgNode = nodeMap.get(nodeId);
+          if (kgNode) {
+            setSelectedNodeId(nodeId);
+            if (kgNode.geoRefs && kgNode.geoRefs.length > 0 && kgNode.geoRefs[0].location) {
+              const loc = kgNode.geoRefs[0].location;
+              const controller = mapControllerRef.current;
+              if (controller) {
+                controller.flyTo({
+                  center: [loc.lng, loc.lat],
+                  zoom: 14,
+                });
+              }
+            }
           }
+        });
+
+        // Event: canvas click (deselect)
+        graph.on('canvas:click', () => {
+          setSelectedNodeId(null);
+        });
+
+        graphRef.current = graph;
+      } catch (err) {
+        console.error('Knowledge graph initialization failed:', err);
+        if (graph) {
+          graph.destroy();
         }
       }
-    });
-
-    // Event: canvas click (deselect)
-    graph.on('canvas:click', () => {
-      setSelectedNodeId(null);
-    });
-
-    graphRef.current = graph;
+    }, 100);
 
     return () => {
-      graph.destroy();
-      graphRef.current = null;
+      clearTimeout(timer);
+      if (graphRef.current) {
+        graphRef.current.destroy();
+        graphRef.current = null;
+      }
     };
   }, [knowledgegraph, displayedNodes, displayedEdges, colors, nodeMap, mapControllerRef]);
 
@@ -381,7 +403,8 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           <div className="border-b shrink-0 relative">
             <div
               ref={containerRef}
-              className="w-full h-105 bg-muted/20"
+              className="w-full bg-muted/20"
+              style={{ height: 320 }}
             />
 
             {/* Legend */}
