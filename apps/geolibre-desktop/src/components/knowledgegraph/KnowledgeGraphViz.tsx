@@ -36,72 +36,6 @@ const CATEGORY_SHAPES: Record<string, string> = {
 };
 
 /**
- * Legend shape component for displaying different node shapes.
- */
-const LegendShape = ({ shape, color }: { shape: string; color: string }) => {
-  const size = 12;
-  switch (shape) {
-    case 'circle':
-      return (
-        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
-          <circle cx={size / 2} cy={size / 2} r={size / 2 - 1} fill={color} />
-        </svg>
-      );
-    case 'rect':
-      return (
-        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
-          <rect x={1} y={1} width={size - 2} height={size - 2} fill={color} />
-        </svg>
-      );
-    case 'diamond':
-      return (
-        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
-          <polygon
-            points={`${size / 2},1 ${size - 1},${size / 2} ${size / 2},${size - 1} 1,${size / 2}`}
-            fill={color}
-          />
-        </svg>
-      );
-    case 'ellipse':
-      return (
-        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
-          <ellipse cx={size / 2} cy={size / 2} rx={size / 2 - 1} ry={size / 3} fill={color} />
-        </svg>
-      );
-    case 'hexagon':
-      return (
-        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
-          <polygon
-            points={`${size / 2},1 ${size - 2},${size / 4} ${size - 2},${size * 3 / 4} ${size / 2},${size - 1} 2,${size * 3 / 4} 2,${size / 4}`}
-            fill={color}
-          />
-        </svg>
-      );
-    case 'triangle':
-      return (
-        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
-          <polygon points={`${size / 2},1 ${size - 1},${size - 1} 1,${size - 1}`} fill={color} />
-        </svg>
-      );
-    case 'star':
-      return (
-        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
-          <polygon
-            points={`${size / 2},1 ${size * 3 / 5},${size * 2 / 5} ${size - 1},${size * 2 / 5} ${size * 7 / 10},${size * 7 / 10} ${size * 9 / 10},${size - 1} ${size / 2},${size * 3 / 5} ${size / 10},${size - 1} ${size / 10},${size * 7 / 10} ${size / 10},${size * 2 / 5} ${size * 2 / 5},${size * 2 / 5}`}
-            fill={color}
-          />
-        </svg>
-      );
-    default:
-      return (
-        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
-          <circle cx={size / 2} cy={size / 2} r={size / 2 - 1} fill={color} />
-        </svg>
-      );
-  }
-};
-
-/**
  * Knowledge graph visualization panel using AntV G6 v5.
  */
 export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) {
@@ -533,9 +467,18 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
             <div className="absolute top-2 left-2 bg-background/80 backdrop-blur-sm rounded-md p-2 text-[10px]">
               {Object.entries(nodesByCategory).map(([category]) => {
                 const shape = CATEGORY_SHAPES[category] || 'circle';
+                const color = colors[category] || "#888";
                 return (
                   <div key={category} className="flex items-center gap-1.5 mb-0.5 last:mb-0">
-                    <LegendShape shape={shape} color={colors[category] || "#888"} />
+                    <svg width="12" height="12" viewBox="0 0 12 12">
+                      {shape === 'circle' && <circle cx="6" cy="6" r="5" fill={color} />}
+                      {shape === 'rect' && <rect x="1" y="1" width="10" height="10" fill={color} />}
+                      {shape === 'diamond' && <polygon points="6,1 11,6 6,11 1,6" fill={color} />}
+                      {shape === 'ellipse' && <ellipse cx="6" cy="6" rx="5" ry="3" fill={color} />}
+                      {shape === 'hexagon' && <polygon points="6,1 10,3 10,9 6,11 2,9 2,3" fill={color} />}
+                      {shape === 'triangle' && <polygon points="6,1 11,11 1,11" fill={color} />}
+                      {shape === 'star' && <polygon points="6,1 8,5 11,5 8.5,7.5 9.5,11 6,9 2.5,11 3.5,7.5 1,5 4,5" fill={color} />}
+                    </svg>
                     <span className="text-muted-foreground">{category}</span>
                   </div>
                 );
