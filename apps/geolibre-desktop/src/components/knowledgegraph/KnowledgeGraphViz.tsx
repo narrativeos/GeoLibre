@@ -36,6 +36,72 @@ const CATEGORY_SHAPES: Record<string, string> = {
 };
 
 /**
+ * Legend shape component for displaying different node shapes.
+ */
+const LegendShape = ({ shape, color }: { shape: string; color: string }) => {
+  const size = 12;
+  switch (shape) {
+    case 'circle':
+      return (
+        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+          <circle cx={size / 2} cy={size / 2} r={size / 2 - 1} fill={color} />
+        </svg>
+      );
+    case 'rect':
+      return (
+        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+          <rect x={1} y={1} width={size - 2} height={size - 2} fill={color} />
+        </svg>
+      );
+    case 'diamond':
+      return (
+        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+          <polygon
+            points={`${size / 2},1 ${size - 1},${size / 2} ${size / 2},${size - 1} 1,${size / 2}`}
+            fill={color}
+          />
+        </svg>
+      );
+    case 'ellipse':
+      return (
+        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+          <ellipse cx={size / 2} cy={size / 2} rx={size / 2 - 1} ry={size / 3} fill={color} />
+        </svg>
+      );
+    case 'hexagon':
+      return (
+        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+          <polygon
+            points={`${size / 2},1 ${size - 2},${size / 4} ${size - 2},${size * 3 / 4} ${size / 2},${size - 1} 2,${size * 3 / 4} 2,${size / 4}`}
+            fill={color}
+          />
+        </svg>
+      );
+    case 'triangle':
+      return (
+        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+          <polygon points={`${size / 2},1 ${size - 1},${size - 1} 1,${size - 1}`} fill={color} />
+        </svg>
+      );
+    case 'star':
+      return (
+        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+          <polygon
+            points={`${size / 2},1 ${size * 3 / 5},${size * 2 / 5} ${size - 1},${size * 2 / 5} ${size * 7 / 10},${size * 7 / 10} ${size * 9 / 10},${size - 1} ${size / 2},${size * 3 / 5} ${size / 10},${size - 1} ${size / 10},${size * 7 / 10} ${size / 10},${size * 2 / 5} ${size * 2 / 5},${size * 2 / 5}`}
+            fill={color}
+          />
+        </svg>
+      );
+    default:
+      return (
+        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+          <circle cx={size / 2} cy={size / 2} r={size / 2 - 1} fill={color} />
+        </svg>
+      );
+  }
+};
+
+/**
  * Knowledge graph visualization panel using AntV G6 v5.
  */
 export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) {
@@ -465,15 +531,15 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
 
             {/* Legend */}
             <div className="absolute top-2 left-2 bg-background/80 backdrop-blur-sm rounded-md p-2 text-[10px]">
-              {Object.entries(nodesByCategory).map(([category]) => (
-                <div key={category} className="flex items-center gap-1.5 mb-0.5 last:mb-0">
-                  <span
-                    className="inline-block w-2 h-2 rounded-full shrink-0"
-                    style={{ backgroundColor: colors[category] || "#888" }}
-                  />
-                  <span className="text-muted-foreground">{category}</span>
-                </div>
-              ))}
+              {Object.entries(nodesByCategory).map(([category]) => {
+                const shape = CATEGORY_SHAPES[category] || 'circle';
+                return (
+                  <div key={category} className="flex items-center gap-1.5 mb-0.5 last:mb-0">
+                    <LegendShape shape={shape} color={colors[category] || "#888"} />
+                    <span className="text-muted-foreground">{category}</span>
+                  </div>
+                );
+              })}
             </div>
           </div>
 
