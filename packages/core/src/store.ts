@@ -318,6 +318,8 @@ export interface AppState {
     collaborateDialogOpen: boolean;
     /** Knowledge Graph visualization panel visibility (local fork feature). */
     knowledgegraphVizEnabled: boolean;
+    /** Knowledge Graph editor dialog visibility (local fork feature). */
+    knowledgegraphEditorOpen: boolean;
   };
 
   setPointerCoords: (coords: [number, number] | null) => void;
@@ -416,6 +418,7 @@ export interface AppState {
   setZoomToSelectedFeature: (enabled: boolean) => void;
   setKnowledgegraphVizEnabled: (enabled: boolean) => void;
   setKnowledgegraph: (kg: KnowledgeGraph | null) => void;
+  setKnowledgegraphEditorOpen: (open: boolean) => void;
 
   setStyleManagerOpen: (open: boolean) => void;
   /**
@@ -837,6 +840,7 @@ export const useAppStore = create<AppState>()(
         zoomToSelectedFeature: false,
         collaborateDialogOpen: false,
         knowledgegraphVizEnabled: false,
+        knowledgegraphEditorOpen: false,
       },
 
       setPointerCoords: (coords) => set({ pointerCoords: coords }),
@@ -1129,6 +1133,8 @@ export const useAppStore = create<AppState>()(
       setKnowledgegraphVizEnabled: (enabled) =>
         set((s) => ({ ui: { ...s.ui, knowledgegraphVizEnabled: enabled } })),
       setKnowledgegraph: (kg) => set({ knowledgegraph: kg, isDirty: true }),
+      setKnowledgegraphEditorOpen: (open) =>
+        set((s) => ({ ui: { ...s.ui, knowledgegraphEditorOpen: open } })),
 
       setStyleManagerOpen: (open) => set((s) => ({ ui: { ...s.ui, styleManagerOpen: open } })),
       setStyleLibrary: (entries) => set({ styleLibrary: entries }),
