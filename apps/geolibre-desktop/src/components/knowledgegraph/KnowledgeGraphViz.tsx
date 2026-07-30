@@ -24,7 +24,7 @@ const CATEGORY_COLORS: Record<string, string> = {
   TIME: "#6dc879",
 };
 
-// 节点形状映射
+// 节点形状映射 (G6 v5 built-in types)
 const CATEGORY_SHAPES: Record<string, string> = {
   LOCATION: 'circle',
   ORGANIZATION: 'rect',
@@ -477,7 +477,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                       {shape === 'ellipse' && <ellipse cx="6" cy="6" rx="5" ry="3" fill={color} />}
                       {shape === 'hexagon' && <polygon points="6,1 10,3 10,9 6,11 2,9 2,3" fill={color} />}
                       {shape === 'triangle' && <polygon points="6,1 11,11 1,11" fill={color} />}
-                      {shape === 'star' && <polygon points="6,1 8,5 11,5 8.5,7.5 9.5,11 6,9 2.5,11 3.5,7.5 1,5 4,5" fill={color} />}
+                      {shape === 'star' && <polygon points="6,1 7.5,4.5 11,4.5 8,7 9.5,11 6,8.5 2.5,11 4,7 1,4.5 4.5,4.5" fill={color} />}
                     </svg>
                     <span className="text-muted-foreground">{category}</span>
                   </div>
