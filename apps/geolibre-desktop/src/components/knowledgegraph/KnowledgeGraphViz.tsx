@@ -118,7 +118,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
 
   // Initialize G6 v5 graph
   useEffect(() => {
-    if (!containerRef.current || !knowledgegraph || displayedNodes.length === 0) return;
+    if (!knowledgegraph || displayedNodes.length === 0) return;
 
     // Destroy existing graph
     if (graphRef.current) {
@@ -126,15 +126,27 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
       graphRef.current = null;
     }
 
-    // Use setTimeout to ensure container has been rendered
-    const timer = setTimeout(() => {
+    // Use requestAnimationFrame to poll until container is ready
+    const rafIds: number[] = [];
+    let initialized = false;
+
+    const tryInit = () => {
+      if (initialized) return;
       const container = containerRef.current;
-      if (!container) return;
+      if (!container) {
+        // Container not ready, try again next frame
+        rafIds.push(requestAnimationFrame(tryInit));
+        return;
+      }
 
       const width = container.clientWidth || 640;
       const height = container.clientHeight || 320;
+      if (width === 0 || height === 0) {
+        rafIds.push(requestAnimationFrame(tryInit));
+        return;
+      }
 
-      if (width === 0 || height === 0) return;
+      initialized = true;
 
       // Transform data to G6 v5 format
       const graphData = {
@@ -192,7 +204,6 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
               stroke: (d: any) => {
                 const source = d?.data?.source;
                 const target = d?.data?.target;
-                // Highlight edges between high-frequency nodes
                 const sourceNode = displayedNodes.find(n => n.id === source);
                 const targetNode = displayedNodes.find(n => n.id === target);
                 if ((sourceNode?.frequency || 0) > 5 && (targetNode?.frequency || 0) > 5) {
@@ -221,7 +232,6 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
               return Math.max(6, Math.min(20, Math.log(freq + 1) * 5));
             },
             linkDistance: (d: any) => {
-              // Shorter distance for high-frequency connections
               const source = d?.data?.source;
               const target = d?.data?.target;
               const sourceNode = displayedNodes.find(n => n.id === source);
@@ -245,7 +255,6 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
 
         graph.render();
 
-        // Event: node click
         graph.on('node:click', (e: any) => {
           const nodeId = e.target?.getId?.() || e.target?.attr?.('id');
           const kgNode = nodeMap.get(nodeId);
@@ -264,7 +273,6 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           }
         });
 
-        // Event: canvas click (deselect)
         graph.on('canvas:click', () => {
           setSelectedNodeId(null);
         });
@@ -276,10 +284,14 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           graph.destroy();
         }
       }
-    }, 100);
+    };
+
+    // Start polling
+    rafIds.push(requestAnimationFrame(tryInit));
 
     return () => {
-      clearTimeout(timer);
+      initialized = false;
+      rafIds.forEach(cancelAnimationFrame);
       if (graphRef.current) {
         graphRef.current.destroy();
         graphRef.current = null;
