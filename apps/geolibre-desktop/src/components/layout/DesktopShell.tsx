@@ -1474,7 +1474,7 @@ export function DesktopShell({
       disposed = true;
       unlisten?.();
     };
-  }, [clearDropMessageLater, finishDrop, addDroppedRasters, addDroppedPhotos, addGeoJsonLayer]);
+  }, [clearDropMessageLater, finishDrop, addDroppedRasters, addDroppedPhotos, addGeoJsonLayer, t]);
 
   const handleDragEnter = useCallback((event: DragEvent<HTMLDivElement>) => {
     if (!hasDroppedFiles(event)) return;
@@ -1600,7 +1600,7 @@ export function DesktopShell({
         clearDropMessageLater();
       }
     },
-    [clearDropMessageLater, finishDrop, addDroppedRasters, addDroppedPhotos, addGeoJsonLayer],
+    [clearDropMessageLater, finishDrop, addDroppedRasters, addDroppedPhotos, addGeoJsonLayer, t],
   );
 
   const startLayerPanelResize = useCallback(
@@ -2134,7 +2134,7 @@ export function DesktopShell({
       ) : null}
       {layoutOptions.attributePanelVisible ? (
         <SectionErrorBoundary label="Raster attribute table">
-          <RasterAttributeTable mapControllerRef={mapControllerRef} />
+          <RasterAttributeTable />
         </SectionErrorBoundary>
       ) : null}
       {dashboardOpen ? (

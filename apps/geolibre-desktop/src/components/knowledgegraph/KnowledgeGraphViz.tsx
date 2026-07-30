@@ -330,7 +330,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
   return (
     <div
       ref={panelRef}
-      className="absolute z-[100] w-[680px] max-h-[90vh] rounded-lg border bg-background/95 backdrop-blur-md shadow-xl flex flex-col"
+      className="absolute z-100 w-170 max-h-[90vh] rounded-lg border bg-background/95 backdrop-blur-md shadow-xl flex flex-col"
       style={{
         right: `${position.right}px`,
         bottom: `${position.bottom}px`,
@@ -345,7 +345,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
         <div className="flex items-center gap-2">
           <GripVertical className="h-3 w-3 text-muted-foreground" />
           <Network className="h-4 w-4" />
-          <span className="text-xs font-semibold truncate max-w-[200px]">
+          <span className="text-xs font-semibold truncate max-w-50">
             {knowledgegraph.title || t('knowledgeGraph.title', 'Knowledge Graph')}
           </span>
         </div>
@@ -381,7 +381,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           <div className="border-b shrink-0 relative">
             <div
               ref={containerRef}
-              className="w-full h-[420px] bg-muted/20"
+              className="w-full h-105 bg-muted/20"
             />
 
             {/* Legend */}
@@ -409,7 +409,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           </div>
 
           {/* Body - Node details or list */}
-          <ScrollArea className="flex-1 p-2 min-h-[150px] max-h-[250px]">
+          <ScrollArea className="flex-1 p-2 min-h-37.5 max-h-62.5">
             {selectedNode ? (
               <div className="space-y-2">
                 <Button

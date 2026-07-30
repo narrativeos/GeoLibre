@@ -52,7 +52,6 @@ import {
   subscribeViewStatePanel,
   toggleEarthEnginePanel,
 } from "@geolibre/plugins";
-import { useAppStore } from "@geolibre/core";
 import { useSyncExternalStore } from "react";
 import type { AppApi } from "../components/layout/toolbar/constants";
 
