@@ -307,11 +307,21 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           const visibleIds = new Set(displayedNodes.slice(0, maxVisible).map(n => n.id));
 
           const nodes = g.getNodes?.() || [];
+          // Debug: log first node to understand the data structure
+          const firstNode = nodes[0];
+          if (firstNode) {
+            const firstModel = firstNode.getData?.() || firstNode.cfg || {};
+            console.log('[KG] updateLabels zoom:', zoom, 'maxVisible:', maxVisible, 'nodes:', nodes.length);
+            console.log('[KG] firstNode model:', JSON.stringify(firstModel));
+            console.log('[KG] firstNode getData:', JSON.stringify(firstNode.getData?.()));
+          }
+
           nodes.forEach((node: any) => {
-            const model = node.getData?.() || node.cfg || {};
-            const nodeId = model.id || model?.data?.id;
-            const label = model.label || model?.data?.label || nodeId;
-            const freq = model.frequency || model?.data?.frequency || 0;
+            const data = node.getData?.();
+            const model = data || node.cfg || {};
+            const nodeId = model.id || data?.id;
+            const label = model.label || data?.label || nodeId;
+            const freq = model.frequency || data?.frequency || 0;
             const isVisible = visibleIds.has(nodeId);
 
             node.updateStyle?.({
