@@ -197,13 +197,19 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
               },
               // G6 v5 label properties (from BaseNodeStyleProps)
               label: true,
-              labelText: (d: any) => d?.data?.label || d?.data?.id || '',
+              labelText: (d: any) => {
+                const text = d?.data?.label || d?.data?.id || d?.label || '';
+                if (!text && Math.random() < 0.05) {
+                  console.log('[KG] labelText d:', JSON.stringify(d));
+                }
+                return text;
+              },
               labelFontSize: (d: any) => {
                 const freq = d?.data?.frequency || d?.frequency || 0;
                 return freq > 20 ? 11 : 9;
               },
               labelFill: '#000',
-              labelPlacement: 'center',
+              labelPlacement: 'bottom',
               labelBackground: true,
               labelBackgroundFill: '#fff',
             },
