@@ -307,29 +307,24 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           const visibleIds = new Set(displayedNodes.slice(0, maxVisible).map(n => n.id));
 
           const nodes = g.getNodes?.() || [];
-          // Debug: log first node to understand the data structure
-          const firstNode = nodes[0];
-          if (firstNode) {
-            const firstModel = firstNode.getData?.() || firstNode.cfg || {};
-            console.log('[KG] updateLabels zoom:', zoom, 'maxVisible:', maxVisible, 'nodes:', nodes.length);
-            console.log('[KG] firstNode model:', JSON.stringify(firstModel));
-            console.log('[KG] firstNode getData:', JSON.stringify(firstNode.getData?.()));
-          }
+          console.log('[KG] updateLabels zoom:', zoom, 'maxVisible:', maxVisible, 'nodes:', nodes.length, 'visibleIds size:', visibleIds.size);
 
+          let updated = 0;
           nodes.forEach((node: any) => {
             const data = node.getData?.();
-            const model = data || node.cfg || {};
-            const nodeId = model.id || data?.id;
-            const label = model.label || data?.label || nodeId;
-            const freq = model.frequency || data?.frequency || 0;
+            const nodeId = data?.id || node.cfg?.id;
+            const label = data?.label || node.cfg?.label || nodeId;
+            const freq = data?.frequency || node.cfg?.frequency || 0;
             const isVisible = visibleIds.has(nodeId);
 
+            if (isVisible) updated++;
             node.updateStyle?.({
               labelText: isVisible ? label : "",
               labelFontSize: isVisible ? (freq > 20 ? 11 : 9) : 0,
               labelBackground: isVisible,
             });
           });
+          console.log('[KG] updated', updated, 'labels');
         };
 
         // Zoom-based dynamic label visibility
@@ -347,7 +342,13 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
         // G6 v5 fires 'aftertransform' on zoom
         graph.on('aftertransform', handleZoom);
 
-        // Initial label update
+        // Wait for layout to finish before setting initial labels
+        graph.on('afterlayout', () => {
+          console.log('[KG] afterlayout fired');
+          updateLabelsByZoom();
+        });
+
+        // Also try initial update (may run before layout)
         updateLabelsByZoom();
 
         graphRef.current = graph;
