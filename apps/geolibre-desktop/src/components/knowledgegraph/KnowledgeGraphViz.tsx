@@ -195,45 +195,17 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                 const freq = d?.data?.frequency || d?.frequency || 1;
                 return Math.max(4, Math.min(15, Math.log(freq + 1) * 5));
               },
+              // G6 v5 label properties (from BaseNodeStyleProps)
+              label: true,
+              labelText: (d: any) => d?.data?.label || d?.data?.id || '',
               labelFontSize: (d: any) => {
-                const zoom = zoomLevelRef.current;
-                const baseVisible = 40;
-                let levels = 1;
-                if (zoom >= 1.3) levels = 2;
-                if (zoom >= 1.6) levels = 3;
-                if (zoom >= 2.0) levels = 4;
-                if (zoom >= 2.5) levels = 5;
-                const maxVisible = levels * baseVisible;
-                const idx = displayedNodes.findIndex(n => n.id === d?.data?.id);
-                return idx >= 0 && idx < maxVisible ? (d?.data?.frequency > 20 ? 11 : 9) : 0;
+                const freq = d?.data?.frequency || d?.frequency || 0;
+                return freq > 20 ? 11 : 9;
               },
               labelFill: '#000',
               labelPlacement: 'center',
-              labelText: (d: any) => {
-                const zoom = zoomLevelRef.current;
-                const baseVisible = 40;
-                let levels = 1;
-                if (zoom >= 1.3) levels = 2;
-                if (zoom >= 1.6) levels = 3;
-                if (zoom >= 2.0) levels = 4;
-                if (zoom >= 2.5) levels = 5;
-                const maxVisible = levels * baseVisible;
-                const idx = displayedNodes.findIndex(n => n.id === d?.data?.id);
-                return idx >= 0 && idx < maxVisible ? (d?.data?.label || d?.data?.id) : "";
-              },
+              labelBackground: true,
               labelBackgroundFill: '#fff',
-              labelBackground: (d: any) => {
-                const zoom = zoomLevelRef.current;
-                const baseVisible = 40;
-                let levels = 1;
-                if (zoom >= 1.3) levels = 2;
-                if (zoom >= 1.6) levels = 3;
-                if (zoom >= 2.0) levels = 4;
-                if (zoom >= 2.5) levels = 5;
-                const maxVisible = levels * baseVisible;
-                const idx = displayedNodes.findIndex(n => n.id === d?.data?.id);
-                return idx >= 0 && idx < maxVisible;
-              },
             },
           },
           edge: {
