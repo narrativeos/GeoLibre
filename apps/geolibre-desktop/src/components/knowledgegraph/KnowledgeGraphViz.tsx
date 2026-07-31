@@ -195,12 +195,45 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                 const freq = d?.data?.frequency || d?.frequency || 1;
                 return Math.max(4, Math.min(15, Math.log(freq + 1) * 5));
               },
-              labelFontSize: 0,
+              labelFontSize: (d: any) => {
+                const zoom = zoomLevelRef.current;
+                const baseVisible = 40;
+                let levels = 1;
+                if (zoom >= 1.3) levels = 2;
+                if (zoom >= 1.6) levels = 3;
+                if (zoom >= 2.0) levels = 4;
+                if (zoom >= 2.5) levels = 5;
+                const maxVisible = levels * baseVisible;
+                const idx = displayedNodes.findIndex(n => n.id === d?.data?.id);
+                return idx >= 0 && idx < maxVisible ? (d?.data?.frequency > 20 ? 11 : 9) : 0;
+              },
               labelFill: '#000',
               labelPlacement: 'center',
-              labelText: '',
+              labelText: (d: any) => {
+                const zoom = zoomLevelRef.current;
+                const baseVisible = 40;
+                let levels = 1;
+                if (zoom >= 1.3) levels = 2;
+                if (zoom >= 1.6) levels = 3;
+                if (zoom >= 2.0) levels = 4;
+                if (zoom >= 2.5) levels = 5;
+                const maxVisible = levels * baseVisible;
+                const idx = displayedNodes.findIndex(n => n.id === d?.data?.id);
+                return idx >= 0 && idx < maxVisible ? (d?.data?.label || d?.data?.id) : "";
+              },
               labelBackgroundFill: '#fff',
-              labelBackground: false,
+              labelBackground: (d: any) => {
+                const zoom = zoomLevelRef.current;
+                const baseVisible = 40;
+                let levels = 1;
+                if (zoom >= 1.3) levels = 2;
+                if (zoom >= 1.6) levels = 3;
+                if (zoom >= 2.0) levels = 4;
+                if (zoom >= 2.5) levels = 5;
+                const maxVisible = levels * baseVisible;
+                const idx = displayedNodes.findIndex(n => n.id === d?.data?.id);
+                return idx >= 0 && idx < maxVisible;
+              },
             },
           },
           edge: {
@@ -282,68 +315,26 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           setSelectedNodeId(null);
         });
 
-        // Zoom-based dynamic label visibility with cumulative levels (like map POI strategy)
-        const updateLabelsByZoom = () => {
-          const g = graph as any;
-          if (!g) return;
-          const zoom = zoomLevelRef.current;
-
-          // Base visible count: estimated by container area / label area
-          const baseVisible = 40;
-
-          // Calculate how many levels to show based on zoom (cumulative)
-          let levels = 1;
-          if (zoom >= 1.3) levels = 2;
-          if (zoom >= 1.6) levels = 3;
-          if (zoom >= 2.0) levels = 4;
-          if (zoom >= 2.5) levels = 5;
-
-          // Cumulative: show 0 ~ levels*baseVisible - 1
-          const maxVisible = levels * baseVisible;
-
-          // displayedNodes is already sorted by frequency descending
-          const visibleIds = new Set(displayedNodes.slice(0, maxVisible).map(n => n.id));
-
-          // G6 v5: getNodes() returns empty, use getElementByID directly
-          let updated = 0;
-          for (const node of displayedNodes) {
-            const el = g.getElementByID?.(node.id) || g.findById?.(node.id);
-            if (!el) continue;
-
-            const isVisible = visibleIds.has(node.id);
-            if (isVisible) updated++;
-
-            el.updateStyle?.({
-              labelText: isVisible ? node.label : "",
-              labelFontSize: isVisible ? (node.frequency > 20 ? 11 : 9) : 0,
-              labelBackground: isVisible,
-            });
-          }
-        };
-
-        // Zoom-based dynamic label visibility
+        // Zoom-based dynamic label visibility via style functions + draw()
         const handleZoom = (e: any) => {
-          const g = graph as any;
-          if (!g) return;
-          // G6 v5 aftertransform event: zoom is in e.data.scale
+          if (!graph) return;
           const zoomFromEvent = e?.data?.scale;
           if (zoomFromEvent != null) {
             zoomLevelRef.current = zoomFromEvent;
           }
-          updateLabelsByZoom();
+          // Force G6 to re-render so style functions re-evaluate with new zoom
+          (graph as any).draw?.();
         };
 
         // G6 v5 fires 'aftertransform' on zoom
         graph.on('aftertransform', handleZoom);
 
-        // Wait for layout to finish before setting initial labels
+        // Wait for layout to finish, then trigger initial label render
         graph.on('afterlayout', () => {
-          console.log('[KG] afterlayout fired');
-          updateLabelsByZoom();
+          if (!graph) return;
+          zoomLevelRef.current = 1;
+          (graph as any).draw?.();
         });
-
-        // Also try initial update (may run before layout)
-        updateLabelsByZoom();
 
         graphRef.current = graph;
       } catch (err) {
