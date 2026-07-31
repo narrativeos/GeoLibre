@@ -290,19 +290,26 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           setSelectedNodeId(null);
         });
 
-        // Zoom-based dynamic label visibility
+        // Zoom-based dynamic label visibility with cumulative levels (like map POI strategy)
         const updateLabelsByZoom = () => {
           const g = graph as any;
           if (!g) return;
           const zoom = zoomLevelRef.current;
-          // Calculate how many top nodes to show labels for based on zoom level
-          let maxVisible: number;
-          if (zoom >= 2.5) maxVisible = 80;
-          else if (zoom >= 2.0) maxVisible = 50;
-          else if (zoom >= 1.5) maxVisible = 30;
-          else if (zoom >= 1.0) maxVisible = 15;
-          else if (zoom >= 0.5) maxVisible = 5;
-          else maxVisible = 0;
+
+          // Base visible count: estimated by container area / label area
+          // Container is ~680x320 = 217600px, each label ~80x20 = 1600px
+          // 217600/1600 ≈ 136, use ~40 for comfortable density
+          const baseVisible = 40;
+
+          // Calculate how many levels to show based on zoom (cumulative)
+          let levels = 1; // Always show at least L1 (base level)
+          if (zoom >= 1.3) levels = 2;
+          if (zoom >= 1.6) levels = 3;
+          if (zoom >= 2.0) levels = 4;
+          if (zoom >= 2.5) levels = 5;
+
+          // Cumulative: show 0 ~ levels*baseVisible - 1
+          const maxVisible = levels * baseVisible;
 
           // displayedNodes is already sorted by frequency descending
           const visibleIds = new Set(displayedNodes.slice(0, maxVisible).map(n => n.id));
