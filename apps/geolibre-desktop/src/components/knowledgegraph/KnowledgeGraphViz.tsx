@@ -57,6 +57,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
   const panelRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const graphRef = useRef<Graph | null>(null);
+  const zoomLevelRef = useRef<number>(1);
 
   const customColors = knowledgegraph?.visualization?.nodeColors;
   const colors = useMemo(() => ({ ...CATEGORY_COLORS, ...customColors }), [customColors]);
@@ -288,6 +289,54 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
         graph.on('canvas:click', () => {
           setSelectedNodeId(null);
         });
+
+        // Zoom-based dynamic label visibility
+        const updateLabelsByZoom = () => {
+          const g = graph as any;
+          if (!g) return;
+          const zoom = zoomLevelRef.current;
+          // Calculate how many top nodes to show labels for based on zoom level
+          let maxVisible: number;
+          if (zoom >= 2.5) maxVisible = 80;
+          else if (zoom >= 2.0) maxVisible = 50;
+          else if (zoom >= 1.5) maxVisible = 30;
+          else if (zoom >= 1.0) maxVisible = 15;
+          else if (zoom >= 0.5) maxVisible = 5;
+          else maxVisible = 0;
+
+          // displayedNodes is already sorted by frequency descending
+          const visibleIds = new Set(displayedNodes.slice(0, maxVisible).map(n => n.id));
+
+          const nodes = g.getNodes?.() || [];
+          nodes.forEach((node: any) => {
+            const model = node.getData?.() || node.cfg || {};
+            const nodeId = model.id || model?.data?.id;
+            const freq = model.frequency || model?.data?.frequency || 0;
+            const isVisible = visibleIds.has(nodeId);
+
+            node.updateStyle?.({
+              labelText: isVisible ? nodeId : "",
+              labelFontSize: isVisible ? (freq > 20 ? 11 : 9) : 0,
+              labelBackground: isVisible,
+            });
+          });
+        };
+
+        // Listen for zoom changes (G6 v5 uses canvas:change event with action: 'zoom')
+        graph.on('canvas:change', (e: any) => {
+          if (e?.action === 'zoom') {
+            const g = graph as any;
+            const canvas = g?.getCanvas?.();
+            const transform = canvas?.getTransform?.();
+            if (transform) {
+              zoomLevelRef.current = transform.a;
+            }
+            updateLabelsByZoom();
+          }
+        });
+
+        // Initial label update
+        updateLabelsByZoom();
 
         graphRef.current = graph;
       } catch (err) {
