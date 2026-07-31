@@ -322,7 +322,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           });
         };
 
-        // Listen for zoom changes - try multiple G6 v5 event patterns
+        // Listen for zoom changes - capture ALL events to find the right one
         const handleZoom = (e: any) => {
           const g = graph as any;
           if (!g) return;
@@ -332,17 +332,24 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           if (transform) {
             zoomLevelRef.current = transform.a;
           }
-          console.log('[KG] Zoom event:', e?.type || e?.action, 'zoom:', zoomLevelRef.current);
+          console.log('[KG] Zoom event:', e?.type || e?.action || 'unknown', 'zoom:', zoomLevelRef.current, 'event:', JSON.stringify(e));
           updateLabelsByZoom();
         };
 
-        // G6 v5 zoom events
+        // Listen for ALL events to debug which ones fire on zoom
+        graph.on('*', (e: any) => {
+          console.log('[KG] All events:', e?.type || e?.action || 'unknown');
+        });
+
+        // Try multiple zoom event patterns
         graph.on('canvas:zoom', handleZoom);
         graph.on('canvas:change', (e: any) => {
           if (e?.action === 'zoom' || e?.type === 'zoom') {
             handleZoom(e);
           }
         });
+        graph.on('zoom', handleZoom);
+        graph.on('afterzoom', handleZoom);
 
         // Initial label update
         updateLabelsByZoom();
