@@ -338,6 +338,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           if (transform) {
             zoomLevelRef.current = transform.a;
           }
+          console.log('[KG] aftertransform zoom:', zoomLevelRef.current, 'transform:', transform);
           updateLabelsByZoom();
         };
 
