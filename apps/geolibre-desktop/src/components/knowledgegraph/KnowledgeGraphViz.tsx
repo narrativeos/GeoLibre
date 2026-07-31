@@ -195,20 +195,12 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                 const freq = d?.data?.frequency || d?.frequency || 1;
                 return Math.max(4, Math.min(15, Math.log(freq + 1) * 5));
               },
-              labelFontSize: (d: any) => {
-                const freq = d?.data?.frequency || d?.frequency || 0;
-                if (freq > 20) return 11;
-                if (freq > 10) return 9;
-                return 0;
-              },
+              labelFontSize: 0,
               labelFill: '#000',
               labelPlacement: 'center',
-              labelText: (d: any) => {
-                const freq = d?.data?.frequency || d?.frequency || 0;
-                return freq > 10 ? d.id : "";
-              },
+              labelText: '',
               labelBackgroundFill: '#fff',
-              labelBackground: true,
+              labelBackground: false,
             },
           },
           edge: {
@@ -318,11 +310,12 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           nodes.forEach((node: any) => {
             const model = node.getData?.() || node.cfg || {};
             const nodeId = model.id || model?.data?.id;
+            const label = model.label || model?.data?.label || nodeId;
             const freq = model.frequency || model?.data?.frequency || 0;
             const isVisible = visibleIds.has(nodeId);
 
             node.updateStyle?.({
-              labelText: isVisible ? nodeId : "",
+              labelText: isVisible ? label : "",
               labelFontSize: isVisible ? (freq > 20 ? 11 : 9) : 0,
               labelBackground: isVisible,
             });
