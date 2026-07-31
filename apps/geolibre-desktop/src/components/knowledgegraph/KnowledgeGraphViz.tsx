@@ -194,8 +194,10 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                 const freq = d?.data?.frequency || d?.frequency || 1;
                 return Math.max(4, Math.min(15, Math.log(freq + 1) * 5));
               },
-              labelFontSize: 0,
-              labelFill: '#333',
+              labelFontSize: 10,
+              labelFill: '#fff',
+              labelPlacement: 'center',
+              labelText: (d: any) => d.id,
             },
           },
           edge: {
