@@ -289,12 +289,10 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           const zoom = zoomLevelRef.current;
 
           // Base visible count: estimated by container area / label area
-          // Container is ~680x320 = 217600px, each label ~80x20 = 1600px
-          // 217600/1600 ≈ 136, use ~40 for comfortable density
           const baseVisible = 40;
 
           // Calculate how many levels to show based on zoom (cumulative)
-          let levels = 1; // Always show at least L1 (base level)
+          let levels = 1;
           if (zoom >= 1.3) levels = 2;
           if (zoom >= 1.6) levels = 3;
           if (zoom >= 2.0) levels = 4;
@@ -306,25 +304,21 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           // displayedNodes is already sorted by frequency descending
           const visibleIds = new Set(displayedNodes.slice(0, maxVisible).map(n => n.id));
 
-          const nodes = g.getNodes?.() || [];
-          console.log('[KG] updateLabels zoom:', zoom, 'maxVisible:', maxVisible, 'nodes:', nodes.length, 'visibleIds size:', visibleIds.size);
-
+          // G6 v5: getNodes() returns empty, use getElementByID directly
           let updated = 0;
-          nodes.forEach((node: any) => {
-            const data = node.getData?.();
-            const nodeId = data?.id || node.cfg?.id;
-            const label = data?.label || node.cfg?.label || nodeId;
-            const freq = data?.frequency || node.cfg?.frequency || 0;
-            const isVisible = visibleIds.has(nodeId);
+          for (const node of displayedNodes) {
+            const el = g.getElementByID?.(node.id) || g.findById?.(node.id);
+            if (!el) continue;
 
+            const isVisible = visibleIds.has(node.id);
             if (isVisible) updated++;
-            node.updateStyle?.({
-              labelText: isVisible ? label : "",
-              labelFontSize: isVisible ? (freq > 20 ? 11 : 9) : 0,
+
+            el.updateStyle?.({
+              labelText: isVisible ? node.label : "",
+              labelFontSize: isVisible ? (node.frequency > 20 ? 11 : 9) : 0,
               labelBackground: isVisible,
             });
-          });
-          console.log('[KG] updated', updated, 'labels');
+          }
         };
 
         // Zoom-based dynamic label visibility
