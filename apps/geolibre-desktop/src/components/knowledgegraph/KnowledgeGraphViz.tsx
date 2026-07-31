@@ -333,12 +333,12 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
         const handleZoom = () => {
           const g = graph as any;
           if (!g) return;
+          // Try multiple ways to get zoom from G6 v5
           const canvas = g?.getCanvas?.();
-          const transform = canvas?.getTransform?.();
-          if (transform) {
-            zoomLevelRef.current = transform.a;
-          }
-          console.log('[KG] aftertransform zoom:', zoomLevelRef.current, 'transform:', transform);
+          const transform = canvas?.getTransform?.() || g?.getTransform?.();
+          const zoom = transform?.a || g?.getZoom?.() || g?.options?.zoom || 1;
+          zoomLevelRef.current = zoom;
+          console.log('[KG] zoom:', zoom, 'canvas:', canvas, 'transform:', transform, 'getZoom:', g?.getZoom?.());
           updateLabelsByZoom();
         };
 
