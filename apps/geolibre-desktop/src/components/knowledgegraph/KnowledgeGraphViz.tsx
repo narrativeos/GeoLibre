@@ -7,8 +7,9 @@ import {
 } from "@geolibre/core";
 import type { MapController } from "@geolibre/map";
 import { Button, ScrollArea } from "@geolibre/ui";
-import { GripVertical, Network, X, ChevronUp, ChevronDown } from "lucide-react";
+import { GripVertical, Network, X, ChevronUp, ChevronDown, Link, Link2Off } from "lucide-react";
 import { Graph } from "@antv/g6";
+import { KnowledgeGraphMapLinks } from "./KnowledgeGraphMapLinks";
 
 interface KnowledgeGraphVizProps {
   mapControllerRef: React.RefObject<MapController | null>;
@@ -43,9 +44,35 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
   const visible = useAppStore((s) => s.ui.knowledgegraphVizEnabled);
   const setVisible = useAppStore((s) => s.setKnowledgegraphVizEnabled);
   const knowledgegraph = useAppStore((s) => s.knowledgegraph);
+  const kgMapLinkEnabled = useAppStore((s) => s.ui.kgMapLinkEnabled);
+  const setKgMapLinkEnabled = useAppStore((s) => s.setKgMapLinkEnabled);
+  const setKgSelectedNodeId = useAppStore((s) => s.setKgSelectedNodeId);
 
   const [collapsed, setCollapsed] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+
+  // Map linking: expose node positions to the KnowledgeGraphMapLinks overlay
+  const nodePositionsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
+
+  /** Get the panel's DOM bounding rect (for the link overlay) */
+  const getPanelRect = useCallback(() => {
+    return panelRef.current?.getBoundingClientRect() ?? null;
+  }, []);
+
+  /** Get a node's center position within the panel (for the link overlay) */
+  const getNodePosition = useCallback((nodeId: string) => {
+    const pos = nodePositionsRef.current.get(nodeId);
+    if (!pos) return null;
+    const panelRect = panelRef.current?.getBoundingClientRect();
+    const containerRect = containerRef.current?.getBoundingClientRect();
+    if (!panelRect || !containerRect) return null;
+    // G6 canvas coordinates are relative to the container div, so add the
+    // container's offset within the panel to get the position in panel coords.
+    return {
+      x: pos.x + (containerRect.left - panelRect.left),
+      y: pos.y + (containerRect.top - panelRect.top),
+    };
+  }, []);
 
   // Draggable panel position
   const EDGE_MARGIN = 12;
@@ -276,6 +303,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           const kgNode = nodeMap.get(nodeId);
           if (kgNode) {
             setSelectedNodeId(nodeId);
+            setKgSelectedNodeId(nodeId);
             if (kgNode.geoRefs && kgNode.geoRefs.length > 0 && kgNode.geoRefs[0].location) {
               const loc = kgNode.geoRefs[0].location;
               const controller = mapControllerRef.current;
@@ -291,6 +319,28 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
 
         graph.on('canvas:click', () => {
           setSelectedNodeId(null);
+          setKgSelectedNodeId(null);
+        });
+
+        // After layout, capture node positions for map linking
+        graph.on('afterlayout', () => {
+          zoomLevelRef.current = 1;
+          (graph as any).draw?.();
+
+          // Capture node screen positions from G6 internal model
+          const positions = new Map<string, { x: number; y: number }>();
+          const g = graph as any;
+          const nodes = g.getNodes?.() || [];
+          nodes.forEach((node: any) => {
+            const id = node.getId?.() || node.cfg?.data?.id;
+            if (id) {
+              const attrs = node.getAttributes?.() || node.attrs || {};
+              if (attrs.x != null && attrs.y != null) {
+                positions.set(id, { x: attrs.x, y: attrs.y });
+              }
+            }
+          });
+          nodePositionsRef.current = positions;
         });
 
         // Zoom-based dynamic label visibility via style functions + draw()
@@ -307,12 +357,6 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
         // G6 v5 fires 'aftertransform' on zoom
         graph.on('aftertransform', handleZoom);
 
-        // Wait for layout to finish, then trigger initial label render
-        graph.on('afterlayout', () => {
-          if (!graph) return;
-          zoomLevelRef.current = 1;
-          (graph as any).draw?.();
-        });
 
         graphRef.current = graph;
       } catch (err) {
@@ -483,6 +527,18 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
             className="h-6 w-6 p-0"
             onClick={(e) => {
               e.stopPropagation();
+              setKgMapLinkEnabled(!kgMapLinkEnabled);
+            }}
+            title={kgMapLinkEnabled ? "Disable KG-Map linking" : "Enable KG-Map linking"}
+          >
+            {kgMapLinkEnabled ? <Link className="h-3.5 w-3.5 text-primary" /> : <Link2Off className="h-3.5 w-3.5" />}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-6 w-6 p-0"
+            onClick={(e) => {
+              e.stopPropagation();
               setCollapsed((c) => !c);
             }}
           >
@@ -546,7 +602,11 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           </div>
 
           {/* Body - Node details or list */}
-          <ScrollArea className="flex-1 p-2 min-h-37.5 max-h-62.5">
+          <ScrollArea
+            className="p-2"
+            style={{ height: 300, touchAction: 'auto' }}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
             {selectedNode ? (
               <div className="space-y-2">
                 <Button
@@ -613,35 +673,47 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                       </span>
                     </div>
                     <div className="space-y-0.5 ms-4">
-                      {nodes.map((node) => (
-                        <button
-                          key={node.id}
-                          className="text-[11px] text-left w-full p-0.5 rounded hover:bg-muted truncate"
-                          onClick={() => {
-                            setSelectedNodeId(node.id);
-                            if (node.geoRefs && node.geoRefs.length > 0 && node.geoRefs[0].location) {
-                              const loc = node.geoRefs[0].location;
-                              const controller = mapControllerRef.current;
-                              if (controller) {
-                                controller.flyTo({
-                                  center: [loc.lng, loc.lat],
-                                  zoom: 14,
-                                });
-                              }
-                            }
-                          }}
-                        >
-                          {node.label}
-                          <span className="text-muted-foreground ms-1">×{node.frequency}</span>
-                        </button>
-                      ))}
+                      {nodes.map((node) => {
+                          const geoLocation = node.geoRefs?.[0]?.location;
+                          return (
+                            <button
+                              key={node.id}
+                              className="text-[11px] text-left w-full p-0.5 rounded hover:bg-muted truncate"
+                              onClick={() => {
+                                setSelectedNodeId(node.id);
+                                if (geoLocation) {
+                                  const controller = mapControllerRef.current;
+                                  if (controller) {
+                                    controller.flyTo({
+                                      center: [geoLocation.lng, geoLocation.lat],
+                                      zoom: 14,
+                                    });
+                                  }
+                                }
+                              }}
+                            >
+                              {geoLocation && <span title="Has geographic location">📍 </span>}
+                              {node.label}
+                              <span className="text-muted-foreground ms-1">×{node.frequency}</span>
+                            </button>
+                          );
+                        })}
                     </div>
                   </div>
                 ))}
               </div>
             )}
           </ScrollArea>
-        </>
+      </>
+      )}
+
+      {/* Map link overlay (rendered inside the panel so it has access to refs) */}
+      {kgMapLinkEnabled && (
+        <KnowledgeGraphMapLinks
+          mapControllerRef={mapControllerRef}
+          getPanelRect={getPanelRect}
+          getNodePosition={getNodePosition}
+        />
       )}
     </div>
   );

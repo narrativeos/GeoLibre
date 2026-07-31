@@ -320,6 +320,14 @@ export interface AppState {
     knowledgegraphVizEnabled: boolean;
     /** Knowledge Graph editor dialog visibility (local fork feature). */
     knowledgegraphEditorOpen: boolean;
+    /** Knowledge Graph <-> Map POI linking enabled (bidirectional interaction). */
+    kgMapLinkEnabled: boolean;
+    /** Currently selected KG node id for map linking (bidirectional sync). */
+    kgSelectedNodeId: string | null;
+    /** Currently selected POI layer id for KG reverse linking. */
+    kgSelectedPoiLayerId: string | null;
+    /** Currently selected POI feature id for KG reverse linking. */
+    kgSelectedPoiFeatureId: string | null;
   };
 
   setPointerCoords: (coords: [number, number] | null) => void;
@@ -419,6 +427,9 @@ export interface AppState {
   setKnowledgegraphVizEnabled: (enabled: boolean) => void;
   setKnowledgegraph: (kg: KnowledgeGraph | null) => void;
   setKnowledgegraphEditorOpen: (open: boolean) => void;
+  setKgMapLinkEnabled: (enabled: boolean) => void;
+  setKgSelectedNodeId: (id: string | null) => void;
+  setKgSelectedPoi: (layerId: string | null, featureId: string | null) => void;
 
   setStyleManagerOpen: (open: boolean) => void;
   /**
@@ -841,6 +852,10 @@ export const useAppStore = create<AppState>()(
         collaborateDialogOpen: false,
         knowledgegraphVizEnabled: false,
         knowledgegraphEditorOpen: false,
+        kgMapLinkEnabled: false,
+        kgSelectedNodeId: null,
+        kgSelectedPoiLayerId: null,
+        kgSelectedPoiFeatureId: null,
       },
 
       setPointerCoords: (coords) => set({ pointerCoords: coords }),
@@ -1135,6 +1150,14 @@ export const useAppStore = create<AppState>()(
       setKnowledgegraph: (kg) => set({ knowledgegraph: kg, isDirty: true }),
       setKnowledgegraphEditorOpen: (open) =>
         set((s) => ({ ui: { ...s.ui, knowledgegraphEditorOpen: open } })),
+      setKgMapLinkEnabled: (enabled) =>
+        set((s) => ({ ui: { ...s.ui, kgMapLinkEnabled: enabled } })),
+      setKgSelectedNodeId: (id) =>
+        set((s) => ({ ui: { ...s.ui, kgSelectedNodeId: id } })),
+      setKgSelectedPoi: (layerId, featureId) =>
+        set((s) => ({
+          ui: { ...s.ui, kgSelectedPoiLayerId: layerId, kgSelectedPoiFeatureId: featureId },
+        })),
 
       setStyleManagerOpen: (open) => set((s) => ({ ui: { ...s.ui, styleManagerOpen: open } })),
       setStyleLibrary: (entries) => set({ styleLibrary: entries }),
