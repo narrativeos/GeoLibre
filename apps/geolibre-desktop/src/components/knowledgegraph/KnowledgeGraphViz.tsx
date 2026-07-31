@@ -333,10 +333,11 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
         const handleZoom = (e: any) => {
           const g = graph as any;
           if (!g) return;
-          // G6 v5 aftertransform event passes transform data in the event
-          const zoomFromEvent = e?.zoom ?? e?.data?.zoom ?? e?.transform?.a;
-          zoomLevelRef.current = zoomFromEvent || zoomLevelRef.current;
-          console.log('[KG] aftertransform event:', JSON.stringify(e), 'zoomRef:', zoomLevelRef.current);
+          // G6 v5 aftertransform event: zoom is in e.data.scale
+          const zoomFromEvent = e?.data?.scale;
+          if (zoomFromEvent != null) {
+            zoomLevelRef.current = zoomFromEvent;
+          }
           updateLabelsByZoom();
         };
 
