@@ -330,15 +330,13 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
         };
 
         // Zoom-based dynamic label visibility
-        const handleZoom = () => {
+        const handleZoom = (e: any) => {
           const g = graph as any;
           if (!g) return;
-          // Try multiple ways to get zoom from G6 v5
-          const canvas = g?.getCanvas?.();
-          const transform = canvas?.getTransform?.() || g?.getTransform?.();
-          const zoom = transform?.a || g?.getZoom?.() || g?.options?.zoom || 1;
-          zoomLevelRef.current = zoom;
-          console.log('[KG] zoom:', zoom, 'canvas:', canvas, 'transform:', transform, 'getZoom:', g?.getZoom?.());
+          // G6 v5 aftertransform event passes transform data in the event
+          const zoomFromEvent = e?.zoom ?? e?.data?.zoom ?? e?.transform?.a;
+          zoomLevelRef.current = zoomFromEvent || zoomLevelRef.current;
+          console.log('[KG] aftertransform event:', JSON.stringify(e), 'zoomRef:', zoomLevelRef.current);
           updateLabelsByZoom();
         };
 
