@@ -241,11 +241,12 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
             },
           },
           layout: {
-            type: 'force',
-            preventOverlap: true,
-            nodeSize: (d: any) => {
-              const freq = d?.data?.frequency || d?.frequency || 1;
-              return Math.max(6, Math.min(20, Math.log(freq + 1) * 5));
+            type: 'd3-force',
+            collide: {
+              radius: (d: any) => {
+                const freq = d?.data?.frequency || d?.frequency || 1;
+                return Math.max(8, Math.min(25, Math.log(freq + 1) * 5));
+              },
             },
             linkDistance: (d: any) => {
               const source = d?.data?.source;
@@ -257,7 +258,6 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
             },
             nodeStrength: -30,
             linkStrength: 0.3,
-            vertexRadius: 50,
             alphaDecay: 0.02,
             alphaMin: 0.001,
             iterations: 500,
@@ -265,7 +265,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           behaviors: [
             { type: 'drag-canvas' },
             { type: 'zoom-canvas' },
-            { type: 'drag-element' },
+            { type: 'drag-element-force' },
           ],
         });
 
