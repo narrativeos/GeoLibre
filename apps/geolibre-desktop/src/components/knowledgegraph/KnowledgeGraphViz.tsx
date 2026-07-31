@@ -200,7 +200,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                 if (freq > 10) return 9;
                 return 0;
               },
-              labelFill: '#fff',
+              labelFill: '#000',
               labelPlacement: 'center',
               labelText: (d: any) => {
                 const freq = d?.data?.frequency || d?.frequency || 0;
