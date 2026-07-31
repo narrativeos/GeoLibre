@@ -25,6 +25,23 @@ const CATEGORY_COLORS: Record<string, string> = {
   TIME: "#6dc879",
 };
 
+/** Color for LOCATION nodes that have geographic references (geoRefs with location) */
+const LOCATION_GEOREF_COLOR = "#e74c3c";
+
+/** Check if a KG node has a valid geographic reference */
+function hasGeoLocation(node: KGNode | undefined): boolean {
+  return !!(node?.geoRefs?.[0]?.location);
+}
+
+/** Get the display color for a node, considering geoRefs for LOCATION category */
+function getNodeColor(node: KGNode | undefined, colors: Record<string, string>): string {
+  if (!node) return "#888";
+  if (node.category === "LOCATION" && hasGeoLocation(node)) {
+    return LOCATION_GEOREF_COLOR;
+  }
+  return colors[node.category] || "#5470c6";
+}
+
 // 节点形状映射 (G6 v5 built-in types)
 const CATEGORY_SHAPES: Record<string, string> = {
   LOCATION: 'circle',
@@ -207,8 +224,9 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
             },
             style: {
               fill: (d: any) => {
-                const cat = d?.data?.category || d?.category;
-                return colors[cat] || '#5470c6';
+                const nodeId = d?.data?.id || d?.id;
+                const kgNode = nodeId ? nodeMap.get(nodeId) : undefined;
+                return getNodeColor(kgNode, colors);
               },
               stroke: (d: any) => {
                 const freq = d?.data?.frequency || d?.frequency || 1;
@@ -389,7 +407,9 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
     const nodes = graph.getNodes?.() || [];
     nodes.forEach((node: any) => {
       const model = node.getData?.() || node.cfg || {};
-      const color = colors[model?.category] || "#888";
+      const nodeId = model?.id;
+      const kgNode = nodeId ? nodeMap.get(nodeId) : undefined;
+      const color = getNodeColor(kgNode, colors);
       node.updateStyle?.({
         fill: color,
         stroke: '#fff',
@@ -446,7 +466,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
         }
       });
     }
-  }, [selectedNodeId, colors]);
+  }, [selectedNodeId, colors, nodeMap]);
 
   // Panel drag
   const handleDragStart = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
@@ -588,6 +608,15 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                   </div>
                 );
               })}
+              {/* Georeferenced LOCATION indicator */}
+              {nodesByCategory.LOCATION && nodesByCategory.LOCATION.some(n => hasGeoLocation(n)) && (
+                <div className="flex items-center gap-1.5 mb-0.5 last:mb-0">
+                  <svg width="12" height="12" viewBox="0 0 12 12">
+                    <circle cx="6" cy="6" r="5" fill={LOCATION_GEOREF_COLOR} />
+                  </svg>
+                  <span className="text-muted-foreground">LOCATION (geo)</span>
+                </div>
+              )}
             </div>
           </div>
 
@@ -620,7 +649,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                 <div className="flex items-center gap-1.5">
                   <span
                     className="inline-block w-2.5 h-2.5 rounded-full shrink-0"
-                    style={{ backgroundColor: colors[selectedNode.category] || "#888" }}
+                    style={{ backgroundColor: getNodeColor(selectedNode, colors) }}
                   />
                   <strong className="text-xs">{selectedNode.label}</strong>
                   <span className="text-[10px] text-muted-foreground">
@@ -666,7 +695,12 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                     <div className="flex items-center gap-1.5 mb-0.5">
                       <span
                         className="inline-block w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: colors[category] || "#888" }}
+                        style={{
+                          backgroundColor:
+                            category === "LOCATION" && nodes.some(n => hasGeoLocation(n))
+                              ? LOCATION_GEOREF_COLOR
+                              : colors[category] || "#888"
+                        }}
                       />
                       <span className="text-[10px] font-medium">
                         {category} ({nodes.length})
