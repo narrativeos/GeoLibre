@@ -67,6 +67,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
 
   const [collapsed, setCollapsed] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [activeCategory, setActiveCategory] = useState<string | null>(null);
 
   // Map linking: expose node positions to the KnowledgeGraphMapLinks overlay
   const nodePositionsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
@@ -630,6 +631,38 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
             </span>
           </div>
 
+          {/* Tabs bar */}
+          {!selectedNode && (
+            <div className="flex gap-0 border-b shrink-0 overflow-x-auto">
+              {Object.entries(nodesByCategory).map(([category, nodes]) => {
+                const isActive = activeCategory === category;
+                const tabColor =
+                  category === "LOCATION" && nodes.some(n => hasGeoLocation(n))
+                    ? LOCATION_GEOREF_COLOR
+                    : colors[category] || "#888";
+                return (
+                  <button
+                    key={category}
+                    className={`flex items-center gap-1 px-3 py-1.5 text-[11px] font-medium whitespace-nowrap border-b-2 transition-colors ${
+                      isActive ? 'border-b-primary text-foreground' : 'border-b-transparent text-muted-foreground hover:text-foreground'
+                    }`}
+                    style={isActive ? { borderBottomColor: tabColor } : {}}
+                    onClick={() => setActiveCategory(category)}
+                  >
+                    <span
+                      className="inline-block w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: tabColor }}
+                    />
+                    {category}
+                    <span className="text-[10px] text-muted-foreground/60">
+                      {nodes.length}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {/* Body - Node details or list */}
           <ScrollArea
             className="p-2"
@@ -688,53 +721,37 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                   </div>
                 )}
               </div>
+            ) : activeCategory && nodesByCategory[activeCategory] ? (
+              <div className="space-y-0.5">
+                {nodesByCategory[activeCategory].map((node) => {
+                  const geoLocation = node.geoRefs?.[0]?.location;
+                  return (
+                    <button
+                      key={node.id}
+                      className="text-[11px] text-left w-full p-1 rounded hover:bg-muted truncate flex items-center gap-1"
+                      onClick={() => {
+                        setSelectedNodeId(node.id);
+                        if (geoLocation) {
+                          const controller = mapControllerRef.current;
+                          if (controller) {
+                            controller.flyTo({
+                              center: [geoLocation.lng, geoLocation.lat],
+                              zoom: 14,
+                            });
+                          }
+                        }
+                      }}
+                    >
+                      {geoLocation && <span title="Has geographic location">📍</span>}
+                      <span className="flex-1 truncate">{node.label}</span>
+                      <span className="text-muted-foreground text-[10px] shrink-0">×{node.frequency}</span>
+                    </button>
+                  );
+                })}
+              </div>
             ) : (
-              <div className="space-y-2">
-                {Object.entries(nodesByCategory).map(([category, nodes]) => (
-                  <div key={category}>
-                    <div className="flex items-center gap-1.5 mb-0.5">
-                      <span
-                        className="inline-block w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{
-                          backgroundColor:
-                            category === "LOCATION" && nodes.some(n => hasGeoLocation(n))
-                              ? LOCATION_GEOREF_COLOR
-                              : colors[category] || "#888"
-                        }}
-                      />
-                      <span className="text-[10px] font-medium">
-                        {category} ({nodes.length})
-                      </span>
-                    </div>
-                    <div className="space-y-0.5 ms-4">
-                      {nodes.map((node) => {
-                          const geoLocation = node.geoRefs?.[0]?.location;
-                          return (
-                            <button
-                              key={node.id}
-                              className="text-[11px] text-left w-full p-0.5 rounded hover:bg-muted truncate"
-                              onClick={() => {
-                                setSelectedNodeId(node.id);
-                                if (geoLocation) {
-                                  const controller = mapControllerRef.current;
-                                  if (controller) {
-                                    controller.flyTo({
-                                      center: [geoLocation.lng, geoLocation.lat],
-                                      zoom: 14,
-                                    });
-                                  }
-                                }
-                              }}
-                            >
-                              {geoLocation && <span title="Has geographic location">📍 </span>}
-                              {node.label}
-                              <span className="text-muted-foreground ms-1">×{node.frequency}</span>
-                            </button>
-                          );
-                        })}
-                    </div>
-                  </div>
-                ))}
+              <div className="text-[11px] text-muted-foreground text-center py-8">
+                {t('knowledgeGraph.selectCategory', 'Select a category above to view nodes')}
               </div>
             )}
           </ScrollArea>
