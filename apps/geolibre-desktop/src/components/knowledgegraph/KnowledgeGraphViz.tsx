@@ -322,16 +322,25 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           });
         };
 
-        // Listen for zoom changes (G6 v5 uses canvas:change event with action: 'zoom')
+        // Listen for zoom changes - try multiple G6 v5 event patterns
+        const handleZoom = (e: any) => {
+          const g = graph as any;
+          if (!g) return;
+          // Try to get zoom from canvas transform
+          const canvas = g?.getCanvas?.();
+          const transform = canvas?.getTransform?.();
+          if (transform) {
+            zoomLevelRef.current = transform.a;
+          }
+          console.log('[KG] Zoom event:', e?.type || e?.action, 'zoom:', zoomLevelRef.current);
+          updateLabelsByZoom();
+        };
+
+        // G6 v5 zoom events
+        graph.on('canvas:zoom', handleZoom);
         graph.on('canvas:change', (e: any) => {
-          if (e?.action === 'zoom') {
-            const g = graph as any;
-            const canvas = g?.getCanvas?.();
-            const transform = canvas?.getTransform?.();
-            if (transform) {
-              zoomLevelRef.current = transform.a;
-            }
-            updateLabelsByZoom();
+          if (e?.action === 'zoom' || e?.type === 'zoom') {
+            handleZoom(e);
           }
         });
 
