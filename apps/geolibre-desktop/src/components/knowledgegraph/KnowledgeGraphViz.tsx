@@ -206,6 +206,8 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                 const freq = d?.data?.frequency || d?.frequency || 0;
                 return freq > 10 ? d.id : "";
               },
+              labelBackgroundFill: '#fff',
+              labelBackground: true,
             },
           },
           edge: {
