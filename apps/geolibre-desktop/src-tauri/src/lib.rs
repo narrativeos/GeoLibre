@@ -326,18 +326,21 @@ pub fn run() {
         builder
     };
 
-    builder
-        .manage(LaunchProjectPath {
-            inner: Mutex::new(launch_path),
-        })
-        // The Earth Engine OAuth loopback listener is compiled out of the Apple App
-        // Store builds (see the module gate at the top of this file); the stub
-        // commands are stateless, so the state goes with it.
-        #[cfg(not(any(feature = "mas", target_os = "ios")))]
-        .manage(EarthEngineOAuthState::default())
-        // The Martin/sidecar/Jupyter process managers exist only where the commands
-        // that spawn those processes do; the MAS build compiles both out together.
-        #[cfg(not(feature = "mas"))]
+    // Manage the launch project path from CLI arguments.
+    let builder = builder.manage(LaunchProjectPath {
+        inner: Mutex::new(launch_path),
+    });
+
+    // The Earth Engine OAuth loopback listener is compiled out of the Apple App
+    // Store builds (see the module gate at the top of this file); the stub
+    // commands are stateless, so the state goes with it.
+    #[cfg(not(any(feature = "mas", target_os = "ios")))]
+    let builder = builder.manage(EarthEngineOAuthState::default());
+
+    // The Martin/sidecar/Jupyter process managers exist only where the commands
+    // that spawn those processes do; the MAS build compiles both out together.
+    #[cfg(not(feature = "mas"))]
+    let builder = builder
         .manage(MartinServerState {
             process: Mutex::new(None),
         })
