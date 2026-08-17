@@ -1,4 +1,4 @@
-import { styleValue, useAppStore } from "@geolibre/core";
+import { effectiveLayerRenderState, styleValue, useAppStore } from "@geolibre/core";
 import type { Layer } from "@deck.gl/core";
 import type {
   RasterControl,
@@ -17,10 +17,12 @@ import {
 import {
   isRasterControlStoreLayer,
   rememberLocalRasterPath,
+  rememberControlRasterRenderState,
   rendersNativeMapLibreLayer,
   resetRasterStoreSyncSuspension,
   runWithRasterStoreSyncSuspended,
   savedRasterState,
+  setTransientRasterVisibility,
   syncRasterLayersToStoreWithOptions,
   unwireRasterStoreSync,
   wireRasterStoreSync,
@@ -31,6 +33,8 @@ import {
   disposeRasterClassification,
 } from "./raster-symbology-texture";
 import { disposeAllPaletteLegends, disposePaletteLegend } from "./raster-palette";
+import { isNonTiledRasterError } from "./non-tiled-raster-error";
+import { convertTiffYCbCrToRgb } from "./tiff-ycbcr";
 
 const rasterControlPosition: GeoLibreMapControlPosition = "top-left";
 const RASTER_PANEL_CLASS = "geolibre-raster-panel";
@@ -130,10 +134,41 @@ type RasterLayerManagerInternals = {
     createOverlay?: (map: MapControlHost, options: OverlayFactoryOptions) => OverlayLike;
     removeOverlay?: (map: MapControlHost, overlay: OverlayLike) => void;
     loadGeoTIFF?: (url: string) => Promise<unknown>;
+    loadCogTiler?: () => Promise<CogTilerModule>;
+    geolibreJpegTablesPatched?: boolean;
     geolibreTransparentOverlayPatched?: boolean;
     geolibreTauriNodataPatched?: boolean;
     geolibreSharedOverlayPatched?: boolean;
   };
+};
+type CogTilerModule = {
+  openCog: (source: unknown) => Promise<unknown>;
+  [key: string]: unknown;
+};
+type GeoTiffImage = {
+  fileDirectory?: {
+    PhotometricInterpretation?: number;
+    getValue?: (tag: number) => unknown;
+    hasTag?: (tag: number) => boolean;
+    loadValue?: (tag: number) => Promise<unknown>;
+  };
+  readRasters: (options: {
+    window: [number, number, number, number];
+  }) => Promise<ArrayLike<ArrayLike<number>>>;
+};
+type CogSourceInternals = {
+  levels?: Array<{ compression?: string }>;
+  tiff?: unknown;
+  _tiffImage?: (level: number) => Promise<GeoTiffImage>;
+  _assembleWindow?: (
+    level: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    band?: number,
+  ) => Promise<ArrayLike<number>>;
+  geolibreJpegTablesPatched?: boolean;
 };
 type RasterTileArray = {
   bands?: unknown[];
@@ -264,15 +299,6 @@ export function setLocalRasterPicker(picker: LocalRasterPicker | null): void {
   localRasterPicker = picker;
 }
 
-/** Whether a raster load error is the upstream "striped, not tiled" failure.
- * maplibre-gl-raster (re-verified against v0.12.0) rejects non-tiled GeoTIFFs with a message
- * containing "not tiled"; this is the only signal it exposes, so the match is
- * coupled to that wording. Re-verify it (and broaden if needed) when bumping the
- * dependency -- a reworded message degrades to the plain error, not a crash. */
-function isNonTiledRasterError(error: Error | null | undefined): boolean {
-  return error != null && /not tiled/i.test(error.message);
-}
-
 /**
  * Opens the maplibre-gl-raster panel, mounting the control on first use.
  * Replaces the former Add Raster Layer dialog: the panel loads COGs and
@@ -333,6 +359,8 @@ export async function addRasterToMap(
     state?: Partial<RasterLayerState>;
     /** Existing map style layer beneath which the raster is inserted. */
     beforeId?: string;
+    /** Whether to fit the map to the raster after loading. Defaults to true. */
+    zoomTo?: boolean;
   } = {},
 ): Promise<string> {
   const control = await ensureRasterControl(app);
@@ -350,7 +378,7 @@ export async function addRasterToMap(
   }
   const id = await control.addRaster(source, {
     name: options.name,
-    zoomTo: true,
+    zoomTo: options.zoomTo ?? true,
     // Safe to pass before the band count is known: the renderer applies a
     // colormap only in single-band mode and ignores it otherwise.
     ...(options.state || options.defaults?.colormap
@@ -462,6 +490,18 @@ export function applyRasterLayerOrder(layerId: string, beforeId: string | undefi
   rasterControl?.setRasterBeforeId(layerId, beforeId ?? null);
 }
 
+/** Change the live main-map visibility without mutating the persisted store. */
+export function setRasterMainVisibility(layerId: string, visible: boolean): void {
+  setTransientRasterVisibility(layerId, !visible);
+  rememberControlRasterRenderState(layerId, { visible });
+  runWithRasterStoreSyncSuspended(() => rasterControl?.setVisible(layerId, visible));
+}
+
+/** Read the live main-map visibility used by Layer Swipe. */
+export function getRasterMainVisibility(layerId: string): boolean {
+  return rasterControl?.getRaster(layerId)?.state.visible ?? true;
+}
+
 export function closeRasterLayerPanel(app: GeoLibreAppAPI): void {
   if (restorePanelExpandTimeout !== null) {
     window.clearTimeout(restorePanelExpandTimeout);
@@ -571,6 +611,11 @@ export function restoreRasterLayers(app: GeoLibreAppAPI): void {
         if (!storeLayerIds.has(info.id)) control.removeRaster(info.id);
       }
 
+      // Built once here rather than handed to effectiveLayerRenderState as an
+      // array, which would rebuild it for every grouped raster in the loop.
+      const restoredGroups = new Map(
+        useAppStore.getState().layerGroups.map((group) => [group.id, group] as const),
+      );
       for (const layer of useAppStore.getState().layers) {
         if (!isRasterControlStoreLayer(layer)) continue;
         if (control.getRaster(layer.id)) continue;
@@ -593,6 +638,14 @@ export function restoreRasterLayers(app: GeoLibreAppAPI): void {
           continue;
         }
 
+        // A parent group's visibility/opacity never touch the child layer's
+        // own fields, so replay the folded values — otherwise a project saved
+        // with a hidden group reopens with its rasters painted on the map.
+        // Recorded so the first control event after the restore reads them as
+        // this replay's echo rather than as a control-side edit.
+        const effective = effectiveLayerRenderState(layer, restoredGroups);
+        rememberControlRasterRenderState(layer.id, effective);
+
         pending.push(
           control
             .addRaster(source, {
@@ -600,8 +653,8 @@ export function restoreRasterLayers(app: GeoLibreAppAPI): void {
               name: layer.name,
               state: {
                 ...savedRasterState(layer),
-                opacity: layer.opacity,
-                visible: layer.visible,
+                opacity: effective.opacity,
+                visible: effective.visible,
                 // The zoom range lives on layer.style (the shared Style-panel
                 // control), not in metadata.rasterState, so it is replayed here
                 // to survive a project reload / map reinitialisation.
@@ -699,6 +752,7 @@ async function ensureRasterControl(app: GeoLibreAppAPI): Promise<RasterControl |
     // The control mounts hidden: project restore must not surface a map
     // button the user never asked for. openRasterLayerPanel shows it.
     await patchTauriRasterOverlayFactory(rasterControl);
+    patchCogTilerJpegTables(rasterControl);
     await warmTauriWasmEngine(rasterControl);
     // On web the control renders interleaved, which shares deck.gl's per-map
     // Deck with the other interleaved overlays; route it through the shared
@@ -716,6 +770,92 @@ async function ensureRasterControl(app: GeoLibreAppAPI): Promise<RasterControl |
   }
 
   return rasterControl;
+}
+
+/**
+ * Decode abbreviated JPEG-in-TIFF tiles through geotiff.js.
+ *
+ * GDAL commonly stores the quantization/Huffman tables once in TIFF tag 347
+ * (`JPEGTables`) and omits them from each compressed tile. The whitebox-wasm
+ * streaming decoder used by cog-tiler-wasm 0.3.1 treats each tile as a complete
+ * JPEG, so these otherwise valid COGs fail with "use of unset quantization
+ * table" and the protocol returns transparent tiles. cog-tiler-wasm already
+ * opens multi-band projected rasters with geotiff.js for their CRS metadata;
+ * use that same range-aware reader for JPEG windows because it joins JPEGTables
+ * to the tile payload before decoding.
+ */
+function patchCogTilerJpegTables(control: RasterControl): void {
+  const manager = (control as unknown as RasterControlInternals)._layerManager;
+  const deps = manager?._deps;
+  if (!deps?.loadCogTiler || deps.geolibreJpegTablesPatched) return;
+
+  const loadCogTiler = deps.loadCogTiler;
+  deps.loadCogTiler = async () => {
+    const module = await loadCogTiler();
+    return {
+      ...module,
+      openCog: async (input: unknown) => patchJpegCogSource(await module.openCog(input)),
+    };
+  };
+  deps.geolibreJpegTablesPatched = true;
+}
+
+function patchJpegCogSource(source: unknown): unknown {
+  const cog = source as CogSourceInternals;
+  if (
+    cog.geolibreJpegTablesPatched ||
+    !/jpeg/i.test(cog.levels?.[0]?.compression ?? "") ||
+    !cog.tiff ||
+    !cog._tiffImage ||
+    !cog._assembleWindow
+  ) {
+    return source;
+  }
+
+  const windowCache = new Map<string, Promise<ArrayLike<ArrayLike<number>>>>();
+  cog._assembleWindow = async (level, x, y, width, height, band = 0) => {
+    const key = `${level}/${x}/${y}/${width}/${height}`;
+    let decoded = windowCache.get(key);
+    if (!decoded) {
+      decoded = cog._tiffImage!(level).then(async (image) => {
+        const rasters = await image.readRasters({ window: [x, y, x + width, y + height] });
+        // geotiff.js expands the chroma subsampling but deliberately returns
+        // the TIFF's native Y/Cb/Cr samples. The renderer expects RGB bands,
+        // like the GPU engine, so perform the TIFF/JPEG color transform once
+        // for the shared three-band window.
+        const photometric =
+          image.fileDirectory?.PhotometricInterpretation ?? image.fileDirectory?.getValue?.(262);
+        if (photometric !== 6 || rasters.length < 3) {
+          return rasters;
+        }
+        const directory = image.fileDirectory;
+        const readTag = async (tag: number): Promise<ArrayLike<number> | undefined> => {
+          if (directory?.hasTag?.(tag) === false) return undefined;
+          const value = directory?.loadValue
+            ? await directory.loadValue(tag)
+            : directory?.getValue?.(tag);
+          return value as ArrayLike<number> | undefined;
+        };
+        const [coefficients, referenceBlackWhite] = await Promise.all([readTag(529), readTag(532)]);
+        return convertTiffYCbCrToRgb(
+          rasters[0],
+          rasters[1],
+          rasters[2],
+          coefficients,
+          referenceBlackWhite,
+        );
+      });
+      windowCache.set(key, decoded);
+      void decoded.catch(() => {
+        if (windowCache.get(key) === decoded) windowCache.delete(key);
+      });
+      if (windowCache.size > 32) windowCache.delete(windowCache.keys().next().value!);
+    }
+    const rasters = await decoded;
+    return rasters[band] ?? rasters[0];
+  };
+  cog.geolibreJpegTablesPatched = true;
+  return source;
 }
 
 function getRasterControlClass(): Promise<RasterControlConstructor> {

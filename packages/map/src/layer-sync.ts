@@ -1,7 +1,9 @@
 import {
+  controlRendersLayer,
   DEFAULT_LAYER_STYLE,
   type GeoLibreLayer,
   type ExternalNativePaintBridge,
+  generatorCircleRadiusValue,
   geojsonHasZCoordinates,
   getExternalNativePaintBridge,
   type LayerStyle,
@@ -12,9 +14,12 @@ import {
   styleValue,
   validateMapExpression,
 } from "@geolibre/core";
+import { normalizePMTilesUrl, PMTILES_PROTOCOL, pmtilesVectorLayerId } from "./pmtiles-layer";
+import { encodeVectorTileLayerPart } from "./vector-tile-layer-ids";
 import { addProtocol, config } from "maplibre-gl";
-import type maplibregl from "maplibre-gl";
-import type { PropertyValueSpecification } from "maplibre-gl";
+import type { GeoJSON } from "geojson";
+import type * as maplibregl from "maplibre-gl";
+import type { DataDrivenPropertyValueSpecification, PropertyValueSpecification } from "maplibre-gl";
 import { FileSource, PMTiles, Protocol } from "pmtiles";
 import {
   ensureGeoJsonVtProtocol,
@@ -55,8 +60,19 @@ import {
 } from "./derived-geometry";
 import { ensureGeneratedImageHandler } from "./generated-images";
 import { prepareFillPattern } from "./fill-patterns";
+import {
+  getDynamicLayoutProperty,
+  getDynamicPaintProperty,
+  setDynamicLayoutProperty,
+  setDynamicPaintProperty,
+} from "./dynamic-style-property";
 import { prepareLineDecoration } from "./line-decorations";
-import { markerIconSizeValue, prepareMarker } from "./markers";
+import {
+  KML_ICON_URL_PROPERTY,
+  markerImageValue,
+  markerIconSizeValue,
+  prepareKmlFeatureIcons,
+} from "./markers";
 import { isPlaceholderLayer } from "./placeholders";
 import {
   circlePaint,
@@ -87,7 +103,6 @@ export function setExternalDeckLayerOrderHandler(
 }
 
 const WMS_PROXY_PATH = "/__geolibre_wms_proxy";
-const PMTILES_PROTOCOL = "pmtiles";
 const PMTILES_PROTOCOL_GLOBAL_KEY = "__geolibrePMTilesProtocol";
 const PMTILES_ARCHIVE_KEYS_GLOBAL_KEY = "__geolibrePMTilesArchiveKeys";
 const MIN_LAYER_ZOOM = DEFAULT_LAYER_STYLE.minZoom;
@@ -139,10 +154,12 @@ function unclusteredPointFilter(hasTextMarkers: boolean): maplibregl.FilterSpeci
 /**
  * Combine a sub-layer's geometry filter with the layer's per-feature filters:
  * the transient {@link GeoLibreLayer.timeFilter} (a Time-Slider-bound layer
- * only renders features inside the current timeline window) and the rule-based
- * visibility filter (a rule-based layer whose else rule is switched off hides
- * features matching no rule — see {@link ruleBasedVisibilityFilter}). Returns
- * the geometry filter unchanged when neither applies, so the common path
+ * only renders features inside the current timeline window), the transient
+ * {@link GeoLibreLayer.embedFilter} (the embed API's `setFilter`, set by the
+ * host page that frames the app), and the rule-based visibility filter (a
+ * rule-based layer whose else rule is switched off hides features matching no
+ * rule — see {@link ruleBasedVisibilityFilter}). Returns the geometry filter
+ * unchanged when none applies, so the common path
  * produces an identical spec and `ensureLayer` performs no filter update.
  *
  * Aggregate cluster layers (the bubble and its count) intentionally do not pass
@@ -170,8 +187,14 @@ function withFeatureFilters(
   if (Array.isArray(timeFilter) && timeFilter.length > 0) {
     filters.push(timeFilter);
   }
+  if (Array.isArray(layer.embedFilter) && layer.embedFilter.length > 0) {
+    filters.push(layer.embedFilter);
+  }
   const ruleFilter = ruleBasedVisibilityFilter(layer.style);
   if (ruleFilter) filters.push(ruleFilter);
+  if (layer.metadata?.sourceKind === "annotation") {
+    filters.push(["!=", ["get", "visible"], false]);
+  }
   if (filters.length === 0) return geometryFilter;
   return ["all", geometryFilter, ...filters] as unknown as maplibregl.FilterSpecification;
 }
@@ -218,15 +241,18 @@ function nativeLayerSupportsFilter(type: string): boolean {
 
 /**
  * The active per-feature filters GeoLibre applies on top of an external
- * layer's own filters: the transient Time-Slider window and the rule-based
- * hide-unmatched filter (see {@link ruleBasedVisibilityFilter}). Empty when
- * neither applies.
+ * layer's own filters: the transient Time-Slider window, the embed API's
+ * host-set `setFilter` expression, and the rule-based hide-unmatched filter
+ * (see {@link ruleBasedVisibilityFilter}). Empty when none applies.
  */
 function externalFeatureFilterExtras(layer: GeoLibreLayer): unknown[] {
   const extras: unknown[] = [];
   const timeFilter = layer.timeFilter;
   if (Array.isArray(timeFilter) && timeFilter.length > 0) {
     extras.push(timeFilter);
+  }
+  if (Array.isArray(layer.embedFilter) && layer.embedFilter.length > 0) {
+    extras.push(layer.embedFilter);
   }
   const ruleFilter = ruleBasedVisibilityFilter(layer.style);
   if (ruleFilter) extras.push(ruleFilter);
@@ -251,8 +277,10 @@ function combineExternalFilters(
 }
 
 /**
- * Apply (or clear) GeoLibre's per-feature filters — a Time-Slider window and
- * the rule-based hide-unmatched filter (see {@link ruleBasedVisibilityFilter})
+ * Apply (or clear) GeoLibre's per-feature filters — a Time-Slider window, the
+ * embed API's host-set `setFilter` expression, and the rule-based
+ * hide-unmatched filter (see {@link ruleBasedVisibilityFilter}, and
+ * {@link externalFeatureFilterExtras} for the set this reads)
  * — on an external-native vector layer that a control owns and paints itself
  * (e.g. the Add Vector Layer control). The control segregates geometry across
  * its own native layers with a base filter such as
@@ -263,7 +291,8 @@ function combineExternalFilters(
  *
  * @param map - The MapLibre map.
  * @param nativeLayerId - A control-owned native layer id.
- * @param layer - The store layer (reads `timeFilter` and the rule filter).
+ * @param layer - The store layer (reads `timeFilter`, `embedFilter`, and the
+ *   rule filter).
  */
 function applyExternalNativeFeatureFilters(
   map: maplibregl.Map,
@@ -308,6 +337,18 @@ function applyExternalNativeFeatureFilters(
 // range we keep applying the style range on every sync, including a later reset
 // back to the full [0, 24] window.
 const managedZoomRangeLayerIds = new Set<string>();
+const geoJsonSourceData = new WeakMap<maplibregl.GeoJSONSource, GeoJSON>();
+
+function rememberGeoJsonData(map: maplibregl.Map, sourceId: string, data: GeoJSON): void {
+  const source = map.getSource(sourceId);
+  if (source?.type === "geojson") geoJsonSourceData.set(source as maplibregl.GeoJSONSource, data);
+}
+
+function setGeoJsonData(source: maplibregl.GeoJSONSource, data: GeoJSON): void {
+  if (geoJsonSourceData.get(source) === data) return;
+  source.setData(data);
+  geoJsonSourceData.set(source, data);
+}
 
 function clampLayerZoom(value: number, fallback: number): number {
   if (!Number.isFinite(value)) return fallback;
@@ -345,7 +386,7 @@ function intersectZoomRange(
 }
 
 export function syncLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId?: string): void {
-  if (isExternalNativeLayer(layer)) {
+  if (isExternalNativeLayer(layer) || isVectorControlLayer(layer)) {
     syncExternalNativeLayer(map, layer, beforeId);
     return;
   }
@@ -411,6 +452,42 @@ function isExternalNativeLayer(layer: GeoLibreLayer): boolean {
   return getExternalNativeLayerIds(layer).length > 0;
 }
 
+/** `metadata.sourceKind` for the layers maplibre-gl-vector owns. */
+const VECTOR_CONTROL_SOURCE_KIND = "maplibre-gl-vector";
+
+/**
+ * A layer the Add Vector Layer control owns, matched by its metadata rather
+ * than by having native layer ids.
+ *
+ * Restoring after a style change, the control clears its retained record's
+ * `layerIds` and then *awaits* re-reading the source data before it can fill
+ * them back in. GeoLibre mirrors the control's layer list into the store, so a
+ * sync landing inside that window sees `nativeLayerIds: []`, no longer
+ * recognizes the layer as external, and rebuilds it down the ordinary GeoJSON
+ * path: a second source and circle layer carrying GeoLibre's own paint,
+ * stacked under the one the control restores a moment later. That is the
+ * concentric point ring of opengeos/GeoLibre#1902.
+ *
+ * The control owns these layers in either window, so route them to the
+ * external path throughout. There they take the {@link isExternalCustomLayer}
+ * branch, which already tolerates an empty id list: it no-ops until the
+ * control brings its layers back and the next sync reconciles them normally.
+ *
+ * `customLayerType` is part of the match because
+ * `createVectorStoreLayer` always sets it (`vectorCustomLayerType` falls back
+ * to `"custom"`), so every genuine control layer carries it at every point in
+ * its lifecycle. Requiring it leaves a layer that claims the `sourceKind`
+ * without it — a hand-edited or pre-`customLayerType` project file, which no
+ * live control will ever hand native layer ids — on the ordinary GeoJSON path,
+ * where its embedded `geojson` still renders.
+ */
+function isVectorControlLayer(layer: GeoLibreLayer): boolean {
+  return (
+    layer.metadata.sourceKind === VECTOR_CONTROL_SOURCE_KIND &&
+    typeof layer.metadata.customLayerType === "string"
+  );
+}
+
 function syncExternalNativeLayer(
   map: maplibregl.Map,
   layer: GeoLibreLayer,
@@ -446,14 +523,29 @@ function syncExternalNativeLayer(
     clearExternalNativeExtrusion(map, layer, nativeLayerIds);
 
     for (const nativeLayerId of nativeLayerIds) {
+      // A store layer can legitimately outlive its map layers: a layer whose
+      // restore failed keeps the `nativeLayerIds` it was saved with, and the
+      // owning control has not (yet) recreated them. Styling a layer that is
+      // not on the map raises "Cannot get style of non-existing layer" on the
+      // map's error channel, which fills the Diagnostics panel with noise the
+      // user can do nothing about, so skip those ids until the control brings
+      // them back.
+      const nativeLayer = map.getLayer(nativeLayerId);
+      if (!nativeLayer) continue;
       moveLayer(map, nativeLayerId, beforeId);
+      // The owning control mirrors direct per-layer visibility changes from
+      // the store, but effective state such as a hidden parent group never
+      // mutates the child's stored `visible` flag. Apply the effective value
+      // to ordinary native MapLibre layers here so group visibility reaches
+      // control-rendered vectors too. MapLibre custom layers also accept the
+      // standard layout visibility property.
+      setNativeLayerVisibility(map, nativeLayerId, layer.visible ? "visible" : "none");
       // Control-painted vector layers (e.g. Add Vector Layer's circle/fill/line
       // layers) still honor a Time Slider window and the rule-based
       // hide-unmatched filter: filtering is independent of the paint the
       // control owns. Native layers without a filter (deck.gl / 3D Tiles
       // custom layers) are skipped by the type guard.
-      const nativeLayer = map.getLayer(nativeLayerId);
-      if (nativeLayer && nativeLayerSupportsFilter(nativeLayer.type)) {
+      if (nativeLayerSupportsFilter(nativeLayer.type)) {
         applyExternalNativeFeatureFilters(map, nativeLayerId, layer);
       }
     }
@@ -571,8 +663,9 @@ function ensureExternalGeoJsonNativeLayer(
       type: "geojson",
       data: layer.geojson,
     });
+    rememberGeoJsonData(map, nativeSourceId, layer.geojson);
   } else {
-    (map.getSource(nativeSourceId) as maplibregl.GeoJSONSource).setData(layer.geojson);
+    setGeoJsonData(map.getSource(nativeSourceId) as maplibregl.GeoJSONSource, layer.geojson);
   }
 
   if (nativeLayerIds.every((id) => map.getLayer(id))) return;
@@ -674,8 +767,12 @@ function isPMTilesExternalLayer(layer: GeoLibreLayer): boolean {
   );
 }
 
+// Delegates to core's `controlRendersLayer` so the flag this dispatch branches
+// on has exactly one definition: the Layer Library's "can this be re-added and
+// rendered?" gate reads the same predicate (issue #1520), and a change to what
+// marks a custom-render layer cannot leave the two disagreeing.
 function isExternalCustomLayer(layer: GeoLibreLayer): boolean {
-  return typeof layer.metadata.customLayerType === "string";
+  return controlRendersLayer(layer);
 }
 
 // Opt-in for control-managed layers (`customLayerType`, the ordering-only path)
@@ -751,9 +848,12 @@ function ensurePMTilesExternalLayer(
         tileSize: 256,
       });
     } else {
+      const encoding = layer.source.encoding;
       map.addSource(sourceId, {
         type: "vector",
         url: tileUrl,
+        // An MLT archive decodes through a different worker path than plain MVT.
+        ...(encoding === "mlt" ? { encoding } : {}),
       });
     }
   }
@@ -872,73 +972,6 @@ function ensurePMTilesProtocol(url: string): void {
 }
 
 /**
- * The MapLibre layer ids `syncLayers` creates for a `pmtiles` store layer, in
- * the exact naming scheme `ensurePMTilesExternalLayer` uses. A layer built
- * outside the PMTiles control (e.g. the offline basemap extract dialog) must
- * put these in `metadata.nativeLayerIds` — a non-empty list is what marks the
- * layer renderable rather than a placeholder.
- */
-export function pmtilesNativeLayerIds(
-  sourceId: string,
-  tileType: "vector" | "raster",
-  sourceLayers: readonly string[],
-): string[] {
-  if (tileType === "raster") {
-    return [`${sourceId}-raster`];
-  }
-  return sourceLayers.flatMap((sourceLayer) =>
-    ["fill", "line", "circle"].map((kind) => pmtilesVectorLayerId(sourceId, sourceLayer, kind)),
-  );
-}
-
-/** Facts about a PMTiles archive needed to build a GeoLibre layer for it. */
-export interface PMTilesArchiveInfo {
-  tileType: "vector" | "raster";
-  /** Vector-tile layer ids from the archive metadata (empty for raster). */
-  sourceLayers: string[];
-  /** `[minLon, minLat, maxLon, maxLat]` from the archive header. */
-  bounds: [number, number, number, number];
-  minZoom: number;
-  maxZoom: number;
-}
-
-/**
- * Reads the header (and, for vector archives, the metadata's `vector_layers`)
- * of an in-memory PMTiles archive, so callers can construct a properly-shaped
- * `pmtiles` store layer for it.
- */
-export async function readPMTilesArchiveInfo(bytes: Uint8Array): Promise<PMTilesArchiveInfo> {
-  const file = new File([bytes as BlobPart], "archive.pmtiles", {
-    type: "application/octet-stream",
-  });
-  const archive = new PMTiles(new FileSource(file));
-  const header = await archive.getHeader();
-  // PMTiles TileType: 1 = MVT (vector); everything else renders as raster.
-  const tileType = header.tileType === 1 ? "vector" : "raster";
-  let sourceLayers: string[] = [];
-  if (tileType === "vector") {
-    try {
-      const metadata = (await archive.getMetadata()) as {
-        vector_layers?: Array<{ id?: unknown }>;
-      };
-      sourceLayers = (metadata.vector_layers ?? [])
-        .map((layer) => layer.id)
-        .filter((id): id is string => typeof id === "string" && id.length > 0);
-    } catch {
-      // Metadata is optional; a vector archive without it still renders once
-      // the user knows its layer names.
-    }
-  }
-  return {
-    tileType,
-    sourceLayers,
-    bounds: [header.minLon, header.minLat, header.maxLon, header.maxLat],
-    minZoom: header.minZoom,
-    maxZoom: header.maxZoom,
-  };
-}
-
-/**
  * Registers an in-memory PMTiles archive (e.g. an offline basemap extract)
  * under a synthetic key so store layers can reference it like any remote
  * archive. Returns the `pmtiles://<key>` URL to use as the layer's
@@ -1033,10 +1066,6 @@ function isMapLibreProtocolRegistered(): boolean {
   );
 }
 
-function normalizePMTilesUrl(url: string): string {
-  return url.startsWith(`${PMTILES_PROTOCOL}://`) ? url : `${PMTILES_PROTOCOL}://${url}`;
-}
-
 function stripPMTilesProtocol(url: string): string {
   return url.startsWith(`${PMTILES_PROTOCOL}://`)
     ? url.slice(`${PMTILES_PROTOCOL}://`.length)
@@ -1074,10 +1103,6 @@ function hasPMTilesNativeSourceLayer(
   return ["fill", "line", "circle"].some((kind) =>
     nativeLayerIds.includes(pmtilesVectorLayerId(sourceId, sourceLayer, kind)),
   );
-}
-
-function pmtilesVectorLayerId(sourceId: string, sourceLayer: string, kind: string): string {
-  return `${sourceId}-${encodeVectorTileLayerPart(sourceLayer)}-${kind}`;
 }
 
 function getPMTilesSourceLayers(layer: GeoLibreLayer): string[] {
@@ -1407,6 +1432,10 @@ function setNativeLayerVisibility(
   visibility: "visible" | "none",
 ): void {
   try {
+    const canRead = typeof map.getLayoutProperty === "function";
+    const current = canRead ? map.getLayoutProperty(nativeLayerId, "visibility") : undefined;
+    if (current === visibility || (canRead && current === undefined && visibility === "visible"))
+      return;
     map.setLayoutProperty(nativeLayerId, "visibility", visibility);
   } catch {
     // Custom layers from external controls may not accept layout updates.
@@ -1559,7 +1588,7 @@ function syncVectorControlPointSymbology(
   layer: GeoLibreLayer,
   beforeId?: string,
 ): void {
-  if (layer.metadata.sourceKind !== "maplibre-gl-vector") return;
+  if (!isVectorControlLayer(layer)) return;
   const syntheticMarkerId = markerLayerId(layer.id);
   const singleRenderer = styleValue(layer.style, "pointRenderer") === "single";
   const circleNativeId = getExternalNativeLayerIds(layer).find(
@@ -1579,9 +1608,9 @@ function syncVectorControlPointSymbology(
 
   const circleSpec = getStyleLayerSpec(map, circleNativeId);
   ensureGeneratedImageHandler(map);
-  const markerImageId = prepareMarker(layer.style);
+  const markerImage = markerImageValue(layer.style);
 
-  if (markerImageId && circleSpec) {
+  if (markerImage && circleSpec) {
     // Reuse the control's own base filter (the tracked base when Time-Slider /
     // rule extras are active, so they never nest) combined with the current
     // extras, mirroring applyExternalNativeFeatureFilters.
@@ -1605,7 +1634,7 @@ function syncVectorControlPointSymbology(
         // on the update path (ensureLayer only diffs keys that exist).
         filter: filter ?? undefined,
         layout: {
-          "icon-image": markerImageId,
+          "icon-image": markerImage as PropertyValueSpecification<string>,
           "icon-size": markerIconSizeValue(layer.style) as PropertyValueSpecification<number>,
           "icon-allow-overlap": true,
           "icon-ignore-placement": true,
@@ -1635,7 +1664,9 @@ function syncVectorControlPointSymbology(
   // of the other rule-based paint overrides apply to control-owned layers.
   const radius = proportionalRadiusExpression(layer.style);
   if (radius) {
-    map.setPaintProperty(circleNativeId, "circle-radius", radius);
+    if (!styleValuesEqual(getDynamicPaintProperty(map, circleNativeId, "circle-radius"), radius)) {
+      setDynamicPaintProperty(map, circleNativeId, "circle-radius", radius);
+    }
     overriddenRadiusIdsFor(map).add(circleNativeId);
   } else {
     restoreOverriddenCircleRadius(map, circleNativeId, layer);
@@ -1690,7 +1721,9 @@ function setExternalNativeLayerPaint(
 
   for (const [property, value] of Object.entries(paint)) {
     try {
-      map.setPaintProperty(nativeLayerId, property, value);
+      if (!styleValuesEqual(getDynamicPaintProperty(map, nativeLayerId, property), value)) {
+        setDynamicPaintProperty(map, nativeLayerId, property, value);
+      }
     } catch {
       // External controls can create heterogeneous style layers. Ignore paint
       // properties that do not apply to a specific native layer type.
@@ -1776,8 +1809,9 @@ function syncGeoJsonLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId?: 
             ...(attribution ? { attribution } : {}),
           },
     );
+    rememberGeoJsonData(map, src, layer.geojson!);
   } else {
-    (map.getSource(src) as maplibregl.GeoJSONSource).setData(layer.geojson!);
+    setGeoJsonData(map.getSource(src) as maplibregl.GeoJSONSource, layer.geojson!);
   }
 
   applyVectorDataRenderLayers(map, layer, src, profile, renderer, beforeId);
@@ -1858,7 +1892,10 @@ function applyVectorDataRenderLayers(
   // a generated image id.
   ensureGeneratedImageHandler(map);
   const fillPatternId = prepareFillPattern(layer.style);
-  const markerImageId = prepareMarker(layer.style);
+  // markerImageValue resolves the same base marker internally, so it is null
+  // exactly when no marker applies — no separate prepareMarker call is needed.
+  const markerImage = markerImageValue(layer.style);
+  const kmlIconImage = prepareKmlFeatureIcons(layer.geojson!, markerImage ?? "");
   // Derived companion symbology (inverted mask, geometry generator, dedup
   // labels) is built from the raw features, so no MapLibre filter applies to
   // it. While a Time Slider window or a rule-based visibility filter is
@@ -1866,6 +1903,7 @@ function applyVectorDataRenderLayers(
   // them for the duration, mirroring the dedup-label behavior.
   const hasFeatureFilter =
     (Array.isArray(layer.timeFilter) && layer.timeFilter.length > 0) ||
+    (Array.isArray(layer.embedFilter) && layer.embedFilter.length > 0) ||
     ruleBasedVisibilityFilter(layer.style) !== null;
 
   if (profile.hasPolygon) {
@@ -2149,7 +2187,7 @@ function applyVectorDataRenderLayers(
       layer,
       hasTextMarkers ? nonTextMarkerPointFilter : pointGeometryFilter,
     );
-    if (markerImageId) {
+    if (markerImage || kmlIconImage) {
       removeIfExists(map, circleLayerId(layer.id));
       ensureLayer(
         map,
@@ -2161,10 +2199,12 @@ function applyVectorDataRenderLayers(
           ...styleLayerZoomRange(layer.style),
           filter: pointFilter,
           layout: {
-            "icon-image": markerImageId,
+            "icon-image": (kmlIconImage ?? markerImage) as PropertyValueSpecification<string>,
             // The sprite is baked at its display size, so icon-size stays 1
             // unless proportional sizing scales it per feature.
-            "icon-size": markerIconSizeValue(layer.style) as PropertyValueSpecification<number>,
+            "icon-size": (kmlIconImage
+              ? ["case", ["has", KML_ICON_URL_PROPERTY], 1, markerIconSizeValue(layer.style)]
+              : markerIconSizeValue(layer.style)) as PropertyValueSpecification<number>,
             "icon-allow-overlap": true,
             "icon-ignore-placement": true,
             visibility,
@@ -2173,6 +2213,27 @@ function applyVectorDataRenderLayers(
         },
         beforeId,
       );
+      if (kmlIconImage && !markerImage) {
+        // Features without a KML icon still use the ordinary circle renderer.
+        ensureLayer(
+          map,
+          circleLayerId(layer.id),
+          {
+            id: circleLayerId(layer.id),
+            type: "circle",
+            ...sourceSpec,
+            ...styleLayerZoomRange(layer.style),
+            filter: withFeatureFilters(layer, [
+              "all",
+              hasTextMarkers ? nonTextMarkerPointFilter : pointGeometryFilter,
+              ["!", ["has", KML_ICON_URL_PROPERTY]],
+            ] as maplibregl.FilterSpecification),
+            paint: circlePaint(layer.style, opacity),
+            layout: { visibility },
+          },
+          beforeId,
+        );
+      }
     } else {
       removeIfExists(map, markerLayerId(layer.id));
       ensureLayer(
@@ -2449,6 +2510,7 @@ function applyGeometryGeneratorLayers(
           layer.geojson,
           generatorType,
           styleValue(layer.style, "geometryGeneratorBufferDistance"),
+          styleValue(layer.style, "geometryGeneratorBufferProperty"),
         )
       : null;
   if (!generated || generated.features.length === 0) {
@@ -2526,7 +2588,9 @@ function applyGeometryGeneratorLayers(
         filter: ["match", ["geometry-type"], ["Point", "MultiPoint"], true, false],
         paint: {
           "circle-color": fillColor,
-          "circle-radius": Math.max(1, styleValue(layer.style, "geometryGeneratorCircleRadius")),
+          "circle-radius": generatorCircleRadiusValue(
+            layer.style,
+          ) as DataDrivenPropertyValueSpecification<number>,
           "circle-opacity": genOpacity,
           "circle-stroke-color": strokeColor,
           "circle-stroke-width": strokeWidth,
@@ -3195,10 +3259,6 @@ function encodeMbtilesLayerPart(value: string): string {
   return encodeURIComponent(value).replaceAll("%", "_");
 }
 
-function encodeVectorTileLayerPart(value: string): string {
-  return encodeURIComponent(value).replaceAll("%", "_");
-}
-
 export function mbtilesFillLayerId(layerId: string, sourceLayer: string): string {
   return `layer-${layerId}-mbtiles-${encodeMbtilesLayerPart(sourceLayer)}-fill`;
 }
@@ -3347,12 +3407,16 @@ function ensureLayer(
   if (map.getLayer(id)) {
     if (spec.paint) {
       for (const [key, value] of Object.entries(spec.paint)) {
-        map.setPaintProperty(id, key, value);
+        if (!styleValuesEqual(getDynamicPaintProperty(map, id, key), value)) {
+          setDynamicPaintProperty(map, id, key, value);
+        }
       }
     }
     if (spec.layout) {
       for (const [key, value] of Object.entries(spec.layout)) {
-        map.setLayoutProperty(id, key, value);
+        if (!styleValuesEqual(getDynamicLayoutProperty(map, id, key), value)) {
+          setDynamicLayoutProperty(map, id, key, value);
+        }
       }
     }
     if ("filter" in spec) {
@@ -3404,6 +3468,10 @@ function ensureLayer(
     return;
   }
   map.addLayer(addSpec, validBeforeId);
+}
+
+export function styleValuesEqual(current: unknown, next: unknown): boolean {
+  return Object.is(current, next) || JSON.stringify(current) === JSON.stringify(next);
 }
 
 function setLayerZoomRange(
@@ -3502,6 +3570,9 @@ export function removeLayerFromMap(
   layerId: string,
   layer?: GeoLibreLayer,
 ): void {
+  // Drop cached paint-bridge state so a later layer reusing this id never
+  // skips a fresh opacity/visibility apply against a new bridge.
+  appliedBridgeState.delete(layerId);
   for (const id of [
     ...getExternalNativeLayerIds(layer),
     ...getExternalNativeLayerIds(layer).map(externalExtrusionLayerId),

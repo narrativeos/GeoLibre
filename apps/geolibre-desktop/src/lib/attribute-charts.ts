@@ -41,6 +41,135 @@ export function toFiniteNumber(value: unknown): number | null {
 }
 
 /**
+ * Test whether a stored field value contributes to numeric type inference.
+ * Only explicit numeric values qualify. Callers handling string-only data
+ * sources adapt their analysis rows with {@link coerceNumericStringRows} first.
+ */
+export function isNumericFieldValue(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/** True when a string encodes an integer with meaningful leading zeroes. */
+function hasLeadingZeroes(value: string): boolean {
+  return /^[+-]?0\d+$/.test(value.trim());
+}
+
+/** True for common delimited-text headers that conventionally hold identifiers. */
+function isIdentifierFieldName(key: string): boolean {
+  const normalized = key.replace(/([a-z\d])([A-Z])/g, "$1_$2").toLowerCase();
+  return /(^|[\s_-])(id|code|fips|zip|zipcode|postal)([\s_-]|$)/.test(normalized);
+}
+
+/**
+ * Convert numeric-looking strings in analysis rows without changing the source
+ * data. Delimited-text layers use this adapter because their parser preserves
+ * every cell as a string, including measurements that summaries should treat as
+ * numeric. Because delimited text carries no declared field types, common
+ * identifier headers and integer strings with leading zeroes remain text.
+ *
+ * The decision is per column, not per value: a column is converted only when its
+ * numeric-looking values would carry it past the same threshold the summaries
+ * apply (at least two of them, and at least half of the populated rows). A
+ * mostly-free-text column holding a stray `"3.0"` therefore keeps that cell
+ * verbatim, so its distinct-value counts and top-value labels stay faithful to
+ * what the file says.
+ */
+export function coerceNumericStringRows(rows: ChartRow[]): ChartRow[] {
+  const textKeys = new Set<string>();
+  const populatedCounts = new Map<string, number>();
+  const numericCounts = new Map<string, number>();
+  for (const row of rows) {
+    for (const [key, value] of Object.entries(row.properties)) {
+      if (value == null || value === "") continue;
+      populatedCounts.set(key, (populatedCounts.get(key) ?? 0) + 1);
+      if (typeof value === "string" && (isIdentifierFieldName(key) || hasLeadingZeroes(value))) {
+        textKeys.add(key);
+        continue;
+      }
+      // Values already stored as numbers count toward the threshold too, since
+      // they are what the summaries will see after this pass.
+      const countsAsNumeric =
+        isNumericFieldValue(value) || (typeof value === "string" && toFiniteNumber(value) !== null);
+      if (countsAsNumeric) numericCounts.set(key, (numericCounts.get(key) ?? 0) + 1);
+    }
+  }
+
+  const numericKeys = new Set<string>();
+  for (const [key, numeric] of numericCounts) {
+    if (textKeys.has(key)) continue;
+    if (numeric >= 2 && numeric >= (populatedCounts.get(key) ?? 0) / 2) numericKeys.add(key);
+  }
+  if (numericKeys.size === 0) return rows;
+
+  return rows.map((row) => {
+    let properties: Record<string, unknown> | null = null;
+    for (const [key, value] of Object.entries(row.properties)) {
+      if (!numericKeys.has(key) || typeof value !== "string") continue;
+      const numeric = toFiniteNumber(value);
+      if (numeric === null) continue;
+      properties ??= { ...row.properties };
+      properties[key] = numeric;
+    }
+    return properties ? { ...row, properties } : row;
+  });
+}
+
+/**
+ * The distinct non-empty values of a category field, sorted for display. Used
+ * by the selector widget to build its list of value chips.
+ *
+ * @param rows The rows to read, each carrying its own property bag.
+ * @param key The category field to collect values from.
+ * @returns The sorted distinct values, with blank, whitespace-only, and nullish
+ *   entries dropped.
+ */
+export function distinctCategoryValues(rows: ChartRow[], key: string): string[] {
+  const values = new Set<string>();
+  for (const row of rows) {
+    // Keep the original spelling as the chip label, but treat an all-whitespace
+    // value as blank so it cannot render as an empty, unlabelled chip.
+    const value = String(row.properties[key] ?? "");
+    if (value.trim() !== "") values.add(value);
+  }
+  return Array.from(values).sort((a, b) => a.localeCompare(b));
+}
+
+/** One selector widget's active choice: a category field and the values picked
+ * from it. An empty `values` list means the selector is not filtering. */
+export interface CategorySelection {
+  field: string;
+  values: string[];
+}
+
+/**
+ * Narrow rows to those matching every active selection. Values within one
+ * selection are OR-ed (a multi-select picking Africa and Asia keeps both), and
+ * separate selections are AND-ed (a continent selector and an income selector
+ * together keep only rows satisfying both). Selections with no values are
+ * ignored, so an untouched selector never hides anything.
+ *
+ * @param rows The rows to narrow.
+ * @param selections The active selections to apply.
+ * @returns The matching rows, or the original array when nothing is selected.
+ */
+export function filterRowsBySelections(
+  rows: ChartRow[],
+  selections: CategorySelection[],
+): ChartRow[] {
+  const active = selections.filter((selection) => selection.values.length > 0);
+  if (active.length === 0) return rows;
+  // Compare against the same string form distinctCategoryValues produces, so a
+  // numeric or boolean category matches the chip the user actually clicked.
+  const matchers = active.map((selection) => ({
+    field: selection.field,
+    values: new Set(selection.values),
+  }));
+  return rows.filter((row) =>
+    matchers.every((matcher) => matcher.values.has(String(row.properties[matcher.field] ?? ""))),
+  );
+}
+
+/**
  * Columns suitable for charting: a key counts as numeric when it has at least
  * two finite-number values and those make up at least half of its non-null
  * values (so an id-like column of mostly strings with a stray number is
@@ -54,7 +183,7 @@ export function numericColumns(rows: ChartRow[], columns: string[]): string[] {
       const raw = row.properties[key];
       if (raw == null || raw === "") continue;
       nonNull += 1;
-      if (toFiniteNumber(raw) !== null) numeric += 1;
+      if (isNumericFieldValue(raw)) numeric += 1;
     }
     return numeric >= 2 && numeric >= nonNull / 2;
   });
@@ -64,8 +193,8 @@ export function numericColumns(rows: ChartRow[], columns: string[]): string[] {
 export function numericValues(rows: ChartRow[], key: string): number[] {
   const values: number[] = [];
   for (const row of rows) {
-    const next = toFiniteNumber(row.properties[key]);
-    if (next !== null) values.push(next);
+    const value = row.properties[key];
+    if (isNumericFieldValue(value)) values.push(value);
   }
   return values;
 }
@@ -178,9 +307,9 @@ export function computeScatter(
   let yMin = 0;
   let yMax = 0;
   for (const row of rows) {
-    const x = toFiniteNumber(row.properties[xKey]);
-    const y = toFiniteNumber(row.properties[yKey]);
-    if (x === null || y === null) continue;
+    const x = row.properties[xKey];
+    const y = row.properties[yKey];
+    if (!isNumericFieldValue(x) || !isNumericFieldValue(y)) continue;
     if (all.length === 0) {
       xMin = xMax = x;
       yMin = yMax = y;
@@ -301,8 +430,8 @@ export function computeBar(
     const group = groups.get(label) ?? { count: 0, sum: 0, numericCount: 0 };
     group.count += 1;
     if (aggregation !== "count" && valueKey) {
-      const value = toFiniteNumber(row.properties[valueKey]);
-      if (value !== null) {
+      const value = row.properties[valueKey];
+      if (isNumericFieldValue(value)) {
         group.sum += value;
         group.numericCount += 1;
       }
@@ -373,8 +502,8 @@ export function computePie(
     const group = groups.get(label) ?? { count: 0, sum: 0 };
     group.count += 1;
     if (aggregation !== "count" && valueKey) {
-      const value = toFiniteNumber(row.properties[valueKey]);
-      if (value !== null) group.sum += value;
+      const value = row.properties[valueKey];
+      if (isNumericFieldValue(value)) group.sum += value;
     }
     groups.set(label, group);
   }
@@ -442,8 +571,8 @@ export function computeLine(rows: ChartRow[], key: string): LineResult | null {
   let max = -Infinity;
   let index = 0;
   for (const row of rows) {
-    const value = toFiniteNumber(row.properties[key]);
-    if (value !== null) {
+    const value = row.properties[key];
+    if (isNumericFieldValue(value)) {
       points.push({ index, value });
       if (value < min) min = value;
       if (value > max) max = value;

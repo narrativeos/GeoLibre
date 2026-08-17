@@ -54,8 +54,12 @@ import { type MapController } from "@geolibre/map";
 import type { ParseKeys, TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { AttributeFormSection } from "./AttributeFormSection";
+import { EditorTrackingSection } from "./EditorTrackingSection";
 import { LayerJoinsSection } from "./LayerJoinsSection";
 import { VirtualFieldsSection } from "./VirtualFieldsSection";
+import { getNetcdfLayerState, NETCDF_IMAGE_SOURCE_KIND } from "../../lib/netcdf-image-symbology";
+import { NetcdfProfilePanel } from "./NetcdfProfilePanel";
+import { NetcdfSymbologySection } from "./NetcdfSymbologySection";
 import { RasterSymbologySection } from "./RasterSymbologySection";
 import { TimeSliderSymbologySection } from "./TimeSliderSymbologySection";
 import { ExpressionBuilderDialog } from "../expressions/ExpressionBuilderDialog";
@@ -83,8 +87,6 @@ import {
   useRef,
   useState,
 } from "react";
-import { getIsMobileViewport } from "../../hooks/useIsMobileViewport";
-import { isMobile } from "../../lib/is-mobile";
 import { loadedVectorTileFeatures } from "../../hooks/useVectorTileGeometryBackfill";
 import { clamp } from "../../lib/clamp";
 import {
@@ -96,9 +98,11 @@ import {
   clampClassCount,
   createCategorizedStops,
   createGraduatedStops,
+  countCategorizedValues,
   getPropertyValues,
   isCategoricalProperty,
   isNumericProperty,
+  MAX_MANUAL_CATEGORIZED_VALUES,
   proportionalSizeBounds,
 } from "../../lib/vector-style-classification";
 import { buildStyleSuggestions, type StyleSuggestion } from "../../lib/style-suggestions";
@@ -170,6 +174,8 @@ function labelOverrideInvalid(
 interface StylePanelProps {
   mapControllerRef: RefObject<MapController | null>;
   onResizeStart: (event: ReactPointerEvent<HTMLDivElement>) => void;
+  /** Incremented when another part of the UI explicitly requests this panel. */
+  openRequest?: number;
   /**
    * When this flips to `true` the panel collapses to its thin rail (it is not
    * unmounted). Used to clear room when the notebook opens beside the map; the
@@ -580,8 +586,39 @@ function createDefaultStops(
   return styleValue(DEFAULT_LAYER_STYLE, "vectorStyleStops");
 }
 
+/**
+ * Count the distinct values a property offers as categorized stops, or 0 when
+ * that count is not known to be complete.
+ *
+ * A tiled source only exposes the features MapLibre has currently rendered, so
+ * its distinct values are a viewport sample that changes as the map pans. Add
+ * Vector Layer datasets are the exception: they render as tiles but their
+ * values come back complete from DuckDB, which is why the property-value
+ * loading effect keys on `metadata.sourceKind === "maplibre-gl-vector"` rather
+ * than on `layer.type`. Counts past the manual ceiling also report 0, so the
+ * panel never offers to render more category rows than it can.
+ */
+function completeCategorizedValueCount(
+  layer: GeoLibreLayer | undefined,
+  property: string,
+  loadedValues: unknown[] | undefined,
+): number {
+  if (!layer || !property) return 0;
+  const valuesAreSampled =
+    !layer.geojson &&
+    layer.metadata.sourceKind !== "maplibre-gl-vector" &&
+    (layer.type === "vector-tiles" || layer.type === "pmtiles" || layer.type === "mbtiles");
+  if (valuesAreSampled) return 0;
+  const count = countCategorizedValues(loadedValues ?? getPropertyValues(layer, property));
+  return count <= MAX_MANUAL_CATEGORIZED_VALUES ? count : 0;
+}
+
 function normalizeVectorStyleClassCount(mode: VectorStyleMode, value: number): number {
-  return clampClassCount(value, mode === "categorized" ? 1 : 2);
+  return clampClassCount(
+    value,
+    mode === "categorized" ? 1 : 2,
+    mode === "categorized" ? MAX_MANUAL_CATEGORIZED_VALUES : 12,
+  );
 }
 
 function defaultClassificationScheme(mode: VectorStyleMode): string {
@@ -675,9 +712,11 @@ function validateExpressionJson(value: string, label: string, t: TFunction): str
 }
 
 // Shared shell classes for every expanded StylePanel return branch. On phones
-// (max-md) it overlays the map as a bottom sheet instead of squeezing it.
+// (max-md) it overlays the map as a bottom sheet instead of squeezing it. The
+// sheet needs a definite height so the Radix ScrollArea viewport can resolve
+// its percentage height and scroll instead of growing to the content height.
 const STYLE_PANEL_ASIDE_CLASS =
-  "relative flex max-h-[min(24rem,42vh)] supports-[max-height:1dvh]:max-h-[min(24rem,42dvh)] w-full shrink-0 flex-col border-t bg-card max-md:absolute max-md:inset-x-0 max-md:bottom-0 max-md:z-30 max-md:shadow-xl md:max-h-none md:w-[var(--style-panel-width)] md:border-s md:border-t-0";
+  "relative flex h-[min(24rem,42vh)] supports-[height:1dvh]:h-[min(24rem,42dvh)] w-full shrink-0 flex-col border-t bg-card max-md:absolute max-md:inset-x-0 max-md:bottom-0 max-md:z-30 max-md:shadow-xl md:h-auto md:w-[var(--style-panel-width)] md:border-s md:border-t-0";
 
 const MIN_LAYER_ZOOM = DEFAULT_LAYER_STYLE.minZoom;
 const MAX_LAYER_ZOOM = DEFAULT_LAYER_STYLE.maxZoom;
@@ -950,6 +989,7 @@ function RasterStyleSlider({
 export function StylePanel({
   mapControllerRef,
   onResizeStart,
+  openRequest = 0,
   autoCollapse = false,
   collapsed: controlledCollapsed,
   onCollapsedChange,
@@ -964,14 +1004,9 @@ export function StylePanel({
   const updateLayer = useAppStore((s) => s.updateLayer);
   const moveLayer = useAppStore((s) => s.moveLayer);
   const projectName = useAppStore((s) => s.projectName);
-  // Start collapsed on a narrow viewport *or* on a mobile platform. The viewport
-  // check alone misses the iPad: it is ~1024pt wide, so it reads as a desktop
-  // and opens Layers and Style at once, squeezing the map into a narrow strip
-  // between them. Initial state only — the user can expand the panel, and the
-  // choice sticks for the session.
-  const [internalCollapsed, setInternalCollapsed] = useState(
-    () => getIsMobileViewport() || isMobile(),
-  );
+  // Style starts on its rail on every platform and remains there until the
+  // user explicitly expands it.
+  const [internalCollapsed, setInternalCollapsed] = useState(true);
   // In the shared right-sidebar mode the parent owns collapse (controlled);
   // otherwise the panel manages it locally. `setIsCollapsed` routes to whichever
   // owner applies so every existing call site keeps working.
@@ -984,6 +1019,19 @@ export function StylePanel({
     },
     [isControlled, onCollapsedChange],
   );
+  // An explicit request (Layers → "Open Style panel") expands the panel from its
+  // rail. Skipped while `autoCollapse` holds it closed (the notebook or a
+  // story-map presentation owns the workspace), so a request made there cannot
+  // pop Style back open over them: the `autoCollapse` effect below acts only on
+  // transitions, so an expand that slipped through would stick until the
+  // notebook was closed and reopened. The request is still consumed so it does
+  // not fire later.
+  const previousOpenRequest = useRef(openRequest);
+  useEffect(() => {
+    if (openRequest === previousOpenRequest.current) return;
+    previousOpenRequest.current = openRequest;
+    if (!autoCollapse) setIsCollapsed(false);
+  }, [autoCollapse, openRequest, setIsCollapsed]);
   // Collapse to the rail when `autoCollapse` flips on (e.g. the notebook opens),
   // and restore the prior expand/collapse state when it flips back off (notebook
   // closes). Both act only on the transition so the user can still toggle the
@@ -1020,6 +1068,13 @@ export function StylePanel({
   const [draftVectorStyleClassCount, setDraftVectorStyleClassCount] = useState(
     DEFAULT_LAYER_STYLE.vectorStyleClassCount,
   );
+  // "All categories" is a draft-only selection: the applied style records the
+  // class count it resolved to, so the panel seeds this flag from that count and
+  // then keeps it as the source of truth. Re-deriving it from
+  // `classCount === categorizedValueCount` would confuse "All" with a literal
+  // count that happens to match, and the two behave differently once the
+  // attribute changes underneath them.
+  const [draftVectorStyleAllCategories, setDraftVectorStyleAllCategories] = useState(false);
   const [draftVectorStyleColorRamp, setDraftVectorStyleColorRamp] = useState(
     DEFAULT_LAYER_STYLE.vectorStyleColorRamp,
   );
@@ -1098,6 +1153,7 @@ export function StylePanel({
       setDraftVectorStyleMode(DEFAULT_LAYER_STYLE.vectorStyleMode);
       setDraftVectorStyleProperty(DEFAULT_LAYER_STYLE.vectorStyleProperty);
       setDraftVectorStyleClassCount(DEFAULT_LAYER_STYLE.vectorStyleClassCount);
+      setDraftVectorStyleAllCategories(false);
       setDraftVectorStyleColorRamp(DEFAULT_LAYER_STYLE.vectorStyleColorRamp);
       setDraftVectorStyleClassificationScheme(DEFAULT_LAYER_STYLE.vectorStyleClassificationScheme);
       setDraftVectorStyleStops(DEFAULT_LAYER_STYLE.vectorStyleStops);
@@ -1118,12 +1174,21 @@ export function StylePanel({
     setDraftHeightExpression(styleValue(layer.style, "extrusionHeightExpression"));
     const vectorStyleMode = styleValue(layer.style, "vectorStyleMode");
     setDraftVectorStyleMode(vectorStyleMode);
-    setDraftVectorStyleProperty(styleValue(layer.style, "vectorStyleProperty"));
-    setDraftVectorStyleClassCount(
-      normalizeVectorStyleClassCount(
-        vectorStyleMode,
-        styleValue(layer.style, "vectorStyleClassCount"),
-      ),
+    const vectorStyleProperty = styleValue(layer.style, "vectorStyleProperty");
+    setDraftVectorStyleProperty(vectorStyleProperty);
+    const vectorStyleClassCount = normalizeVectorStyleClassCount(
+      vectorStyleMode,
+      styleValue(layer.style, "vectorStyleClassCount"),
+    );
+    setDraftVectorStyleClassCount(vectorStyleClassCount);
+    // Values that load asynchronously are not available yet, so a re-opened
+    // panel recognizes "All" only for layers whose features are already in the
+    // store — elsewhere the resolved number stays selected until the user picks
+    // "All" again.
+    setDraftVectorStyleAllCategories(
+      vectorStyleMode === "categorized" &&
+        vectorStyleClassCount ===
+          completeCategorizedValueCount(layer, vectorStyleProperty, undefined),
     );
     setDraftVectorStyleColorRamp(styleValue(layer.style, "vectorStyleColorRamp"));
     setDraftVectorStyleClassificationScheme(
@@ -1455,6 +1520,48 @@ export function StylePanel({
   // hook order stays stable.
   const builderFeatures = useMemo(() => layer?.geojson?.features ?? [], [layer]);
   const builderFieldNames = useMemo(() => (layer ? getAttributePropertyNames(layer) : []), [layer]);
+  const countCompleteCategorizedValues = useCallback(
+    (property: string): number =>
+      completeCategorizedValueCount(
+        layer,
+        property,
+        layer && loadedVectorPropertyValues?.layerId === layer.id
+          ? loadedVectorPropertyValues.byProperty[property]
+          : undefined,
+      ),
+    // The count reads only these stable layer fields. Depending on the whole
+    // layer object would rescan every feature on any unrelated style edit.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      layer?.geojson,
+      layer?.id,
+      layer?.metadata.sourceKind,
+      layer?.type,
+      loadedVectorPropertyValues,
+    ],
+  );
+  const categorizedValueCount = useMemo(
+    () =>
+      draftVectorStyleMode === "categorized"
+        ? countCompleteCategorizedValues(draftVectorStyleProperty)
+        : 0,
+    [countCompleteCategorizedValues, draftVectorStyleMode, draftVectorStyleProperty],
+  );
+
+  // The distinct-value count can land after the attribute was picked (DuckDB
+  // loads values asynchronously), so reconcile the class count once it arrives:
+  // "All" follows the new attribute's count, an explicit count only shrinks to
+  // fit. Tracking the "All" selection as its own flag — rather than inferring it
+  // from `classCount === categorizedValueCount` — is what makes the two cases
+  // distinguishable when the counts happen to coincide.
+  useEffect(() => {
+    if (draftVectorStyleMode !== "categorized" || categorizedValueCount === 0) return;
+    setDraftVectorStyleClassCount((current) =>
+      draftVectorStyleAllCategories || current > categorizedValueCount
+        ? categorizedValueCount
+        : current,
+    );
+  }, [categorizedValueCount, draftVectorStyleAllCategories, draftVectorStyleMode]);
   // Zoom and variables snapshot the camera via getState() when the builder
   // opens instead of subscribing: the dialog is modal (the map cannot move
   // while it is open), and mapView subscriptions would re-render this whole
@@ -1531,13 +1638,16 @@ export function StylePanel({
     diagramStyleSize,
     diagramStyleSizeProperty,
   ]);
-  // Numeric-attribute candidates for the diagram field pickers. Unlike
-  // graduated classification (which needs a value spread), one finite value
-  // qualifies. Memoized on the geojson/metadata (not the layer object) so
-  // unrelated panel edits never re-run the per-property feature scans. Kept
-  // before the early returns below so the hook order stays stable.
+  // Numeric-attribute candidates for the diagram and geometry-generator field
+  // pickers. Unlike graduated classification (which needs a value spread), one
+  // finite value qualifies. Both consumers only exist on layers that carry a
+  // local `geojson`, so scanning it directly (rather than the tiled sampling
+  // the proportional-size picker needs) is enough. Memoized on the
+  // geojson/metadata (not the layer object) so unrelated panel edits never
+  // re-run the per-property feature scans. Kept before the early returns below
+  // so the hook order stays stable.
   const diagramMetadata = layer?.metadata;
-  const diagramNumericProperties = useMemo(() => {
+  const numericPropertyOptions = useMemo(() => {
     if (!diagramGeojson) return [];
     const probe = { geojson: diagramGeojson, metadata: diagramMetadata ?? {} };
     return getAttributePropertyNames(probe).filter((property) =>
@@ -1760,6 +1870,7 @@ export function StylePanel({
     draftHeightExpression !== styleValue(style, "extrusionHeightExpression");
   const updateDraftVectorStyleMode = (mode: VectorStyleMode) => {
     setDraftVectorStyleMode(mode);
+    setDraftVectorStyleAllCategories(false);
     setVectorStyleError(null);
     if (mode === "graduated" || mode === "categorized") {
       const classCount = normalizeVectorStyleClassCount(mode, draftVectorStyleClassCount);
@@ -1786,18 +1897,31 @@ export function StylePanel({
     }
   };
   const updateDraftVectorStyleProperty = (property: string) => {
+    // The new attribute's count is 0 when its values have yet to load; keep the
+    // count within the plain options until then and let the reconcile effect
+    // above re-apply "All" once the real count arrives.
+    const nextCategoryCount =
+      draftVectorStyleMode === "categorized" ? countCompleteCategorizedValues(property) : 0;
+    const classCount =
+      nextCategoryCount > 0
+        ? draftVectorStyleAllCategories
+          ? nextCategoryCount
+          : Math.min(draftVectorStyleClassCount, nextCategoryCount)
+        : Math.min(draftVectorStyleClassCount, 12);
     setDraftVectorStyleProperty(property);
+    setDraftVectorStyleClassCount(classCount);
     regenerateDraftVectorStyleStops(
       draftVectorStyleMode,
       property,
-      draftVectorStyleClassCount,
+      classCount,
       draftVectorStyleColorRamp,
       draftVectorStyleClassificationScheme,
     );
   };
-  const updateDraftVectorStyleClassCount = (value: number) => {
+  const updateDraftVectorStyleClassCount = (value: number, allCategories = false) => {
     const classCount = normalizeVectorStyleClassCount(draftVectorStyleMode, value);
     setDraftVectorStyleClassCount(classCount);
+    setDraftVectorStyleAllCategories(allCategories);
     regenerateDraftVectorStyleStops(
       draftVectorStyleMode,
       draftVectorStyleProperty,
@@ -2060,7 +2184,10 @@ export function StylePanel({
   const vectorClassCountOptions = VECTOR_STYLE_CLASS_COUNTS.filter((classCount) =>
     draftVectorStyleMode === "categorized" ? true : classCount >= 2,
   );
-
+  // The "All (N)" option only renders while a complete count is known, so the
+  // selection falls back to the plain class count whenever it is not — keeping
+  // the controlled <select> value on an option that actually exists.
+  const allCategoriesSelected = draftVectorStyleAllCategories && categorizedValueCount > 0;
   // --- Rule-based renderer (immediate writes to style.vectorRules) ---
   const currentRules = styleValue(style, "vectorRules");
   const concreteRules = currentRules.filter((rule) => !rule.isElse);
@@ -2282,6 +2409,7 @@ export function StylePanel({
     setDraftVectorStyleMode(mode);
     setDraftVectorStyleProperty(property);
     setDraftVectorStyleClassCount(classCount);
+    setDraftVectorStyleAllCategories(false);
     setDraftVectorStyleClassificationScheme(classificationScheme);
     setDraftVectorStyleStops(stops);
     setVectorStyleError(null);
@@ -2387,14 +2515,33 @@ export function StylePanel({
             <Label htmlFor="vectorStyleClassCount">{t("style.symbology.classes")}</Label>
             <Select
               id="vectorStyleClassCount"
-              value={String(draftVectorStyleClassCount)}
-              onChange={(event) => updateDraftVectorStyleClassCount(Number(event.target.value))}
+              value={allCategoriesSelected ? "all" : String(draftVectorStyleClassCount)}
+              onChange={(event) =>
+                updateDraftVectorStyleClassCount(
+                  event.target.value === "all" ? categorizedValueCount : Number(event.target.value),
+                  event.target.value === "all",
+                )
+              }
             >
-              {vectorClassCountOptions.map((classCount) => (
-                <option key={classCount} value={classCount}>
-                  {classCount}
+              {vectorClassCountOptions
+                .filter(
+                  (classCount) => !(allCategoriesSelected && classCount === categorizedValueCount),
+                )
+                .map((classCount) => (
+                  <option key={classCount} value={classCount}>
+                    {classCount}
+                  </option>
+                ))}
+              {draftVectorStyleClassCount > 12 && !allCategoriesSelected && (
+                <option value={draftVectorStyleClassCount}>{draftVectorStyleClassCount}</option>
+              )}
+              {draftVectorStyleMode === "categorized" && categorizedValueCount > 0 && (
+                <option value="all">
+                  {t("style.symbology.allClasses", {
+                    total: categorizedValueCount,
+                  })}
                 </option>
-              ))}
+              )}
             </Select>
           </div>
           <div className="space-y-2">
@@ -3251,6 +3398,68 @@ export function StylePanel({
   );
   // --- Geometry generator (per-feature derived geometry symbology) ---
   const generatorType = styleValue(style, "geometryGenerator");
+  const generatorSizeProperty = styleValue(style, "geometryGeneratorSizeProperty");
+  /**
+   * Picking a size field seeds the value range from the data, since an
+   * unseeded 0..100 default would map a population column onto a single
+   * radius. Unlike the proportional-size picker, this one offers numeric
+   * columns only, so there is no bad pick to reject after the fact — but
+   * `numericPropertyOptions` admits a column with a single numeric value,
+   * which has no spread to derive a range from. That case falls back to the
+   * defaults rather than keeping the previous field's range, which would
+   * scale the new field against numbers that never came from it.
+   */
+  const chooseGeneratorSizeProperty = (property: string) => {
+    if (!property) {
+      setLayerStyle(layer.id, { geometryGeneratorSizeProperty: "" });
+      return;
+    }
+    const bounds = proportionalSizeBounds(layer, property);
+    setLayerStyle(layer.id, {
+      geometryGeneratorSizeProperty: property,
+      geometryGeneratorSizeMinValue:
+        bounds?.min ?? DEFAULT_LAYER_STYLE.geometryGeneratorSizeMinValue,
+      geometryGeneratorSizeMaxValue:
+        bounds?.max ?? DEFAULT_LAYER_STYLE.geometryGeneratorSizeMaxValue,
+    });
+  };
+  const generatorFieldSelect = (
+    id: string,
+    label: string,
+    value: string,
+    onSelect: (property: string) => void,
+  ) => (
+    <div className="space-y-2">
+      <Label htmlFor={id}>{label}</Label>
+      <Select
+        id={id}
+        value={value}
+        onChange={(event) => onSelect(event.target.value)}
+        disabled={numericPropertyOptions.length === 0 && value === ""}
+      >
+        {numericPropertyOptions.length === 0 && value === "" ? (
+          <option value="">{t("style.labels.noAttributes")}</option>
+        ) : (
+          <>
+            <option value="">{t("style.generator.fieldNone")}</option>
+            {numericPropertyOptions.map((property) => (
+              <option key={property} value={property}>
+                {property}
+              </option>
+            ))}
+            {/* A stored field that is not a numeric column here — a style
+                pasted from another layer, a `?style=` import, or data whose
+                schema changed — still renders as the selection. Without it
+                the browser would fall back to "None (fixed)" while the style
+                kept sizing by a field that resolves to null everywhere. */}
+            {value !== "" && !numericPropertyOptions.includes(value) ? (
+              <option value={value}>{value}</option>
+            ) : null}
+          </>
+        )}
+      </Select>
+    </div>
+  );
   const generatorControls = (
     <div className="space-y-3">
       <div className="space-y-2">
@@ -3274,17 +3483,31 @@ export function StylePanel({
       {generatorType !== "none" && (
         <>
           {generatorType === "buffer" && (
-            <NumericStyleInput
-              id="geometryGeneratorBufferDistance"
-              label={t("style.generator.bufferDistance")}
-              min={-100000}
-              max={1000000}
-              step={10}
-              value={styleValue(style, "geometryGeneratorBufferDistance")}
-              onChange={(geometryGeneratorBufferDistance) =>
-                setLayerStyle(layer.id, { geometryGeneratorBufferDistance })
-              }
-            />
+            <>
+              <NumericStyleInput
+                id="geometryGeneratorBufferDistance"
+                label={t("style.generator.bufferDistance")}
+                min={-100000}
+                max={1000000}
+                step={10}
+                value={styleValue(style, "geometryGeneratorBufferDistance")}
+                onChange={(geometryGeneratorBufferDistance) =>
+                  setLayerStyle(layer.id, { geometryGeneratorBufferDistance })
+                }
+              />
+              {generatorFieldSelect(
+                "geometryGeneratorBufferProperty",
+                t("style.generator.bufferField"),
+                styleValue(style, "geometryGeneratorBufferProperty"),
+                (geometryGeneratorBufferProperty) =>
+                  setLayerStyle(layer.id, { geometryGeneratorBufferProperty }),
+              )}
+              {styleValue(style, "geometryGeneratorBufferProperty") !== "" && (
+                <p className="text-xs text-muted-foreground">
+                  {t("style.generator.bufferFieldHint")}
+                </p>
+              )}
+            </>
           )}
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-2">
@@ -3335,24 +3558,88 @@ export function StylePanel({
             />
           </div>
           {generatorType === "centroid" && (
-            <NumericStyleInput
-              id="geometryGeneratorCircleRadius"
-              label={t("style.generator.circleRadius")}
-              min={1}
-              max={40}
-              step={1}
-              value={styleValue(style, "geometryGeneratorCircleRadius")}
-              onChange={(geometryGeneratorCircleRadius) =>
-                setLayerStyle(layer.id, { geometryGeneratorCircleRadius })
-              }
-            />
+            <>
+              {/* Stays visible with a size field chosen: it is the radius
+                  `generatorCircleRadiusValue` falls back to whenever the
+                  field's range turns out degenerate, so hiding it would leave
+                  the radius actually in use unreachable. */}
+              <NumericStyleInput
+                id="geometryGeneratorCircleRadius"
+                label={t("style.generator.circleRadius")}
+                min={1}
+                max={40}
+                step={1}
+                value={styleValue(style, "geometryGeneratorCircleRadius")}
+                onChange={(geometryGeneratorCircleRadius) =>
+                  setLayerStyle(layer.id, { geometryGeneratorCircleRadius })
+                }
+              />
+              {generatorFieldSelect(
+                "geometryGeneratorSizeProperty",
+                t("style.generator.sizeField"),
+                generatorSizeProperty,
+                chooseGeneratorSizeProperty,
+              )}
+              {generatorSizeProperty !== "" && (
+                <>
+                  <div className="grid grid-cols-2 gap-3">
+                    <NumericStyleInput
+                      id="geometryGeneratorSizeMinValue"
+                      label={t("style.symbology.minValue")}
+                      min={-1_000_000_000}
+                      max={1_000_000_000}
+                      step={1}
+                      value={styleValue(style, "geometryGeneratorSizeMinValue")}
+                      onChange={(geometryGeneratorSizeMinValue) =>
+                        setLayerStyle(layer.id, { geometryGeneratorSizeMinValue })
+                      }
+                    />
+                    <NumericStyleInput
+                      id="geometryGeneratorSizeMaxValue"
+                      label={t("style.symbology.maxValue")}
+                      min={-1_000_000_000}
+                      max={1_000_000_000}
+                      step={1}
+                      value={styleValue(style, "geometryGeneratorSizeMaxValue")}
+                      onChange={(geometryGeneratorSizeMaxValue) =>
+                        setLayerStyle(layer.id, { geometryGeneratorSizeMaxValue })
+                      }
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <NumericStyleInput
+                      id="geometryGeneratorSizeMinRadius"
+                      label={t("style.symbology.minSize")}
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={styleValue(style, "geometryGeneratorSizeMinRadius")}
+                      onChange={(geometryGeneratorSizeMinRadius) =>
+                        setLayerStyle(layer.id, { geometryGeneratorSizeMinRadius })
+                      }
+                    />
+                    <NumericStyleInput
+                      id="geometryGeneratorSizeMaxRadius"
+                      label={t("style.symbology.maxSize")}
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={styleValue(style, "geometryGeneratorSizeMaxRadius")}
+                      onChange={(geometryGeneratorSizeMaxRadius) =>
+                        setLayerStyle(layer.id, { geometryGeneratorSizeMaxRadius })
+                      }
+                    />
+                  </div>
+                </>
+              )}
+            </>
           )}
         </>
       )}
     </div>
   );
   // --- Diagram symbology (per-feature pie/bar charts, immediate writes) ---
-  // The numeric-attribute candidates (diagramNumericProperties) are memoized
+  // The numeric-attribute candidates (numericPropertyOptions) are memoized
   // above the early returns.
   const diagramType = styleValue(style, "diagramType");
   const diagramFields = styleValue(style, "diagramFields");
@@ -3361,7 +3648,7 @@ export function StylePanel({
     setLayerStyle(layer.id, { diagramFields: fields });
   const addDiagramField = () => {
     const used = new Set(diagramFields.map((field) => field.property));
-    const property = diagramNumericProperties.find((candidate) => !used.has(candidate)) ?? "";
+    const property = numericPropertyOptions.find((candidate) => !used.has(candidate)) ?? "";
     setDiagramFields([...diagramFields, { property, color: nextStopColor(diagramFields.length) }]);
   };
   const updateDiagramField = (index: number, patch: Partial<DiagramField>) =>
@@ -3376,7 +3663,7 @@ export function StylePanel({
     !!layer.geojson &&
     !hasExternalDeckLayer(layer) &&
     (!supportsPointRenderer || pointRenderer === "single") &&
-    (diagramNumericProperties.length > 0 || diagramFields.length > 0);
+    (numericPropertyOptions.length > 0 || diagramFields.length > 0);
 
   const diagramControls = (
     <div className="space-y-3">
@@ -3393,10 +3680,10 @@ export function StylePanel({
             if (
               nextType !== "none" &&
               diagramFields.length === 0 &&
-              diagramNumericProperties.length > 0
+              numericPropertyOptions.length > 0
             ) {
               setDiagramFields(
-                diagramNumericProperties.slice(0, 2).map((property, index) => ({
+                numericPropertyOptions.slice(0, 2).map((property, index) => ({
                   property,
                   color: nextStopColor(index),
                 })),
@@ -3459,13 +3746,12 @@ export function StylePanel({
                       }
                     >
                       <option value="">{t("style.symbology.chooseField")}</option>
-                      {diagramNumericProperties.map((property) => (
+                      {numericPropertyOptions.map((property) => (
                         <option key={property} value={property}>
                           {property}
                         </option>
                       ))}
-                      {field.property !== "" &&
-                      !diagramNumericProperties.includes(field.property) ? (
+                      {field.property !== "" && !numericPropertyOptions.includes(field.property) ? (
                         <option value={field.property}>{field.property}</option>
                       ) : null}
                     </Select>
@@ -3514,13 +3800,13 @@ export function StylePanel({
                 }
               >
                 <option value="">{t("style.symbology.chooseField")}</option>
-                {diagramNumericProperties.map((property) => (
+                {numericPropertyOptions.map((property) => (
                   <option key={property} value={property}>
                     {property}
                   </option>
                 ))}
                 {styleValue(style, "diagramSizeProperty") !== "" &&
-                !diagramNumericProperties.includes(styleValue(style, "diagramSizeProperty")) ? (
+                !numericPropertyOptions.includes(styleValue(style, "diagramSizeProperty")) ? (
                   <option value={styleValue(style, "diagramSizeProperty")}>
                     {styleValue(style, "diagramSizeProperty")}
                   </option>
@@ -4456,6 +4742,13 @@ export function StylePanel({
             {layer.metadata.sourceKind === TIME_SLIDER_SOURCE_KIND && (
               <TimeSliderSymbologySection layer={layer} />
             )}
+            {/* The same section the NetCDF branch renders below: a multiband COG
+                identified with the pixel inspector samples into the same store
+                (see useCogSpectralIdentify), so its spectra need a home on the
+                branch a raster layer actually lands on. The section renders null
+                until this layer has a sampled pixel, so it costs nothing for the
+                single-band and tile rasters that also come through here. */}
+            <NetcdfProfilePanel layerId={layer.id} />
             <Separator />
             <Button
               type="button"
@@ -4489,6 +4782,14 @@ export function StylePanel({
   }
 
   if (!hasVectorPaintControls) {
+    // The section renders nothing without retained grids, so ask here too, or
+    // the panel would suppress the fallback message and show an empty body.
+    // The layer state rather than `getNetcdfImageSource`, which is null for an
+    // RGB composite: that one has no colormap to re-apply, but it does have a
+    // band summary to show and pixels to sample.
+    const hasNetcdfSymbology =
+      layer.metadata.sourceKind === NETCDF_IMAGE_SOURCE_KIND &&
+      getNetcdfLayerState(layer.id) !== null;
     return (
       <aside aria-label={t("style.panelLabel")} className={STYLE_PANEL_ASIDE_CLASS}>
         {resizeHandle}
@@ -4507,8 +4808,22 @@ export function StylePanel({
             <PanelRightClose className="h-4 w-4" />
           </Button>
         </div>
-        <div className="space-y-4 p-3">{beforeIdControl}</div>
-        <p className="p-4 text-xs text-muted-foreground">{t("style.noControls")}</p>
+        <ScrollArea className="flex-1">
+          <div className="space-y-4 p-3 pe-5">
+            {beforeIdControl}
+            {/* A NetCDF grid baked to pixels has no MapLibre paint properties,
+                so it lands in this branch; its colormap/limits are re-applied
+                by re-baking the image rather than by a style property. The
+                grids are dropped on a project reload, so the generic message
+                still has to appear for a layer restored from one. */}
+            {hasNetcdfSymbology ? (
+              <NetcdfSymbologySection layer={layer} />
+            ) : (
+              <p className="text-xs text-muted-foreground">{t("style.noControls")}</p>
+            )}
+            {hasNetcdfSymbology && <NetcdfProfilePanel layerId={layer.id} />}
+          </div>
+        </ScrollArea>
         <Separator />
         <p className="p-2 text-[10px] text-muted-foreground">
           {t("style.selectedLayerType", { type: layer.type })}
@@ -4700,6 +5015,16 @@ export function StylePanel({
             <>
               <Separator />
               <AttributeFormSection key={`af-${layer.id}`} layer={layer} />
+            </>
+          ) : null}
+          {/* Editor tracking stamps the features as they are created and edited,
+              so it needs the layer's features in the store as well. Keyed like
+              the sections above so a half-typed column name never carries over
+              to the next layer. */}
+          {layer.geojson ? (
+            <>
+              <Separator />
+              <EditorTrackingSection key={`et-${layer.id}`} layer={layer} />
             </>
           ) : null}
         </div>

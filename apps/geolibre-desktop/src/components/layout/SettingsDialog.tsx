@@ -11,7 +11,6 @@ import {
   type ProjectPreferences,
   type RuntimeEnvironmentVariable,
 } from "@geolibre/core";
-import { closeRightPanel, collapseRightPanel, openRightPanel } from "@geolibre/plugins";
 import {
   Button,
   Dialog,
@@ -43,6 +42,7 @@ import {
   Check,
   Crosshair,
   DownloadCloud,
+  FolderOpen,
   ExternalLink,
   Eye,
   EyeOff,
@@ -52,6 +52,7 @@ import {
   Locate,
   MapPinned,
   LayoutPanelTop,
+  MessageSquare,
   Moon,
   Palette,
   PanelLeft,
@@ -81,14 +82,21 @@ import {
   type ExperienceLevel,
   type UiProfileSettings,
   type UpdateSettings,
+  type StartupSettings,
 } from "../../hooks/useDesktopSettings";
 import { useLanguage } from "../../hooks/useLanguage";
 import { BROWSER_PANEL_ID } from "../../hooks/useRegisterBrowserPanel";
+import { COMMENTS_PANEL_ID } from "../../hooks/useRegisterCommentsPanel";
 import { useRightPanelState } from "../../hooks/useRightPanels";
 import type { ThemeMode } from "../../hooks/useThemeMode";
 import { isTauri } from "../../lib/is-tauri";
+import { applyRightPanelVisibility } from "../../lib/persisted-right-panel";
+import { COORDINATE_FORMATS, normalizeCoordinateFormat } from "../../lib/coordinate-format";
 import { THEME_SCHEMES, normalizeHexColor, type ThemeScheme } from "../../lib/theme-schemes";
+import { IS_MAS_BUILD } from "../../lib/build-flags";
+import { resolveShareHost, shareHostLabel } from "../../lib/share-geolibre";
 import { IS_STORE_BUILD, type UpdateNotificationLevel } from "../../lib/updates";
+import { ensureStartupProjectSnapshot, openProjectFile } from "../../lib/tauri-io";
 import {
   DATA_SOURCE_CATALOG,
   DATA_SOURCE_SECTION_LABEL_KEYS,
@@ -126,7 +134,8 @@ export type SettingsSection =
   | "geocoding"
   | "ai"
   | "environment"
-  | "updates";
+  | "updates"
+  | "startup";
 
 /** A field a deep-link can ask Settings to focus once the section renders. */
 export type SettingsFocusTarget = "shareToken" | "accentColor";
@@ -201,6 +210,7 @@ const SECTION_ITEMS: Array<{
     labelKey: "settings.section.updates",
     icon: DownloadCloud,
   },
+  { id: "startup", labelKey: "settings.section.startup", icon: FolderOpen },
 ];
 
 // The menu-item id that gates each Settings section, mirroring the dropdown.
@@ -235,6 +245,7 @@ interface DraftDesktopSettings {
   defaultAiProfileId: string | null;
   uiProfile: UiProfileSettings;
   updates: UpdateSettings;
+  startup: StartupSettings;
 }
 
 function createDraftId(): string {
@@ -275,6 +286,7 @@ function cloneDesktopSettings(settings: DesktopSettings): DraftDesktopSettings {
       hiddenMenuItems: [...settings.uiProfile.hiddenMenuItems],
     },
     updates: { ...settings.updates },
+    startup: { ...settings.startup },
   };
 }
 
@@ -375,6 +387,25 @@ export function SettingsDialog({
   onToggleThemeMode,
 }: SettingsDialogProps) {
   const { t } = useTranslation();
+  // The share host's settings page, where the API token below is created.
+  // Derived from the resolved host so a self-hosted deployment links to its own
+  // page; null when the deployment configured no share host, in which case the
+  // description renders without a link rather than pointing at a stranger's site.
+  const shareHostState = resolveShareHost();
+  const shareBaseUrl = shareHostState.baseUrl;
+  const shareHost = shareHostLabel();
+  const shareSettingsUrl = shareBaseUrl ? `${shareBaseUrl}/settings` : null;
+  // No usable host (sharing turned off, or a configured address that was
+  // rejected) means the token field is dead: it would authenticate against a
+  // server this deployment never talks to. Say so instead of rendering guidance
+  // that names the public hosted service — the whole point of the opt-out. The
+  // two unusable states get different copy: "not configured" would send an
+  // operator who typo'd the variable looking for one they never set.
+  const shareTokenUsable = shareBaseUrl != null;
+  const shareTokenUnavailableMessage =
+    shareHostState.status === "invalid"
+      ? t("settings.env.tokenHostInvalid")
+      : t("settings.env.tokenUnavailable");
   const { language, options: languageOptions, setLanguage } = useLanguage();
   const preferences = useAppStore((s) => s.preferences);
   const setPreferences = useAppStore((s) => s.setPreferences);
@@ -386,21 +417,17 @@ export function SettingsDialog({
   const showSettingsItem = (id: string) => isMenuItemVisible(desktopSettings.uiProfile, id);
   const [open, setOpen] = useState(false);
   const [section, setSection] = useState<SettingsSection>("map");
-  // The Browser is a dockable right panel (open/close via the registry), not a
-  // persisted layout preference, so its Layout toggle acts on the live registry
-  // state directly rather than through the draft settings.
-  const browserPanelOpen = useRightPanelState().activeId === BROWSER_PANEL_ID;
-  // Show it collapsed on the shared Layers rail, matching its default state, so
-  // re-enabling from Settings doesn't jump to an expanded panel that buries the
-  // Layers panel.
-  const toggleBrowserPanel = (show: boolean) => {
-    if (show) {
-      openRightPanel(BROWSER_PANEL_ID);
-      collapseRightPanel(BROWSER_PANEL_ID);
-    } else {
-      closeRightPanel(BROWSER_PANEL_ID);
-    }
-  };
+  // Browser and Comments are dockable right panels: the registry owns whether
+  // they are on screen and `registerPersistedRightPanel` mirrors that into
+  // `layout.browserPanelVisible` / `layout.commentsPanelVisible`, so the toggle
+  // no longer resets on every launch (#1935). Because the mirror is the single
+  // writer, moving the panel is all these controls have to do: the setting
+  // follows, so the two can never disagree about what the checkbox should say.
+  const rightPanelState = useRightPanelState();
+  const browserPanelOpen = rightPanelState.visibleIds.includes(BROWSER_PANEL_ID);
+  const commentsPanelOpen = rightPanelState.visibleIds.includes(COMMENTS_PANEL_ID);
+  const toggleBrowserPanel = (show: boolean) => applyRightPanelVisibility(BROWSER_PANEL_ID, show);
+  const toggleCommentsPanel = (show: boolean) => applyRightPanelVisibility(COMMENTS_PANEL_ID, show);
   // A field a deep-link asked us to focus once its section renders; cleared
   // after the focus lands so a later open without a focus request stays put.
   const [pendingFocus, setPendingFocus] = useState<SettingsFocusTarget | null>(null);
@@ -943,6 +970,29 @@ export function SettingsDialog({
     updateDraftUpdateSettings(DEFAULT_UPDATE_SETTINGS);
   };
 
+  const updateDraftStartupSettings = (patch: Partial<StartupSettings>) => {
+    setDraftDesktopSettings((current) => ({
+      ...current,
+      startup: { ...current.startup, ...patch },
+    }));
+    setError(null);
+  };
+
+  const chooseStartupProject = async () => {
+    try {
+      const result = await openProjectFile();
+      if (!result) return;
+      updateDraftStartupSettings({
+        mode: "specific",
+        projectPath: result.path,
+        projectName: result.project.name,
+      });
+    } catch (error) {
+      console.error("Could not select a startup project.", error);
+      setError(t("settings.startup.selectError"));
+    }
+  };
+
   // Live updates from the Settings dropdown's Interface submenu (not the draft,
   // which only the dialog commits on Save). Reads the latest state so rapid
   // toggles do not clobber each other.
@@ -1136,7 +1186,21 @@ export function SettingsDialog({
       defaultAiProfileId: draftDesktopSettings.defaultAiProfileId,
       uiProfile: committedUiProfile,
       updates: draftDesktopSettings.updates,
+      startup: draftDesktopSettings.startup,
     });
+    // On Android the project behind the preference just saved is reachable only
+    // until this process ends, so keep a copy the next launch can open
+    // (GeoLibre#1948). A no-op on every other platform.
+    void ensureStartupProjectSnapshot(
+      draftDesktopSettings.startup,
+      useAppStore.getState().recentProjects,
+    );
+    // The dockable panels are the one layout row nothing renders from the store:
+    // the registry owns what is on screen, so move it to match what was just
+    // saved (a no-op for a panel already there, so an untouched Save cannot
+    // collapse one the user had expanded).
+    applyRightPanelVisibility(BROWSER_PANEL_ID, draftDesktopSettings.layout.browserPanelVisible);
+    applyRightPanelVisibility(COMMENTS_PANEL_ID, draftDesktopSettings.layout.commentsPanelVisible);
     setOpen(false);
   };
 
@@ -1262,6 +1326,13 @@ export function SettingsDialog({
                 onSelect={(event: Event) => event.preventDefault()}
               >
                 {t("settings.layout.showBrowserPanel")}
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem
+                checked={commentsPanelOpen}
+                onCheckedChange={(checked: boolean) => toggleCommentsPanel(checked === true)}
+                onSelect={(event: Event) => event.preventDefault()}
+              >
+                {t("settings.layout.showCommentsPanel")}
               </DropdownMenuCheckboxItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem
@@ -1432,7 +1503,22 @@ export function SettingsDialog({
               {t("settings.menu.updates")}
             </DropdownMenuItem>
           )}
-          {showSettingsItem("settings.managePlugins") && (
+          {isSectionVisible("startup") && (
+            <DropdownMenuItem
+              onSelect={() => {
+                setSection("startup");
+                setOpen(true);
+              }}
+            >
+              <FolderOpen className="me-2 h-3.5 w-3.5" />
+              {t("settings.menu.startupSettings")}
+            </DropdownMenuItem>
+          )}
+          {/* The Mac App Store build has no plugin marketplace (external
+              plugin installs are not allowed there), so its entry point is
+              dropped; composed with the profile gate like the Store build's
+              updates check. */}
+          {!IS_MAS_BUILD && showSettingsItem("settings.managePlugins") && (
             <DropdownMenuItem onSelect={() => onOpenManagePlugins()}>
               <Puzzle className="me-2 h-3.5 w-3.5" />
               {t("settings.menu.managePlugins")}
@@ -1455,11 +1541,11 @@ export function SettingsDialog({
             <DialogTitle>{t("settings.title")}</DialogTitle>
             <DialogDescription>{t("settings.description")}</DialogDescription>
           </DialogHeader>
-          <div className="grid min-h-0 grid-cols-1 md:grid-cols-[12rem_1fr]">
-            <nav className="flex gap-1 border-b p-3 md:flex-col md:border-b-0 md:border-e">
+          <div className="grid min-h-0 min-w-0 grid-cols-1 md:grid-cols-[12rem_1fr]">
+            <nav className="flex min-w-0 gap-1 overflow-x-auto border-b p-3 md:flex-col md:overflow-x-visible md:border-b-0 md:border-e">
               {SECTION_ITEMS.filter((item) => isSectionVisible(item.id)).map(renderSectionButton)}
             </nav>
-            <div className="min-h-0 overflow-y-auto p-6">
+            <div className="min-h-0 min-w-0 overflow-y-auto p-6">
               {effectiveSection === "map" ? (
                 <div className="space-y-5">
                   <div className="flex items-center justify-between gap-3">
@@ -1642,6 +1728,27 @@ export function SettingsDialog({
                       {t("settings.map.scaleUnitHint")}
                     </p>
                   </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="settings-coordinate-format">
+                      {t("settings.map.coordinateFormat")}
+                    </Label>
+                    <Select
+                      id="settings-coordinate-format"
+                      value={normalizeCoordinateFormat(draftPreferences.map.coordinateFormat)}
+                      onChange={(event) =>
+                        updateMapPreferences({ coordinateFormat: event.target.value })
+                      }
+                    >
+                      {COORDINATE_FORMATS.map((format) => (
+                        <option key={format} value={format}>
+                          {t(`statusBar.coordinateFormat.${format}`)}
+                        </option>
+                      ))}
+                    </Select>
+                    <p className="text-xs text-muted-foreground">
+                      {t("settings.map.coordinateFormatHint")}
+                    </p>
+                  </div>
                 </div>
               ) : null}
               {effectiveSection === "layout" ? (
@@ -1727,11 +1834,29 @@ export function SettingsDialog({
                       <input
                         className="h-4 w-4"
                         type="checkbox"
-                        checked={browserPanelOpen}
-                        onChange={(event) => toggleBrowserPanel(event.target.checked)}
+                        checked={draftDesktopSettings.layout.browserPanelVisible}
+                        onChange={(event) =>
+                          updateDraftLayoutSettings({
+                            browserPanelVisible: event.target.checked,
+                          })
+                        }
                       />
                       <FolderTree className="h-4 w-4 text-muted-foreground" />
                       <span>{t("settings.layout.showBrowserPanel")}</span>
+                    </label>
+                    <label className="flex items-center gap-3 rounded-md border p-3 text-sm">
+                      <input
+                        className="h-4 w-4"
+                        type="checkbox"
+                        checked={draftDesktopSettings.layout.commentsPanelVisible}
+                        onChange={(event) =>
+                          updateDraftLayoutSettings({
+                            commentsPanelVisible: event.target.checked,
+                          })
+                        }
+                      />
+                      <MessageSquare className="h-4 w-4 text-muted-foreground" />
+                      <span>{t("settings.layout.showCommentsPanel")}</span>
                     </label>
                   </div>
                   {showsAdvancedNotices(desktopSettings.uiProfile) ? (
@@ -2239,33 +2364,44 @@ export function SettingsDialog({
                 <div className="space-y-5">
                   <div className="space-y-2">
                     <h3 className="text-sm font-semibold">{t("settings.env.tokenTitle")}</h3>
-                    <p className="text-xs text-muted-foreground">
-                      <Trans
-                        i18nKey="settings.env.tokenDescription"
-                        components={{
-                          tokenLink: (
-                            <a
-                              className="underline"
-                              href="https://share.geolibre.app/settings"
-                              target="_blank"
-                              rel="noreferrer noopener"
-                            />
-                          ),
-                        }}
-                      />
-                    </p>
-                    <Input
-                      ref={shareTokenInputRef}
-                      aria-label={t("settings.env.tokenTitle")}
-                      type="password"
-                      autoComplete="new-password"
-                      placeholder={t("settings.env.tokenPlaceholder")}
-                      value={draftDesktopSettings.shareToken}
-                      onChange={(event) => updateShareToken(event.target.value)}
-                    />
-                    <p className="text-xs text-muted-foreground">
-                      {t("settings.env.tokenStorageNote")}
-                    </p>
+                    {shareTokenUsable ? (
+                      <>
+                        <p className="text-xs text-muted-foreground">
+                          <Trans
+                            i18nKey="settings.env.tokenDescription"
+                            values={{ shareHost }}
+                            components={{
+                              // Non-null here: this branch requires shareBaseUrl,
+                              // which is what shareSettingsUrl is derived from.
+                              tokenLink: (
+                                <a
+                                  className="underline"
+                                  href={shareSettingsUrl ?? undefined}
+                                  target="_blank"
+                                  rel="noreferrer noopener"
+                                />
+                              ),
+                            }}
+                          />
+                        </p>
+                        <Input
+                          ref={shareTokenInputRef}
+                          aria-label={t("settings.env.tokenTitle")}
+                          type="password"
+                          autoComplete="new-password"
+                          placeholder={t("settings.env.tokenPlaceholder")}
+                          value={draftDesktopSettings.shareToken}
+                          onChange={(event) => updateShareToken(event.target.value)}
+                        />
+                        <p className="text-xs text-muted-foreground">
+                          {t("settings.env.tokenStorageNote", { shareHost })}
+                        </p>
+                      </>
+                    ) : (
+                      <p className="text-xs text-muted-foreground">
+                        {shareTokenUnavailableMessage}
+                      </p>
+                    )}
                   </div>
                   <div className="space-y-2 border-t pt-5">
                     <h3 className="text-sm font-semibold">{t("settings.env.cesiumTokenTitle")}</h3>
@@ -2406,6 +2542,80 @@ export function SettingsDialog({
                       })}
                     </div>
                   )}
+                </div>
+              ) : null}
+              {effectiveSection === "startup" ? (
+                <div className="space-y-5">
+                  <div>
+                    <h3 className="text-sm font-semibold">{t("settings.startup.title")}</h3>
+                    <p className="text-xs text-muted-foreground">
+                      {t("settings.startup.description")}
+                    </p>
+                  </div>
+                  <div className={isTauri() ? "space-y-2" : "hidden"}>
+                    {(["default", "last"] as const).map((mode) => (
+                      <label
+                        key={mode}
+                        className="flex items-start gap-3 rounded-md border p-3 text-sm"
+                      >
+                        <input
+                          className="mt-0.5 h-4 w-4"
+                          type="radio"
+                          name="startup-project-mode"
+                          checked={draftDesktopSettings.startup.mode === mode}
+                          onChange={() => updateDraftStartupSettings({ mode })}
+                        />
+                        <span className="space-y-1">
+                          <span className="block">{t(`settings.startup.mode.${mode}`)}</span>
+                          <span className="block text-xs text-muted-foreground">
+                            {t(`settings.startup.modeHint.${mode}`)}
+                          </span>
+                        </span>
+                      </label>
+                    ))}
+                    <label className="flex items-start gap-3 rounded-md border p-3 text-sm">
+                      <input
+                        className="mt-0.5 h-4 w-4"
+                        type="radio"
+                        name="startup-project-mode"
+                        checked={draftDesktopSettings.startup.mode === "specific"}
+                        disabled={!draftDesktopSettings.startup.projectPath}
+                        onChange={() => updateDraftStartupSettings({ mode: "specific" })}
+                      />
+                      <span className="min-w-0 flex-1 space-y-1">
+                        <span className="block">{t("settings.startup.mode.specific")}</span>
+                        <span className="block truncate text-xs text-muted-foreground">
+                          {draftDesktopSettings.startup.projectName ??
+                            t("settings.startup.noProjectSelected")}
+                        </span>
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void chooseStartupProject()}
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        {t("settings.startup.chooseProject")}
+                      </Button>
+                    </label>
+                  </div>
+                  <label className="flex items-start gap-3 rounded-md border p-3 text-sm">
+                    <input
+                      className="mt-0.5 h-4 w-4"
+                      type="checkbox"
+                      checked={draftDesktopSettings.startup.globeByDefault}
+                      onChange={(event) =>
+                        updateDraftStartupSettings({ globeByDefault: event.target.checked })
+                      }
+                    />
+                    <span className="space-y-1">
+                      <span className="block">{t("settings.startup.globeByDefault")}</span>
+                      <span className="block text-xs text-muted-foreground">
+                        {t("settings.startup.globeByDefaultHint")}
+                      </span>
+                    </span>
+                  </label>
                 </div>
               ) : null}
               {effectiveSection === "updates" ? (

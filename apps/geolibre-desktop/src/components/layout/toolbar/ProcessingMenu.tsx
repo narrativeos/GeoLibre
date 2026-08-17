@@ -1,4 +1,5 @@
 import { type NetworkToolKind, useAppStore } from "@geolibre/core";
+import { isEarthEngineAvailable } from "@geolibre/plugins";
 import {
   Button,
   DropdownMenu,
@@ -17,9 +18,18 @@ import { useTranslation } from "react-i18next";
 import type { ToolbarPanel } from "../../../hooks/useToolbarPanels";
 import { isMobile } from "../../../lib/is-mobile";
 import { useDesktopSettingsStore } from "../../../hooks/useDesktopSettings";
+import { masHidesMenuItem } from "../../../lib/mas-build";
 import { isMenuItemVisible } from "../../../lib/ui-profile";
 import { WHITEBOX_MENU_CATALOG } from "../../../lib/whitebox-menu-catalog";
 import type { ToolbarChrome } from "./constants";
+
+// Earth Engine sign-in needs the Rust loopback OAuth listener, which the Apple
+// App Store builds (Mac App Store and iOS) compile out so the app claims no
+// `com.apple.security.network.server` entitlement — App Review rejected it
+// otherwise. Module scope, like IS_MAS_BUILD: the build flag and user agent it
+// reads are fixed for the session, so there is nothing to recompute per render.
+// TopToolbar's command-palette gate reads the same constant.
+export const EARTH_ENGINE_AVAILABLE = isEarthEngineAvailable();
 
 interface ProcessingMenuProps {
   chrome: ToolbarChrome;
@@ -63,11 +73,15 @@ export function ProcessingMenu({
   // agent is stable for the session, so evaluate once.
   const mobile = useMemo(() => isMobile(), []);
   const uiProfile = useDesktopSettingsStore((s) => s.desktopSettings.uiProfile);
-  const show = (id: string) => isMenuItemVisible(uiProfile, id);
+  // The Mac App Store build hides sidecar-only items with no client fallback
+  // (AI Segmentation); composed with the profile gate like HelpMenu's
+  // IS_STORE_BUILD check.
+  const show = (id: string) => !masHidesMenuItem(id) && isMenuItemVisible(uiProfile, id);
   // The Whitebox toolbox (and its WASI/GeoLibre tool catalog) runs entirely in
   // the browser via WebAssembly, so unlike the sidecar-backed tools it stays
   // available on mobile.
   const showWhitebox = show("processing.whitebox");
+  const showEarthEngine = EARTH_ENGINE_AVAILABLE && show("processing.earthEngine");
 
   // Open the Whitebox toolbox dialog preselected to a specific tool, used by the
   // per-category submenus below. Two store writes: queue the tool, then open.
@@ -100,7 +114,7 @@ export function ProcessingMenu({
     show("processing.notebook") ||
     show("processing.dashboard") ||
     show("processing.planetaryComputer") ||
-    show("processing.earthEngine");
+    showEarthEngine;
 
   return (
     <DropdownMenu>
@@ -126,9 +140,16 @@ export function ProcessingMenu({
             <DropdownMenuSeparator />
           </>
         )}
+        {/* Heads the toolbox block below: the nine category submenus render as
+            bare siblings of the GeoLibre Toolbox submenu, so "Conversion"
+            (Whitebox) and "GeoLibre Toolbox → Conversion" (app dialog)
+            otherwise look like peers (GeoLibre#1904). Names the toolbox rather
+            than repeating the bare product name, and says what clicking it
+            does; pairs with the GeoLibre Toolbox trigger below. Reuses the
+            dialog's own heading string, already translated in every locale. */}
         {showWhitebox && (
           <DropdownMenuItem onSelect={() => setProcessingOpen(true)}>
-            {t("toolbar.item.whitebox")}
+            {t("processing.whitebox.toolbox")}
           </DropdownMenuItem>
         )}
         {/* Whitebox tools grouped by category/subcategory. Each leaf opens the
@@ -164,12 +185,17 @@ export function ProcessingMenu({
               </DropdownMenuSubContent>
             </DropdownMenuSub>
           ))}
+        {/* Divide the toolbox block from GeoLibre's own tools, so the two
+            sections read as separate owners rather than one flat list. */}
+        {showWhitebox && showGeolibre && <DropdownMenuSeparator />}
         {/* GeoLibre's own tools (Turf vector, rasterio raster, format
             conversion, routing, spatial statistics) plus geocoding, batch &
-            models, and AI segmentation. Grouped under a single "GeoLibre"
-            submenu so their category names don't collide with the Whitebox
-            category submenus above. Each child keeps its own visibility gate;
-            the parent shows when any child does. */}
+            models, and AI segmentation. Grouped under a single "GeoLibre
+            Toolbox" submenu so their category names don't collide with the
+            Whitebox category submenus above, and so the label names a toolbox
+            the way its "Whitebox Toolbox" sibling does instead of standing as
+            the bare product name (GeoLibre#1904). Each child keeps its own
+            visibility gate; the parent shows when any child does. */}
         {showGeolibre && (
           <DropdownMenuSub>
             <DropdownMenuSubTrigger>{t("toolbar.item.geolibre")}</DropdownMenuSubTrigger>
@@ -292,16 +318,6 @@ export function ProcessingMenu({
                     </DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => setVectorToolOpen("random-extract")}>
                       {t("toolbar.vectorTool.randomExtract")}
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuLabel className="text-xs text-muted-foreground">
-                      {t("toolbar.item.subGroupH3")}
-                    </DropdownMenuLabel>
-                    <DropdownMenuItem onSelect={() => setVectorToolOpen("h3-grid")}>
-                      {t("toolbar.vectorTool.h3Grid")}
-                    </DropdownMenuItem>
-                    <DropdownMenuItem onSelect={() => setVectorToolOpen("h3-bin-points")}>
-                      {t("toolbar.vectorTool.h3BinPoints")}
                     </DropdownMenuItem>
                     <DropdownMenuSeparator />
                     <DropdownMenuLabel className="text-xs text-muted-foreground">
@@ -460,6 +476,22 @@ export function ProcessingMenu({
                   </DropdownMenuSubContent>
                 </DropdownMenuSub>
               )}
+              {show("processing.vector") && (
+                <DropdownMenuSub>
+                  <DropdownMenuSubTrigger>{t("toolbar.item.dggs")}</DropdownMenuSubTrigger>
+                  <DropdownMenuSubContent>
+                    <DropdownMenuItem onSelect={() => setVectorToolOpen("dggs-grid")}>
+                      {t("toolbar.vectorTool.dggsGenerator")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setVectorToolOpen("dggs-bin")}>
+                      {t("toolbar.vectorTool.dggsBinning")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setVectorToolOpen("dggs-compact")}>
+                      {t("toolbar.vectorTool.dggsCompact")}
+                    </DropdownMenuItem>
+                  </DropdownMenuSubContent>
+                </DropdownMenuSub>
+              )}
               {showGeolibreTools && showGeolibreActions && <DropdownMenuSeparator />}
               {show("processing.geocode") && (
                 <DropdownMenuItem onSelect={() => setGeocodeOpen(true)}>
@@ -526,7 +558,7 @@ export function ProcessingMenu({
             {t("toolbar.command.planetaryComputer")}
           </DropdownMenuItem>
         )}
-        {show("processing.earthEngine") && (
+        {showEarthEngine && (
           <DropdownMenuItem onSelect={earthEnginePanel.toggle}>
             {t("toolbar.command.earthEngine")}
             {earthEnginePanel.visible ? " ✓" : ""}

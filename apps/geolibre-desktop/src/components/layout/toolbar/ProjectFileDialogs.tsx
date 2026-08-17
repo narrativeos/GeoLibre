@@ -9,10 +9,16 @@ import {
   Input,
   Label,
 } from "@geolibre/ui";
-import { useRef } from "react";
+import { useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import type { ProjectFileActions } from "../../../hooks/useProjectFileActions";
+import {
+  LARGE_EMBED_WARNING_BYTES,
+  type ProjectFileActions,
+} from "../../../hooks/useProjectFileActions";
+import type { ArcgisProjectImportWarning } from "../../../lib/arcgis-project-import";
+import type { QgisProjectImportWarning } from "../../../lib/qgis-project-import";
 import { SaveTemplateDialog } from "../SaveTemplateDialog";
+import { ImportWarningList } from "./ImportWarningList";
 
 interface ProjectFileDialogsProps {
   projectFiles: ProjectFileActions;
@@ -31,6 +37,22 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
     lastSaveNamePrompt.current = projectFiles.saveNamePrompt;
   }
   const saveNameLabels = projectFiles.saveNamePrompt ?? lastSaveNamePrompt.current;
+
+  // Stable identities so the warning lists regroup only when the warnings change.
+  const describeArcgisWarning = useCallback(
+    (warning: ArcgisProjectImportWarning) =>
+      t(`toolbar.item.arcgisImportReason.${warning.reason}`, {
+        layerType: warning.layerType || t("toolbar.item.arcgisUnknownLayerType"),
+      }),
+    [t],
+  );
+  const describeQgisWarning = useCallback(
+    (warning: QgisProjectImportWarning) =>
+      t(`toolbar.item.qgisImportReason.${warning.reason}`, {
+        provider: warning.provider || t("toolbar.item.qgisUnknownProvider"),
+      }),
+    [t],
+  );
 
   return (
     <>
@@ -77,6 +99,32 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
         </DialogContent>
       </Dialog>
       <Dialog
+        open={projectFiles.arcgisImportWarnings !== null}
+        onOpenChange={(open: boolean) => {
+          if (!open) projectFiles.setArcgisImportWarnings(null);
+        }}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t("toolbar.item.arcgisImportComplete")}</DialogTitle>
+            <DialogDescription>
+              {t("toolbar.item.arcgisImportWarnings", {
+                count: projectFiles.arcgisImportWarnings?.length ?? 0,
+              })}
+            </DialogDescription>
+          </DialogHeader>
+          <ImportWarningList
+            warnings={projectFiles.arcgisImportWarnings ?? []}
+            describe={describeArcgisWarning}
+          />
+          <div className="flex justify-end">
+            <Button onClick={() => projectFiles.setArcgisImportWarnings(null)}>
+              {t("common.ok")}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+      <Dialog
         open={projectFiles.actionError !== null}
         onOpenChange={(open: boolean) => {
           if (!open) projectFiles.setActionError(null);
@@ -90,6 +138,32 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
           <div className="flex justify-end">
             <Button onClick={() => projectFiles.setActionError(null)}>
               {t("toolbar.item.dismiss")}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={projectFiles.qgisImportWarnings !== null}
+        onOpenChange={(open: boolean) => {
+          if (!open) projectFiles.setQgisImportWarnings(null);
+        }}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t("toolbar.item.qgisImportComplete")}</DialogTitle>
+            <DialogDescription>
+              {t("toolbar.item.qgisImportWarnings", {
+                count: projectFiles.qgisImportWarnings?.length ?? 0,
+              })}
+            </DialogDescription>
+          </DialogHeader>
+          <ImportWarningList
+            warnings={projectFiles.qgisImportWarnings ?? []}
+            describe={describeQgisWarning}
+          />
+          <div className="flex justify-end">
+            <Button onClick={() => projectFiles.setQgisImportWarnings(null)}>
+              {t("common.ok")}
             </Button>
           </div>
         </DialogContent>
@@ -132,9 +206,9 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
         </DialogContent>
       </Dialog>
       <Dialog
-        open={projectFiles.envStripPrompt !== null}
+        open={projectFiles.credentialStripPrompt !== null}
         onOpenChange={(open: boolean) => {
-          if (!open) projectFiles.resolveEnvStripPrompt("cancel");
+          if (!open) projectFiles.resolveCredentialStripPrompt("cancel");
         }}
       >
         <DialogContent className="max-w-lg">
@@ -142,18 +216,24 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
             <DialogTitle>{t("settings.env.stripPromptTitle")}</DialogTitle>
             <DialogDescription>
               {t("settings.env.stripPromptDesc", {
-                count: projectFiles.envStripPrompt?.count ?? 0,
+                count: projectFiles.credentialStripPrompt?.count ?? 0,
               })}
             </DialogDescription>
           </DialogHeader>
           <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => projectFiles.resolveEnvStripPrompt("cancel")}>
+            <Button
+              variant="outline"
+              onClick={() => projectFiles.resolveCredentialStripPrompt("cancel")}
+            >
               {t("common.cancel")}
             </Button>
-            <Button variant="outline" onClick={() => projectFiles.resolveEnvStripPrompt("keep")}>
+            <Button
+              variant="outline"
+              onClick={() => projectFiles.resolveCredentialStripPrompt("keep")}
+            >
               {t("settings.env.keepButton")}
             </Button>
-            <Button onClick={() => projectFiles.resolveEnvStripPrompt("strip")}>
+            <Button onClick={() => projectFiles.resolveCredentialStripPrompt("strip")}>
               {t("settings.env.stripButton")}
             </Button>
           </div>
@@ -180,6 +260,16 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
               )}
             </DialogDescription>
           </DialogHeader>
+          {(projectFiles.embedVectorDataPrompt?.bytes ?? 0) >= LARGE_EMBED_WARNING_BYTES ? (
+            <p
+              role="alert"
+              className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-700 dark:text-amber-300"
+            >
+              {t("toolbar.item.embedVectorLargeWarning", {
+                size: formatByteSize(projectFiles.embedVectorDataPrompt?.bytes ?? 0),
+              })}
+            </p>
+          ) : null}
           <div className="flex justify-end gap-2">
             <Button
               variant="outline"
