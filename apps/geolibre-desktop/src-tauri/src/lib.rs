@@ -285,6 +285,14 @@ fn parse_launch_project_path() -> Option<String> {
     })
 }
 
+/// Check if there is a launch project path without consuming it.
+/// This lets `useStartupProject` skip its startup-restore logic when a CLI
+/// argument is present, avoiding a race condition with `useLaunchProject`.
+#[tauri::command]
+fn has_launch_project_path(state: tauri::State<'_, LaunchProjectPath>) -> bool {
+    state.inner.lock().unwrap().is_some()
+}
+
 #[tauri::command]
 fn get_launch_project_path(state: tauri::State<'_, LaunchProjectPath>) -> Option<String> {
     // Take the value so a second call returns `None` (prevents re-loading on
@@ -357,6 +365,7 @@ pub fn run() {
     builder
         .invoke_handler(tauri::generate_handler![
             close_oauth_popups,
+            has_launch_project_path,
             get_launch_project_path,
             native_duckdb::count_native_vector_file_features,
             ensure_martin_binary,
@@ -3982,7 +3991,19 @@ fn create_main_window(app: &mut tauri::App) -> tauri::Result<()> {
         })
     };
 
-    builder.build()?;
+    let window = builder.build()?;
+
+    // Inject the CLI launch project path as a global JavaScript variable so
+    // both useLaunchProject and useStartupProject can read it synchronously
+    // during the first render, avoiding any race condition between the two hooks.
+    let launch_path = app.state::<LaunchProjectPath>().inner.lock().unwrap().clone();
+    if let Some(path) = launch_path {
+        let json_path = serde_json::to_string(&path).unwrap_or_default();
+        let _ = window.eval(&format!(
+            "window.__TAURI_LAUNCH_PROJECT_PATH = {};",
+            json_path
+        ));
+    }
 
     Ok(())
 }

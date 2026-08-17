@@ -9,6 +9,7 @@ import { openRecentProjectFile, RecentProjectGoneError } from "../lib/tauri-io";
 import { resolveProjectXyzLayers } from "../lib/xyz-url";
 import { DEFAULT_STARTUP_SETTINGS, useDesktopSettingsStore } from "./useDesktopSettings";
 import { loadRecentProjects } from "./useRecentProjectsPersistence";
+import { hasLaunchProject } from "./useLaunchProject";
 
 /**
  * How long the shell stays unmounted waiting for a startup restore. The read and
@@ -37,6 +38,9 @@ function hasExplicitLaunchPayload(): boolean {
   if (projectUrlFromLocation() !== null) return true;
   if (dataUrlParameters(window.location.search) !== null) return true;
   if (serviceUrlParameter(window.location.search) !== null) return true;
+  // If a project was passed as a command-line argument (Tauri desktop),
+  // treat it as an explicit payload so startup restoration does not overwrite it.
+  if (hasLaunchProject()) return true;
   return false;
 }
 
