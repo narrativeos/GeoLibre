@@ -1754,7 +1754,16 @@ export function DesktopShell({
 
     return () => {
       disposed = true;
-      unlisten?.();
+      try {
+        const result = unlisten?.();
+        if (result != null && typeof (result as any).then === "function") {
+          Promise.resolve(result as any).catch((error) => {
+            console.warn("[GeoLibre] Error during drag drop listener cleanup", error);
+          });
+        }
+      } catch (error) {
+        console.warn("[GeoLibre] Error during drag drop listener cleanup", error);
+      }
     };
   }, [
     clearDropMessageLater,
@@ -1763,6 +1772,7 @@ export function DesktopShell({
     addDroppedPhotos,
     addGeoJsonLayer,
     viewerReadOnly,
+    t,
   ]);
 
   const handleDragEnter = useCallback(
@@ -1911,6 +1921,7 @@ export function DesktopShell({
       addDroppedPhotos,
       addGeoJsonLayer,
       viewerReadOnly,
+      t,
     ],
   );
 
