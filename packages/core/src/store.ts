@@ -2297,6 +2297,8 @@ export const useAppStore = create<AppState>()(
             storymapReturnToEditor: false,
             storymapPanelOpen: false,
             storymapComposingId: null,
+            // Auto-show the knowledge graph panel when a project contains one.
+            knowledgegraphVizEnabled: applied.knowledgegraph != null,
             // An open selection dialog (and its preselected layer id) belongs
             // to the previous project's layers.
             selectByExpressionOpen: false,

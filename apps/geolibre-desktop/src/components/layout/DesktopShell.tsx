@@ -123,6 +123,8 @@ import { wikipediaLang } from "../../lib/knowledge";
 import { registerXyzTileProtocol } from "../../lib/xyz-url";
 import { useEmbedBridge } from "../../hooks/useEmbedBridge";
 import { useRasterIdentify } from "../../hooks/useRasterIdentify";
+import { KnowledgeGraphViz } from "../knowledgegraph/KnowledgeGraphViz";
+import { KnowledgeGraphEditor } from "../knowledgegraph/KnowledgeGraphEditor";
 import { useNetcdfIdentify } from "../../hooks/useNetcdfIdentify";
 import { useCogSpectralIdentify } from "../../hooks/useCogSpectralIdentify";
 import {
@@ -2819,6 +2821,8 @@ export function DesktopShell({
           onCancel={commentTool.cancelPendingComment}
         />
       )}
+      <KnowledgeGraphViz mapControllerRef={mapControllerRef} />
+      <KnowledgeGraphEditor mapControllerRef={mapControllerRef} />
     </div>
   );
 }

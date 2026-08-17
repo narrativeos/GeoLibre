@@ -14,6 +14,7 @@ import {
   PROJECT_VERSION,
   type DashboardWidget,
   type DashboardWidgetAggregation,
+  type IndicatorAggregation,
   type DashboardWidgetType,
   type GeoLibreLayer,
   type GeoLibreProject,
@@ -1046,6 +1047,14 @@ const DASHBOARD_WIDGET_AGGREGATIONS: readonly DashboardWidgetAggregation[] = [
   "sum",
   "mean",
 ];
+const INDICATOR_AGGREGATIONS: readonly IndicatorAggregation[] = [
+  "count",
+  "sum",
+  "mean",
+  "min",
+  "max",
+  "median",
+];
 
 /**
  * Coerce an untrusted (possibly hand-edited) `widgets` array into valid
@@ -1530,6 +1539,7 @@ export function projectFromStore(state: {
   basemapVisible: boolean;
   basemapOpacity: number;
   layers: GeoLibreLayer[];
+  selectedLayerId?: string | null;
   layerGroups?: LayerGroup[];
   preferences: ProjectPreferences;
   plugins?: ProjectPluginState | null;
@@ -1588,6 +1598,9 @@ export function projectFromStore(state: {
     basemapVisible: state.basemapVisible,
     basemapOpacity: state.basemapOpacity,
     layers: state.layers.map(prepareLayerForSave),
+    ...(state.selectedLayerId !== undefined && state.selectedLayerId !== null
+      ? { selectedLayerId: state.selectedLayerId }
+      : {}),
     ...(layerGroups.length > 0 ? { layerGroups } : {}),
     styles,
     preferences: state.preferences,

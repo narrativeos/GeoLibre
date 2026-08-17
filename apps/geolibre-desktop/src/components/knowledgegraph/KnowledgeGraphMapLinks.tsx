@@ -4,7 +4,6 @@ import {
   type KGNode,
 } from "@geolibre/core";
 import type { MapController } from "@geolibre/map";
-import maplibregl from "maplibre-gl";
 
 /**
  * SVG overlay that draws curved lines between the knowledge graph panel
