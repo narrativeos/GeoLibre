@@ -280,7 +280,7 @@ export function KnowledgeGraphMapLinks({
   return (
     <svg
       id="kg-map-links-svg"
-      className="fixed inset-0 w-screen h-screen pointer-events-none z-[99]"
+      className="fixed inset-0 w-screen h-screen pointer-events-none z-99"
       style={{ overflow: "visible" }}
     >
       <defs>
