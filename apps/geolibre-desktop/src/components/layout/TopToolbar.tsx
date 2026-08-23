@@ -21,12 +21,12 @@ import {
   openPMTilesLayerPanel,
   openRasterLayerPanel,
   openSplattingLayerPanel,
-  openStacSearchLayerPanel,
   openZarrLayerPanel,
   openThreeDTilesLayerPanel,
   openVectorLayerPanel,
   setAnnotationLabels,
   setBasemapControlLabels,
+  setGeoEditorLabels,
   setGraticuleLabels,
   setH3Labels,
   setS2Labels,
@@ -44,7 +44,9 @@ import {
   setHuggingFaceLabels,
   setSourceCoopLabels,
   setReverseGeocodeLabels,
+  setSamGeoLabels,
   setStacLabels,
+  STAC_PLUGIN_ID,
   setTimelapseLabels,
   DECK_VIZ_PLUGIN_ID,
   DIRECTIONS_PLUGIN_ID,
@@ -86,6 +88,7 @@ import {
   Save,
   Sparkles,
   Sun,
+  Layers,
   Workflow,
   Wrench,
   ZoomIn,
@@ -111,6 +114,7 @@ import { useGlobalShortcuts } from "../../hooks/useGlobalShortcuts";
 import { useViewportHistory } from "../../hooks/useViewportHistory";
 import type { Command } from "../../lib/commands";
 import { IS_MAS_BUILD } from "../../lib/build-flags";
+import { pluginDisplayName } from "../../lib/plugin-display-name";
 import { masHidesDataSource } from "../../lib/mas-build";
 import { IS_STORE_BUILD } from "../../lib/updates";
 import { AddDataDialog, type AddDataKind } from "./AddDataDialog";
@@ -192,6 +196,15 @@ interface TopToolbarProps {
   onAddComment: () => void;
   viewer?: boolean;
 }
+
+/** Translation keys for the reasons a Zarr variable cannot be added. */
+const ZARR_PROBLEM_KEYS = {
+  group: "stacPlugin.zarrProblemGroup",
+  missing: "stacPlugin.zarrProblemMissing",
+  unauthorized: "stacPlugin.zarrProblemUnauthorized",
+  "unsupported-url": "stacPlugin.zarrProblemUnsupportedUrl",
+  unavailable: "stacPlugin.zarrProblemUnavailable",
+} as const;
 
 export function TopToolbar({
   compact = false,
@@ -584,6 +597,10 @@ export function TopToolbar({
       engineTitiler: t("huggingFace.engineTitiler"),
       resetDefaults: t("huggingFace.resetDefaults"),
     });
+    setGeoEditorLabels({
+      attributePanelTitle: t("geoEditorPlugin.attributePanelTitle"),
+      massingHeight: t("geoEditorPlugin.massingHeight"),
+    });
     setGraticuleLabels({
       title: t("graticule.title"),
       getTitle: () => i18n.t("graticule.title"),
@@ -916,6 +933,13 @@ export function TopToolbar({
       showingOfMatched: (count, matched) => t("stacPlugin.showingOfMatched", { count, matched }),
       loadMore: t("stacPlugin.loadMore"),
       renderOptions: t("stacPlugin.renderOptions"),
+      renderingEngine: t("stacPlugin.renderingEngine"),
+      engineAuto: t("stacPlugin.engineAuto"),
+      engineGpu: t("stacPlugin.engineGpu"),
+      engineWasm: t("stacPlugin.engineWasm"),
+      engineTitiler: t("stacPlugin.engineTitiler"),
+      engineHint: t("stacPlugin.engineHint"),
+      resizeResults: t("stacPlugin.resizeResults"),
       bands: t("stacPlugin.bands"),
       bandsPlaceholder: t("stacPlugin.bandsPlaceholder"),
       colormap: t("stacPlugin.colormap"),
@@ -936,6 +960,73 @@ export function TopToolbar({
       addFailed: t("stacPlugin.addFailed"),
       addNoSourceLayers: t("stacPlugin.addNoSourceLayers"),
       cogUnsupported: t("stacPlugin.cogUnsupported"),
+      formatCog: t("stacPlugin.formatCog"),
+      formatGeoJson: t("stacPlugin.formatGeoJson"),
+      formatPmtiles: t("stacPlugin.formatPmtiles"),
+      formatParquet: t("stacPlugin.formatParquet"),
+      formatZarr: t("stacPlugin.formatZarr"),
+      formatUnknown: t("stacPlugin.formatUnknown"),
+      addNoTarget: t("stacPlugin.addNoTarget"),
+      addIcechunkFailed: t("stacPlugin.addIcechunkFailed"),
+      zarrProblem: (problem) => t(ZARR_PROBLEM_KEYS[problem]),
+      chooseTarget: t("stacPlugin.chooseTarget"),
+      notAddable: t("stacPlugin.notAddable"),
+    });
+    setSamGeoLabels({
+      panelTitle: t("samgeoPlugin.panelTitle"),
+      intro: t("samgeoPlugin.intro"),
+      apiUrl: t("samgeoPlugin.apiUrl"),
+      checkConnection: t("samgeoPlugin.checkConnection"),
+      notChecked: t("samgeoPlugin.notChecked"),
+      checking: t("samgeoPlugin.checking"),
+      connected: t("samgeoPlugin.connected"),
+      unavailable: (error) => t("samgeoPlugin.unavailable", { error }),
+      image: t("samgeoPlugin.image"),
+      imageSource: t("samgeoPlugin.imageSource"),
+      imageUpload: t("samgeoPlugin.imageUpload"),
+      noRasterLayers: t("samgeoPlugin.noRasterLayers"),
+      layerUnreadable: t("samgeoPlugin.layerUnreadable"),
+      docsLink: t("samgeoPlugin.docsLink"),
+      mode: t("samgeoPlugin.mode"),
+      modeText: t("samgeoPlugin.modeText"),
+      modePoints: t("samgeoPlugin.modePoints"),
+      modeBox: t("samgeoPlugin.modeBox"),
+      modeAutomatic: t("samgeoPlugin.modeAutomatic"),
+      modelId: t("samgeoPlugin.modelId"),
+      sam2ModelId: t("samgeoPlugin.sam2ModelId"),
+      automaticHint: t("samgeoPlugin.automaticHint"),
+      textPrompt: t("samgeoPlugin.textPrompt"),
+      confidence: t("samgeoPlugin.confidence"),
+      minSize: t("samgeoPlugin.minSize"),
+      maxSize: t("samgeoPlugin.maxSize"),
+      backend: t("samgeoPlugin.backend"),
+      foregroundPoint: t("samgeoPlugin.foregroundPoint"),
+      backgroundPoint: t("samgeoPlugin.backgroundPoint"),
+      clickForeground: t("samgeoPlugin.clickForeground"),
+      clickBackground: t("samgeoPlugin.clickBackground"),
+      pointAdded: t("samgeoPlugin.pointAdded"),
+      drawBox: t("samgeoPlugin.drawBox"),
+      dragBox: t("samgeoPlugin.dragBox"),
+      boxAdded: t("samgeoPlugin.boxAdded"),
+      boxSummary: (box) => t("samgeoPlugin.boxSummary", { box }),
+      noBox: t("samgeoPlugin.noBox"),
+      pointSummary: (foreground, background) =>
+        t("samgeoPlugin.pointSummary", { foreground, background }),
+      pointsPerSide: t("samgeoPlugin.pointsPerSide"),
+      predIou: t("samgeoPlugin.predIou"),
+      stability: t("samgeoPlugin.stability"),
+      clearPrompts: t("samgeoPlugin.clearPrompts"),
+      promptsCleared: t("samgeoPlugin.promptsCleared"),
+      segment: t("samgeoPlugin.segment"),
+      chooseImage: t("samgeoPlugin.chooseImage"),
+      enterPrompt: t("samgeoPlugin.enterPrompt"),
+      addPoint: t("samgeoPlugin.addPoint"),
+      drawBoxFirst: t("samgeoPlugin.drawBoxFirst"),
+      segmenting: t("samgeoPlugin.segmenting"),
+      noObjects: t("samgeoPlugin.noObjects"),
+      added: (count, layer) => t("samgeoPlugin.added", { count, layer }),
+      badResponse: t("samgeoPlugin.badResponse"),
+      unknownProjection: t("samgeoPlugin.unknownProjection"),
     });
   }, [t]);
 
@@ -944,6 +1035,7 @@ export function TopToolbar({
   const setVectorToolOpen = useAppStore((s) => s.setVectorToolOpen);
   const setGeocodeOpen = useAppStore((s) => s.setGeocodeOpen);
   const setModelBuilderOpen = useAppStore((s) => s.setModelBuilderOpen);
+  const setBatchToolsOpen = useAppStore((s) => s.setBatchToolsOpen);
   const setStyleManagerOpen = useAppStore((s) => s.setStyleManagerOpen);
   const setRasterToolOpen = useAppStore((s) => s.setRasterToolOpen);
   const setSegmentationOpen = useAppStore((s) => s.setSegmentationOpen);
@@ -1140,7 +1232,10 @@ export function TopToolbar({
   const addLayer: AddLayerHandlers = {
     vector: () => openVectorLayerPanel(appApi),
     raster: () => openRasterLayerPanel(appApi),
-    stac: () => openStacSearchLayerPanel(appApi),
+    stac: () => {
+      if (isActive(STAC_PLUGIN_ID)) openRightPanel(STAC_PLUGIN_ID);
+      else toggle(STAC_PLUGIN_ID, appApi);
+    },
     flatGeobuf: () => openFlatGeobufAddVectorLayerPanel(appApi),
     pmtiles: () => openPMTilesLayerPanel(appApi),
     zarr: () => openZarrLayerPanel(appApi),
@@ -1420,9 +1515,17 @@ export function TopToolbar({
       id: "proc.modelBuilder",
       title: t("toolbar.command.modelBuilder"),
       group: t("toolbar.commandGroup.processing"),
-      keywords: "batch model pipeline chain modeler workflow graphical",
+      keywords: "model builder pipeline chain modeler workflow graph canvas node",
       icon: Workflow,
       run: () => setModelBuilderOpen(true),
+    },
+    {
+      id: "proc.batchTools",
+      title: t("toolbar.command.batchTools"),
+      group: t("toolbar.commandGroup.processing"),
+      keywords: "batch bulk many layers repeat vector tool",
+      icon: Layers,
+      run: () => setBatchToolsOpen(true),
     },
     // The Mac App Store build omits AI Segmentation: it is sidecar-only (the
     // App Sandbox forbids the sidecar) and has no client-side fallback.
@@ -1741,7 +1844,9 @@ export function TopToolbar({
       )
       .map((plugin) => ({
         id: `plugin.${plugin.id}`,
-        title: t("toolbar.command.togglePlugin", { name: plugin.name }),
+        title: t("toolbar.command.togglePlugin", {
+          name: pluginDisplayName(t, plugin),
+        }),
         group: t("toolbar.commandGroup.plugins"),
         keywords: isActive(plugin.id) ? "plugin deactivate" : "plugin activate",
         run: () => toggle(plugin.id, appApi),
@@ -1994,7 +2099,11 @@ export function TopToolbar({
           mapControllerRef={mapControllerRef}
         />
       )}
+      {/* Remount on every project load so the composer starts from the opened
+          project's saved layout instead of keeping the previous project's
+          settings and captured map (GeoLibre discussion #1992). */}
       <PrintLayoutDialog
+        key={`print-layout-${projectGeneration}`}
         open={printLayoutOpen}
         onOpenChange={setPrintLayoutOpen}
         mapControllerRef={mapControllerRef}

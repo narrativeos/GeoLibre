@@ -15,13 +15,20 @@ import {
 import { Wrench } from "lucide-react";
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import type { ToolbarPanel } from "../../../hooks/useToolbarPanels";
 import { isMobile } from "../../../lib/is-mobile";
+import type { ToolbarPanel } from "../../../hooks/useToolbarPanels";
+import type { ParseKeys } from "i18next";
 import { useDesktopSettingsStore } from "../../../hooks/useDesktopSettings";
 import { masHidesMenuItem } from "../../../lib/mas-build";
 import { isMenuItemVisible } from "../../../lib/ui-profile";
+import { whiteboxMenuSubcategorySlug } from "../../../lib/processing-tool-i18n";
 import { WHITEBOX_MENU_CATALOG } from "../../../lib/whitebox-menu-catalog";
 import type { ToolbarChrome } from "./constants";
+
+/** Convert a Whitebox subcategory label to its full i18n key. */
+function subcatKey(label: string): string {
+  return `processing.whitebox.menuSubcategory.${whiteboxMenuSubcategorySlug(label)}`;
+}
 
 // Earth Engine sign-in needs the Rust loopback OAuth listener, which the Apple
 // App Store builds (Mac App Store and iOS) compile out so the app claims no
@@ -54,6 +61,7 @@ export function ProcessingMenu({
   const setVectorToolOpen = useAppStore((s) => s.setVectorToolOpen);
   const setStatisticsToolOpen = useAppStore((s) => s.setStatisticsToolOpen);
   const setGeocodeOpen = useAppStore((s) => s.setGeocodeOpen);
+  const setBatchToolsOpen = useAppStore((s) => s.setBatchToolsOpen);
   const setModelBuilderOpen = useAppStore((s) => s.setModelBuilderOpen);
   const setRasterToolOpen = useAppStore((s) => s.setRasterToolOpen);
   const setSegmentationOpen = useAppStore((s) => s.setSegmentationOpen);
@@ -92,8 +100,8 @@ export function ProcessingMenu({
 
   // Section visibility, so dividers never render with nothing on one side when a
   // UI profile (or mobile) hides whole sections. `showGeolibreTools` are the
-  // client tool submenus; `showGeolibreActions` are geocode/model-builder/
-  // segmentation below the in-submenu divider.
+  // client tool submenus; `showGeolibreActions` are geocode/batch/segmentation
+  // below the in-submenu divider.
   const showGeolibreTools =
     (!mobile && show("processing.conversion")) ||
     show("processing.vector") ||
@@ -102,12 +110,13 @@ export function ProcessingMenu({
     (!mobile && show("processing.raster"));
   const showGeolibreActions =
     show("processing.geocode") ||
-    show("processing.modelBuilder") ||
+    show("processing.batchTools") ||
     (!mobile && show("processing.segmentation")) ||
     show("processing.objectDetection") ||
     show("processing.segmentEverything");
   const showGeolibre = showGeolibreTools || showGeolibreActions;
   const showWorkspacesOrServices =
+    show("processing.modelBuilder") ||
     show("processing.history") ||
     show("processing.sqlWorkspace") ||
     show("processing.pythonConsole") ||
@@ -164,19 +173,27 @@ export function ProcessingMenu({
                 {cat.subcategories.length === 1
                   ? cat.subcategories[0].tools.map((tool) => (
                       <DropdownMenuItem key={tool.id} onSelect={() => openWhiteboxTool(tool.id)}>
-                        {tool.name}
+                        {t(`processing.whitebox.menuTool.${tool.id}` as ParseKeys, {
+                          defaultValue: tool.name,
+                        })}
                       </DropdownMenuItem>
                     ))
                   : cat.subcategories.map((sub) => (
                       <DropdownMenuSub key={sub.label}>
-                        <DropdownMenuSubTrigger>{sub.label}</DropdownMenuSubTrigger>
+                        <DropdownMenuSubTrigger>
+                          {t(subcatKey(sub.label) as ParseKeys, {
+                            defaultValue: sub.label,
+                          })}
+                        </DropdownMenuSubTrigger>
                         <DropdownMenuSubContent>
                           {sub.tools.map((tool) => (
                             <DropdownMenuItem
                               key={tool.id}
                               onSelect={() => openWhiteboxTool(tool.id)}
                             >
-                              {tool.name}
+                              {t(`processing.whitebox.menuTool.${tool.id}` as ParseKeys, {
+                                defaultValue: tool.name,
+                              })}
                             </DropdownMenuItem>
                           ))}
                         </DropdownMenuSubContent>
@@ -259,6 +276,12 @@ export function ProcessingMenu({
                     <DropdownMenuItem onSelect={() => setVectorToolOpen("simplify")}>
                       {t("toolbar.vectorTool.simplify")}
                     </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setVectorToolOpen("decode-polyline")}>
+                      {t("toolbar.vectorTool.decodePolyline")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setVectorToolOpen("encode-polyline")}>
+                      {t("toolbar.vectorTool.encodePolyline")}
+                    </DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => setVectorToolOpen("reproject")}>
                       {t("toolbar.vectorTool.reproject")}
                     </DropdownMenuItem>
@@ -270,6 +293,12 @@ export function ProcessingMenu({
                     </DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => setVectorToolOpen("smooth")}>
                       {t("toolbar.vectorTool.smooth")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setVectorToolOpen("extract-vertices")}>
+                      {t("toolbar.vectorTool.extractVertices")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setVectorToolOpen("points-along-geometry")}>
+                      {t("toolbar.vectorTool.pointsAlongGeometry")}
                     </DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => setVectorToolOpen("grid")}>
                       {t("toolbar.vectorTool.grid")}
@@ -331,6 +360,13 @@ export function ProcessingMenu({
                     </DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => setVectorToolOpen("space-time-proximity")}>
                       {t("toolbar.vectorTool.spaceTimeProximity")}
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuLabel className="text-xs text-muted-foreground">
+                      {t("toolbar.item.subGroupDataManagement")}
+                    </DropdownMenuLabel>
+                    <DropdownMenuItem onSelect={() => setVectorToolOpen("merge-layers")}>
+                      {t("toolbar.vectorTool.mergeLayers")}
                     </DropdownMenuItem>
                     <DropdownMenuSeparator />
                     <DropdownMenuLabel className="text-xs text-muted-foreground">
@@ -498,9 +534,9 @@ export function ProcessingMenu({
                   {t("toolbar.item.geocode")}
                 </DropdownMenuItem>
               )}
-              {show("processing.modelBuilder") && (
-                <DropdownMenuItem onSelect={() => setModelBuilderOpen(true)}>
-                  {t("toolbar.item.modelBuilder")}
+              {show("processing.batchTools") && (
+                <DropdownMenuItem onSelect={() => setBatchToolsOpen(true)}>
+                  {t("toolbar.item.batchTools")}
                 </DropdownMenuItem>
               )}
               {!mobile && show("processing.segmentation") && (
@@ -528,6 +564,16 @@ export function ProcessingMenu({
         {/* Divide the tool-category submenus (Whitebox, GeoLibre) from the
             workspaces and consoles below. Only when both sides are present. */}
         {(showWhitebox || showGeolibre) && showWorkspacesOrServices && <DropdownMenuSeparator />}
+        {/* Model Builder sits at the top level rather than inside the GeoLibre
+            Toolbox submenu: it is a canvas that composes tools from every
+            toolbox (Whitebox raster and GeoLibre vector alike), so filing it
+            under one of them would misdescribe its reach. It heads the
+            workspaces block with its SQL/Python/notebook/dashboard siblings. */}
+        {show("processing.modelBuilder") && (
+          <DropdownMenuItem onSelect={() => setModelBuilderOpen(true)}>
+            {t("toolbar.item.modelBuilder")}
+          </DropdownMenuItem>
+        )}
         {show("processing.sqlWorkspace") && (
           <DropdownMenuItem onSelect={() => setSqlWorkspaceOpen(true)}>
             {t("toolbar.command.sqlWorkspace")}
