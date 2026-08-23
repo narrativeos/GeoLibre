@@ -6568,3 +6568,11 @@ dependencies = [
  "syn 2.0.117",
  "winnow 1.0.3",
 ]
+
+[[patch.unused]]
+name = "libsqlite3-sys"
+version = "0.38.1"
+
+[[patch.unused]]
+name = "rusqlite"
+version = "0.40.1"
