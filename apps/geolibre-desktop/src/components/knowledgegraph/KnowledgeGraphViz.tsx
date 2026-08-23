@@ -157,6 +157,8 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
   const graphRef = useRef<Graph | null>(null);
   const zoomLevelRef = useRef<number>(1);
   const isDraggingRef = useRef(false);
+  const panelHeightRef = useRef(panelHeight);
+  panelHeightRef.current = panelHeight;
 
   // --- Drag to reposition the panel ---
   const handleDragStart = (event: ReactPointerEvent) => {
@@ -251,7 +253,8 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
     const startGraphH = graphHeight;
     const onMove = (e: PointerEvent) => {
       const dy = e.clientY - startY;
-      const newH = clamp(startGraphH + dy, MIN_GRAPH_HEIGHT, panelHeight - MIN_DATA_HEIGHT - 80);
+      const maxH = panelHeightRef.current - MIN_DATA_HEIGHT - 80;
+      const newH = clamp(startGraphH + dy, MIN_GRAPH_HEIGHT, maxH);
       setGraphHeight(newH);
     };
     const onUp = () => {
