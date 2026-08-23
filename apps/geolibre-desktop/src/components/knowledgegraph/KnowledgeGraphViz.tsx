@@ -69,6 +69,11 @@ const DEFAULT_PANEL_WIDTH = 680;
 const MIN_PANEL_HEIGHT = 300;
 const DEFAULT_PANEL_HEIGHT = 520;
 
+/** Graph / data split clamps (px). */
+const MIN_GRAPH_HEIGHT = 150;
+const MIN_DATA_HEIGHT = 100;
+const DEFAULT_GRAPH_HEIGHT = 340;
+
 /** localStorage key for persisting panel dimensions. */
 const KG_PANEL_SIZE_KEY = "geolibre-kg-panel-size";
 
@@ -103,10 +108,20 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
     } catch { /* ignore */ }
     return DEFAULT_PANEL_HEIGHT;
   });
+
+  // Internal split: graph height vs data list height — restore from localStorage.
+  const [graphHeight, setGraphHeight] = useState<number>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(KG_PANEL_SIZE_KEY) ?? "null");
+      if (saved?.graphHeight) return clamp(saved.graphHeight, MIN_GRAPH_HEIGHT, Infinity);
+    } catch { /* ignore */ }
+    return DEFAULT_GRAPH_HEIGHT;
+  });
+
   // Persist dimensions on every change so the next session picks them up.
   useEffect(() => {
-    localStorage.setItem(KG_PANEL_SIZE_KEY, JSON.stringify({ width: panelWidth, height: panelHeight }));
-  }, [panelWidth, panelHeight]);
+    localStorage.setItem(KG_PANEL_SIZE_KEY, JSON.stringify({ width: panelWidth, height: panelHeight, graphHeight }));
+  }, [panelWidth, panelHeight, graphHeight]);
 
   // Map linking: expose node positions to the KnowledgeGraphMapLinks overlay
   const nodePositionsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
@@ -221,6 +236,25 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
     };
     const onUp = () => {
       window.dispatchEvent(new CustomEvent(PANEL_RESIZE_END_EVENT));
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  // --- Horizontal splitter: resize graph height vs data list height ---
+  const handleSplitterDragStart = (event: ReactPointerEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const startY = event.clientY;
+    const startGraphH = graphHeight;
+    const onMove = (e: PointerEvent) => {
+      const dy = e.clientY - startY;
+      const newH = clamp(startGraphH + dy, MIN_GRAPH_HEIGHT, panelHeight - MIN_DATA_HEIGHT - 80);
+      setGraphHeight(newH);
+    };
+    const onUp = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
@@ -599,7 +633,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
       graphRef.current.resize();
       graphRef.current.fitView();
     }
-  }, [panelWidth, panelHeight]);
+  }, [panelWidth, panelHeight, graphHeight]);
 
   const handleClose = useCallback(() => {
     setVisible(false);
@@ -675,11 +709,11 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
       {!collapsed && (
         <>
           {/* G6 graph container */}
-          <div className="border-b shrink-0 relative">
+          <div className="shrink-0 relative">
             <div
               ref={containerRef}
               className="w-full bg-muted/20"
-              style={{ height: Math.max(200, panelHeight - 180) }}
+              style={{ height: graphHeight }}
             />
 
             {/* Legend */}
@@ -713,6 +747,14 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
               )}
             </div>
           </div>
+
+          {/* Horizontal splitter: drag to resize graph vs data list */}
+          <div
+            className="h-1 cursor-ns-resize hover:bg-primary/40 active:bg-primary/60 shrink-0"
+            style={{ touchAction: 'none' }}
+            onPointerDown={handleSplitterDragStart}
+            title={t('knowledgeGraph.resizeGraph', 'Drag to resize graph / data split')}
+          />
 
           {/* Summary bar */}
           <div className="text-[10px] text-muted-foreground px-2 py-1 border-b shrink-0 flex items-center justify-between">
