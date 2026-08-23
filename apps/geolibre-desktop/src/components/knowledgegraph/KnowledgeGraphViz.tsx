@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type PointerEvent as ReactPointerEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import {
   useAppStore,
@@ -10,6 +17,8 @@ import { Button, ScrollArea } from "@geolibre/ui";
 import { GripVertical, Network, X, ChevronUp, ChevronDown, Link, Link2Off } from "lucide-react";
 import { Graph } from "@antv/g6";
 import { KnowledgeGraphMapLinks } from "./KnowledgeGraphMapLinks";
+import { clamp } from "../../lib/clamp";
+import { PANEL_RESIZE_END_EVENT, PANEL_RESIZE_START_EVENT } from "../../lib/panel-resize";
 
 interface KnowledgeGraphVizProps {
   mapControllerRef: React.RefObject<MapController | null>;
@@ -53,6 +62,16 @@ const CATEGORY_SHAPES: Record<string, string> = {
   TIME: 'star',
 };
 
+/** Manual-resize clamps (px). */
+const MIN_PANEL_WIDTH = 400;
+const MAX_PANEL_WIDTH = 1200;
+const DEFAULT_PANEL_WIDTH = 680;
+const MIN_PANEL_HEIGHT = 300;
+const DEFAULT_PANEL_HEIGHT = 520;
+
+/** localStorage key for persisting panel dimensions. */
+const KG_PANEL_SIZE_KEY = "geolibre-kg-panel-size";
+
 /**
  * Knowledge graph visualization panel using AntV G6 v5.
  */
@@ -68,6 +87,26 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
   const [collapsed, setCollapsed] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [activeCategory, setActiveCategory] = useState<string | null>(null);
+
+  // Resizable panel dimensions — restore from localStorage when available.
+  const [panelWidth, setPanelWidth] = useState<number>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(KG_PANEL_SIZE_KEY) ?? "null");
+      if (saved) return clamp(saved.width, MIN_PANEL_WIDTH, MAX_PANEL_WIDTH);
+    } catch { /* ignore */ }
+    return DEFAULT_PANEL_WIDTH;
+  });
+  const [panelHeight, setPanelHeight] = useState<number>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(KG_PANEL_SIZE_KEY) ?? "null");
+      if (saved) return clamp(saved.height, MIN_PANEL_HEIGHT, Infinity);
+    } catch { /* ignore */ }
+    return DEFAULT_PANEL_HEIGHT;
+  });
+  // Persist dimensions on every change so the next session picks them up.
+  useEffect(() => {
+    localStorage.setItem(KG_PANEL_SIZE_KEY, JSON.stringify({ width: panelWidth, height: panelHeight }));
+  }, [panelWidth, panelHeight]);
 
   // Map linking: expose node positions to the KnowledgeGraphMapLinks overlay
   const nodePositionsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
@@ -94,7 +133,6 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
 
   // Draggable panel position
   const EDGE_MARGIN = 12;
-  const PANEL_WIDTH = 680;
   const [position, setPosition] = useState<{ right: number; bottom: number }>(() => ({
     right: EDGE_MARGIN,
     bottom: EDGE_MARGIN,
@@ -103,6 +141,92 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
   const containerRef = useRef<HTMLDivElement>(null);
   const graphRef = useRef<Graph | null>(null);
   const zoomLevelRef = useRef<number>(1);
+  const isDraggingRef = useRef(false);
+
+  // --- Drag to reposition the panel ---
+  const handleDragStart = (event: ReactPointerEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startRight = position.right;
+    const startBottom = position.bottom;
+    isDraggingRef.current = true;
+    const onMove = (e: PointerEvent) => {
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      const shellRect = document.body.getBoundingClientRect();
+      const newRight = clamp(startRight - dx, EDGE_MARGIN, shellRect.width - panelWidth - EDGE_MARGIN);
+      const newBottom = clamp(startBottom - dy, EDGE_MARGIN, shellRect.height - panelHeight - EDGE_MARGIN);
+      setPosition({ right: newRight, bottom: newBottom });
+    };
+    const onUp = () => {
+      isDraggingRef.current = false;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  // --- Corner resize (width + height) ---
+  const handleCornerResizeStart = (event: ReactPointerEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startW = panelWidth;
+    const startH = panelHeight;
+    const startRight = position.right;
+    const startBottom = position.bottom;
+    window.dispatchEvent(new CustomEvent(PANEL_RESIZE_START_EVENT));
+    const onMove = (e: PointerEvent) => {
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      const shellRect = document.body.getBoundingClientRect();
+      const newW = clamp(startW + dx, MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, shellRect.width - EDGE_MARGIN * 2));
+      const newH = clamp(startH + dy, MIN_PANEL_HEIGHT, shellRect.height - EDGE_MARGIN * 2);
+      // Keep top-left corner fixed: as width/height increase, move right/bottom offset outward
+      const newRight = clamp(startRight - (newW - startW), EDGE_MARGIN, shellRect.width - newW - EDGE_MARGIN);
+      const newBottom = clamp(startBottom - (newH - startH), EDGE_MARGIN, shellRect.height - newH - EDGE_MARGIN);
+      setPanelWidth(newW);
+      setPanelHeight(newH);
+      setPosition({ right: newRight, bottom: newBottom });
+    };
+    const onUp = () => {
+      window.dispatchEvent(new CustomEvent(PANEL_RESIZE_END_EVENT));
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  // --- Right-edge resize (width only) ---
+  const handleRightEdgeResizeStart = (event: ReactPointerEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const startX = event.clientX;
+    const startW = panelWidth;
+    const startRight = position.right;
+    window.dispatchEvent(new CustomEvent(PANEL_RESIZE_START_EVENT));
+    const onMove = (e: PointerEvent) => {
+      const dx = e.clientX - startX;
+      const shellRect = document.body.getBoundingClientRect();
+      const newW = clamp(startW + dx, MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, shellRect.width - EDGE_MARGIN * 2));
+      // Keep top-left corner fixed: as width increases, move right offset outward
+      const newRight = clamp(startRight - (newW - startW), EDGE_MARGIN, shellRect.width - newW - EDGE_MARGIN);
+      setPanelWidth(newW);
+      setPosition({ right: newRight, bottom: position.bottom });
+    };
+    const onUp = () => {
+      window.dispatchEvent(new CustomEvent(PANEL_RESIZE_END_EVENT));
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
 
   const customColors = knowledgegraph?.visualization?.nodeColors;
   const colors = useMemo(() => ({ ...CATEGORY_COLORS, ...customColors }), [customColors]);
@@ -469,46 +593,13 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
     }
   }, [selectedNodeId, colors, nodeMap]);
 
-  // Panel drag
-  const handleDragStart = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest("button,input")) return;
-    e.preventDefault();
-    const handle = e.currentTarget;
-    handle.setPointerCapture(e.pointerId);
-    const startX = e.clientX;
-    const startY = e.clientY;
-    const origin = { right: position.right, bottom: position.bottom };
-
-    const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
-
-    const handleMove = (move: PointerEvent) => {
-      const card = handle.parentElement;
-      const bounds = card?.parentElement?.getBoundingClientRect();
-      const containerWidth = bounds?.width ?? window.innerWidth;
-      const containerHeight = bounds?.height ?? window.innerHeight;
-      const cardWidth = card?.getBoundingClientRect().width ?? PANEL_WIDTH;
-      const cardHeight = card?.getBoundingClientRect().height ?? 80;
-      const currentLeft = containerWidth - cardWidth - origin.right;
-      const currentTop = containerHeight - cardHeight - origin.bottom;
-      const clampedLeft = clamp(currentLeft + (move.clientX - startX), EDGE_MARGIN, containerWidth - cardWidth - EDGE_MARGIN);
-      const clampedTop = clamp(currentTop + (move.clientY - startY), EDGE_MARGIN, containerHeight - cardHeight - EDGE_MARGIN);
-      setPosition({
-        right: containerWidth - cardWidth - clampedLeft,
-        bottom: containerHeight - cardHeight - clampedTop,
-      });
-    };
-
-    const handleUp = () => {
-      handle.releasePointerCapture(e.pointerId);
-      handle.removeEventListener("pointermove", handleMove);
-      handle.removeEventListener("pointerup", handleUp);
-      handle.removeEventListener("pointercancel", handleUp);
-    };
-
-    handle.addEventListener("pointermove", handleMove);
-    handle.addEventListener("pointerup", handleUp);
-    handle.addEventListener("pointercancel", handleUp);
-  }, [position]);
+  // Re-fit the G6 graph when panel dimensions change.
+  useEffect(() => {
+    if (graphRef.current) {
+      graphRef.current.resize();
+      graphRef.current.fitView();
+    }
+  }, [panelWidth, panelHeight]);
 
   const handleClose = useCallback(() => {
     setVisible(false);
@@ -522,8 +613,10 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
   return (
     <div
       ref={panelRef}
-      className="absolute z-100 w-170 max-h-[90vh] rounded-lg border bg-background/95 backdrop-blur-md shadow-xl flex flex-col"
+      className="absolute z-100 rounded-lg border bg-background/95 backdrop-blur-md shadow-xl flex flex-col"
       style={{
+        width: panelWidth,
+        height: panelHeight,
         right: `${position.right}px`,
         bottom: `${position.bottom}px`,
         touchAction: 'none',
@@ -586,7 +679,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
             <div
               ref={containerRef}
               className="w-full bg-muted/20"
-              style={{ height: 320 }}
+              style={{ height: Math.max(200, panelHeight - 180) }}
             />
 
             {/* Legend */}
@@ -665,8 +758,8 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
 
           {/* Body - Node details or list */}
           <ScrollArea
-            className="p-2"
-            style={{ height: 300, touchAction: 'auto' }}
+            className="p-2 flex-1 min-h-0"
+            style={{ touchAction: 'auto' }}
             onPointerDown={(e) => e.stopPropagation()}
           >
             {selectedNode ? (
@@ -757,6 +850,22 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           </ScrollArea>
       </>
       )}
+
+      {/* Resize handles */}
+      {/* Right-edge handle: width only */}
+      <div
+        className="absolute top-0 bottom-0 right-0 w-1 cursor-ew-resize"
+        style={{ zIndex: 200 }}
+        onPointerDown={handleRightEdgeResizeStart}
+        title={t('knowledgeGraph.resizeWidth', 'Drag to resize width')}
+      />
+      {/* Bottom-right corner handle: width + height */}
+      <div
+        className="absolute bottom-0 right-0 w-3 h-3 cursor-nwse-resize"
+        style={{ zIndex: 200 }}
+        onPointerDown={handleCornerResizeStart}
+        title={t('knowledgeGraph.resizeCorner', 'Drag corner to resize')}
+      />
 
       {/* Map link overlay (rendered inside the panel so it has access to refs) */}
       {kgMapLinkEnabled && (
