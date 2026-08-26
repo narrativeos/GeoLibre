@@ -2393,6 +2393,9 @@ export function DesktopShell({
         )}
         <main
           // `isolate` creates a stacking context so map-panel z-indexes (up to 10000) stay below body-portaled dialogs. See #451.
+          // `data-map-area` lets overlays (e.g. the knowledge graph panel) measure
+          // the map's right edge to inset themselves clear of the right sidebar.
+          data-map-area=""
           className={`relative isolate min-w-0 flex-1 overflow-hidden ${
             layoutOptions.compact ? "min-h-0" : "min-h-72 md:min-h-0"
           }`}
