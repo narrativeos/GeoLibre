@@ -1635,13 +1635,21 @@ export function DesktopShell({
   useEffect(() => {
     if (!isTauri() || viewerReadOnly) return;
 
-    let unlisten: (() => void) | null = null;
+    let unlistenFns: Array<() => void | Promise<void>> = [];
     let disposed = false;
 
-    void import("@tauri-apps/api/webview").then(({ getCurrentWebview }) => {
+    void import("@tauri-apps/api/webview").then(async ({ getCurrentWebview }) => {
       if (disposed) return;
-      void getCurrentWebview()
-        .onDragDropEvent(async (event) => {
+      const webview = getCurrentWebview();
+
+      // Register individual drag/drop listeners instead of onDragDropEvent so
+      // we can properly await each unlisten promise during cleanup. The
+      // onDragDropEvent helper returns a non-async function that internally
+      // fires four async _unlisten calls without awaiting them, causing
+      // unhandled promise rejections when the webview is already destroyed.
+      const handleDragDrop = async (event: {
+        payload: { type: string; paths?: string[]; position?: { x: number; y: number } };
+      }) => {
           if (event.payload.type === "enter" || event.payload.type === "over") {
             setIsDraggingFiles(true);
             // Match the perceived speed of Add Raster Layer: that flow warms
@@ -1669,7 +1677,7 @@ export function DesktopShell({
           setDropMessage("Importing data...");
 
           try {
-            const paths = event.payload.paths;
+            const paths = event.payload.paths ?? [];
             // OSM PBF files split into three layers, so they bypass the normal
             // single-FeatureCollection pipeline (which would otherwise route a
             // .pbf to DuckDB ST_Read and merge it).
@@ -1771,30 +1779,54 @@ export function DesktopShell({
           } finally {
             clearDropMessageLater();
           }
-        })
-        .then((nextUnlisten) => {
-          if (disposed) {
-            nextUnlisten();
-          } else {
-            unlisten = nextUnlisten;
-          }
-        })
-        .catch((error) => {
-          console.warn("Could not attach Tauri drag and drop handler", error);
-        });
+      };
+
+      const [unlistenEnter, unlistenOver, unlistenDrop, unlistenLeave] = await Promise.all([
+        webview.listen("tauri://drag-enter", (event: any) => {
+          void handleDragDrop({
+            payload: { type: "enter", paths: event.payload.paths, position: event.payload.position },
+          });
+        }),
+        webview.listen("tauri://drag-over", (event: any) => {
+          void handleDragDrop({
+            payload: { type: "over", position: event.payload.position },
+          });
+        }),
+        webview.listen("tauri://drag-drop", (event: any) => {
+          void handleDragDrop({
+            payload: { type: "drop", paths: event.payload.paths, position: event.payload.position },
+          });
+        }),
+        webview.listen("tauri://drag-leave", (event: any) => {
+          void handleDragDrop({ payload: { type: "leave" } });
+        }),
+      ]);
+
+      if (disposed) {
+        // Component unmounted while listeners were being registered; clean up
+        // immediately and swallow any rejections from a destroyed webview.
+        await Promise.allSettled([
+          unlistenEnter(),
+          unlistenOver(),
+          unlistenDrop(),
+          unlistenLeave(),
+        ]);
+      } else {
+        unlistenFns = [unlistenEnter, unlistenOver, unlistenDrop, unlistenLeave];
+      }
+    }).catch((error) => {
+      console.warn("Could not attach Tauri drag and drop handler", error);
     });
 
     return () => {
       disposed = true;
-      try {
-        const result = unlisten?.();
-        if (result != null && typeof (result as any).then === "function") {
-          Promise.resolve(result as any).catch((error) => {
-            console.warn("[GeoLibre] Error during drag drop listener cleanup", error);
-          });
-        }
-      } catch (error) {
-        console.warn("[GeoLibre] Error during drag drop listener cleanup", error);
+      if (unlistenFns.length > 0) {
+        // Each unlisten is async (it invokes the Tauri backend). Use
+        // allSettled so a destroyed webview can't produce unhandled
+        // promise rejections.
+        Promise.allSettled(unlistenFns.map((fn) => fn())).catch(() => {
+          // allSettled never rejects, but guard against unexpected sync throws
+        });
       }
     };
   }, [
