@@ -405,11 +405,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
               // G6 v5 label properties (from BaseNodeStyleProps)
               label: true,
               labelText: (d: any) => {
-                const text = d?.data?.label || d?.data?.id || d?.label || '';
-                if (!text && Math.random() < 0.05) {
-                  console.log('[KG] labelText d:', JSON.stringify(d));
-                }
-                return text;
+                return d?.data?.label || d?.data?.id || d?.label || '';
               },
               labelFontSize: (d: any) => {
                 const freq = d?.data?.frequency || d?.frequency || 0;

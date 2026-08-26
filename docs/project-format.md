@@ -18,6 +18,7 @@ Projects are saved as **`.geolibre.json`** files.
 | `legend`          | object  | Optional Print Layout legend customizations (title, grouping, ordering, per-item rename/hide)                |
 | `printLayout`     | object  | Optional Print Layout composer settings (title, page size, orientation, blocks, atlas); omitted when default  |
 | `storymap`        | object  | Optional scroll-driven story map (chapters and presentation settings); omitted when there are no chapters    |
+| `knowledgegraph`  | object  | Optional NLP-derived knowledge graph (entity nodes and relation edges); omitted when there is no graph       |
 | `widgets`         | array   | Optional Dashboard panel chart widgets (see below); omitted when there are none                              |
 | `dashboardColumns`| number  | Optional Dashboard widget-grid column count (1-6, default 2); omitted when default                          |
 | `styleLibrary`    | array   | Optional project-scoped Style Manager entries (name, tags, kind, `LayerStyle` subset); omitted when empty    |
@@ -160,6 +161,52 @@ enter/exit. The section is omitted entirely when the project has no chapters.
 `flyTo`, `easeTo`, or `jumpTo`. Layer opacity changes reference project layer
 ids. Build and present story maps from **Project → Story Map**, or export a
 self-contained HTML page for static hosting.
+
+## Knowledge graph
+
+A knowledge graph overlays NLP-derived entities and their relations onto the
+map. Each node is a named entity extracted from narrative text; each edge is a
+semantic or syntactic relation between two nodes. Nodes carrying geographic
+references link to POI markers in a companion locations layer. The section is
+omitted entirely when the project has no graph.
+
+```json
+{
+  "title": "Railway narrative",
+  "description": "Entities extracted from a travel narrative",
+  "source": "hanlp_v2",
+  "timestamp": "2024-01-15T00:00:00Z",
+  "nodes": [
+    {
+      "id": "node_LOCATION_北京",
+      "label": "北京",
+      "normalized": "北京",
+      "category": "LOCATION",
+      "frequency": 3,
+      "geoRefs": [{ "sourceBlockIds": ["b7cc18f8"], "location": { "lng": 116.4074, "lat": 39.9042 } }],
+      "mentions": [{ "blockId": "b7cc18f8", "span": [3, 5], "confidence": 0.9999 }]
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge_sem_001",
+      "sourceId": "node_EVENT_畅游",
+      "targetId": "node_LOCATION_北京",
+      "type": "PATIENT",
+      "label": "畅游 → 北京",
+      "confidence": 0.85,
+      "provenance": { "blockId": "b7cc18f8", "evidence": "畅游北京", "source": "srl/畅游", "confidence": 0.85 }
+    }
+  ]
+}
+```
+
+`category` is one of `LOCATION`, `ORGANIZATION`, `PERSON`, `TIME`, `EVENT`,
+`CONCEPT`, `ARTIFACT`; `type` is one of `SEMANTIC`, `AGENT`, `PATIENT`,
+`LOCATION_AT`, `TIME_AT`, `MODIFIER`, `COORDINATION`. The graph is typically
+produced by an external NLP pipeline and imported via **Project → Knowledge
+Graph**; see [Knowledge Graph](user-guide/knowledge-graph.md) for the full
+schema and import workflow.
 
 ## Dashboard widgets
 

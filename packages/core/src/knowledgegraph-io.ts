@@ -26,9 +26,17 @@ export function serializeKnowledgeGraphJson(
  */
 export function parseKnowledgeGraphJson(text: string): KnowledgeGraph {
   const data = JSON.parse(text) as unknown;
+  const record =
+    data && typeof data === "object"
+      ? (data as { knowledgeGraph?: unknown; knowledgegraph?: unknown })
+      : null;
+  // Accept either a bare knowledge graph object or a full `.geolibre.json`
+  // project. Match both the camelCase (`knowledgeGraph`, external tools) and
+  // lowercase (`knowledgegraph`, GeoLibre standard) field names, mirroring
+  // `parseProject` so a saved project round-trips through import.
   const candidate =
-    data && typeof data === "object" && "knowledgeGraph" in (data as object)
-      ? (data as { knowledgeGraph: unknown }).knowledgeGraph
+    record && ("knowledgeGraph" in record || "knowledgegraph" in record)
+      ? (record.knowledgeGraph ?? record.knowledgegraph)
       : data;
   const normalized = normalizeKnowledgeGraph(candidate);
   if (!normalized) {

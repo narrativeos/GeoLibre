@@ -381,6 +381,10 @@ function manualChunks(id: string): string | undefined {
   // graph.
   if (id.includes("/node_modules/cesium/") || id.includes("/node_modules/@cesium/"))
     return "cesium";
+  // @antv/g6 (the knowledge graph engine) is only reachable through the lazy
+  // KnowledgeGraphViz import; keep it in its own lazily-fetched chunk so the
+  // graph engine stays off the offline-critical boot graph, like Cesium/DuckDB.
+  if (id.includes("@antv/g6")) return "knowledgegraph";
   // Returning undefined hands remaining node_modules back to Rollup's default
   // chunking. We intentionally do not group them into a single "vendor" chunk:
   // that produced a circular manual-chunks warning. Do not re-add a catch-all
@@ -742,6 +746,9 @@ function pwaPlugin(): Plugin[] {
     // lowercase glob misses on case-sensitive matchers.
     "**/cesium-*",
     "**/Cesium-*",
+    // @antv/g6 (knowledge graph engine) — lazily fetched when the KG panel opens,
+    // so it is CacheFirst-cached on first use rather than bloating the precache.
+    "**/knowledgegraph-*.js",
     // h5wasm's ~5.6 MB single-file chunk (embedded libhdf5) for the local
     // NetCDF/HDF reader. Lazily imported when a user opens a local file, so it
     // is CacheFirst-cached on first use rather than bloating the precache.

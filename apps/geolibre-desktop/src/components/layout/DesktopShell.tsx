@@ -125,8 +125,13 @@ import { wikipediaLang } from "../../lib/knowledge";
 import { registerXyzTileProtocol } from "../../lib/xyz-url";
 import { useEmbedBridge } from "../../hooks/useEmbedBridge";
 import { useRasterIdentify } from "../../hooks/useRasterIdentify";
-import { KnowledgeGraphViz } from "../knowledgegraph/KnowledgeGraphViz";
 import { KnowledgeGraphEditor } from "../knowledgegraph/KnowledgeGraphEditor";
+// The knowledge graph visualization pulls in @antv/g6 (a heavy graph engine).
+// Lazy-load it so the engine stays off the offline-critical boot graph, matching
+// how Cesium/DuckDB are code-split; the chunk is fetched only when the panel opens.
+const KnowledgeGraphViz = lazy(() =>
+  import("../knowledgegraph/KnowledgeGraphViz").then((m) => ({ default: m.KnowledgeGraphViz })),
+);
 import { useNetcdfIdentify } from "../../hooks/useNetcdfIdentify";
 import { useCogSpectralIdentify } from "../../hooks/useCogSpectralIdentify";
 import {
@@ -723,6 +728,9 @@ export function DesktopShell({
   const projectGeneration = useAppStore((s) => s.projectGeneration);
   const pythonConsoleOpen = useAppStore((s) => s.ui.pythonConsoleOpen);
   const setPythonConsoleOpen = useAppStore((s) => s.setPythonConsoleOpen);
+  // Gate the lazy knowledge-graph chunk on panel visibility so @antv/g6 is only
+  // fetched when the user actually opens the panel (see the lazy() import above).
+  const knowledgegraphVizEnabled = useAppStore((s) => s.ui.knowledgegraphVizEnabled);
   const sqlWorkspaceOpen = useAppStore((s) => s.ui.sqlWorkspaceOpen);
   const setSqlWorkspaceOpen = useAppStore((s) => s.setSqlWorkspaceOpen);
   // Register the Browser as a movable/dockable right panel; its body is portaled
@@ -2873,7 +2881,11 @@ export function DesktopShell({
           onCancel={commentTool.cancelPendingComment}
         />
       )}
-      <KnowledgeGraphViz mapControllerRef={mapControllerRef} />
+      {knowledgegraphVizEnabled && (
+        <Suspense fallback={null}>
+          <KnowledgeGraphViz mapControllerRef={mapControllerRef} />
+        </Suspense>
+      )}
       <KnowledgeGraphEditor mapControllerRef={mapControllerRef} />
     </div>
   );
