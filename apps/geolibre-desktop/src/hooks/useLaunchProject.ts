@@ -1,19 +1,18 @@
 import { parseProject, useAppStore, type GeoLibreProject } from "@geolibre/core";
 import { invoke } from "@tauri-apps/api/core";
 import { isTauri } from "../lib/tauri-io";
+import { initialNativeProjectPath } from "../lib/native-project-open";
 import { useEffect, useRef, useState } from "react";
 
 /**
- * Synchronously read the CLI launch project path injected by the Rust side
- * into `window.__TAURI_LAUNCH_PROJECT_PATH`. This is set during window
- * creation (before the first render) so both `useLaunchProject` and
- * `useStartupProject` can read it synchronously during render, avoiding
+ * Synchronously read the project path supplied at launch (command-line
+ * argument or OS file association). `main.tsx` drains the native queue via
+ * `initializeNativeProjectOpen` before the first render, so this is settled
+ * by the time both `useLaunchProject` and `useStartupProject` run, avoiding
  * any race condition.
  */
 export function getLaunchProjectPath(): string | null {
-  if (typeof window === "undefined") return null;
-  const val = (window as any).__TAURI_LAUNCH_PROJECT_PATH;
-  return typeof val === "string" ? val : null;
+  return initialNativeProjectPath();
 }
 
 export function hasLaunchProject(): boolean {

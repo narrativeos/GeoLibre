@@ -2,7 +2,7 @@
 
 Beyond the [Add Data](adding-data.md) menu, GeoLibre connects to several hosted catalogs and imagery providers through dedicated panels and plugins. This page is a map of what is available and where to find it.
 
-![Planetary Computer panel](https://data.geolibre.app/images/geolibre-planetary-computer.webp)
+![Planetary Computer panel](https://assets.geolibre.app/images/geolibre-planetary-computer.webp)
 
 ## Cloud catalogs
 
@@ -56,6 +56,8 @@ The **Web Services** submenu of the [Plugins menu](plugins.md) bundles four Unit
 | Integration | Where | What it does |
 | --- | --- | --- |
 | **Historical Imagery** | Plugins menu | Browse historical Esri World Imagery snapshots. |
+| **Vantor Open Data** | Plugins → Web Services | Search disaster-event satellite imagery, filter pre/post-event scenes by map extent, visualize Cloud-Optimized GeoTIFFs, and download selected scenes. |
+| **Planet Open Data** | Plugins → Web Services | Browse Planet Labs PBC disaster data releases through the STAC Catalogs interface, with the public disaster catalog selected by default. |
 | **Street View** | Plugins menu | View Google Street View and Mapillary street-level imagery. Needs provider credentials (see [Getting Started](../getting-started.md#optional-imagery-credentials)). |
 
 ## Time series and comparison

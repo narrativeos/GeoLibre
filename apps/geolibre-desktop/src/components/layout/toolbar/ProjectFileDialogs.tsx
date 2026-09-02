@@ -57,6 +57,41 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
   return (
     <>
       <Dialog
+        open={projectFiles.droppedProjectPrompt !== null}
+        onOpenChange={(open: boolean) => {
+          if (!open) void projectFiles.resolveDroppedProjectPrompt("cancel");
+        }}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t("toolbar.fileDrop.savePromptTitle")}</DialogTitle>
+            <DialogDescription>{t("toolbar.fileDrop.savePromptDescription")}</DialogDescription>
+          </DialogHeader>
+          <div className="flex justify-end gap-2">
+            <Button
+              variant="outline"
+              disabled={projectFiles.droppedProjectSaving}
+              onClick={() => void projectFiles.resolveDroppedProjectPrompt("cancel")}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={projectFiles.droppedProjectSaving}
+              onClick={() => void projectFiles.resolveDroppedProjectPrompt("discard")}
+            >
+              {t("newProject.doNotSave")}
+            </Button>
+            <Button
+              disabled={projectFiles.droppedProjectSaving}
+              onClick={() => void projectFiles.resolveDroppedProjectPrompt("save")}
+            >
+              {t("common.save")}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+      <Dialog
         open={projectFiles.projectUrlDialogOpen}
         onOpenChange={projectFiles.handleProjectUrlDialogOpenChange}
       >
@@ -250,9 +285,11 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
             <DialogTitle>{t("toolbar.item.embedVectorTitle")}</DialogTitle>
             <DialogDescription>
               {t(
-                projectFiles.embedVectorDataPrompt?.desktop
+                projectFiles.embedVectorDataPrompt?.allowFileReferences
                   ? "toolbar.item.embedVectorDescDesktop"
-                  : "toolbar.item.embedVectorDesc",
+                  : projectFiles.embedVectorDataPrompt?.desktop
+                    ? "toolbar.item.embedVectorDescMas"
+                    : "toolbar.item.embedVectorDesc",
                 {
                   count: projectFiles.embedVectorDataPrompt?.count ?? 0,
                   size: formatByteSize(projectFiles.embedVectorDataPrompt?.bytes ?? 0),
@@ -277,16 +314,19 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
             >
               {t("common.cancel")}
             </Button>
-            <Button
-              variant="outline"
-              onClick={() => projectFiles.resolveEmbedVectorDataPrompt("noembed")}
-            >
-              {t(
-                projectFiles.embedVectorDataPrompt?.desktop
-                  ? "toolbar.item.embedVectorReferenceButton"
-                  : "toolbar.item.embedVectorSkipButton",
-              )}
-            </Button>
+            {projectFiles.embedVectorDataPrompt?.allowFileReferences ||
+            !projectFiles.embedVectorDataPrompt?.desktop ? (
+              <Button
+                variant="outline"
+                onClick={() => projectFiles.resolveEmbedVectorDataPrompt("noembed")}
+              >
+                {t(
+                  projectFiles.embedVectorDataPrompt?.desktop
+                    ? "toolbar.item.embedVectorReferenceButton"
+                    : "toolbar.item.embedVectorSkipButton",
+                )}
+              </Button>
+            ) : null}
             <Button onClick={() => projectFiles.resolveEmbedVectorDataPrompt("embed")}>
               {t("toolbar.item.embedVectorEmbedButton")}
             </Button>

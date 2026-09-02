@@ -5,6 +5,7 @@ export * from "./hyperlink";
 export * from "./photo";
 export * from "./ellipsoids";
 export * from "./regional-basemaps";
+export * from "./cesium-imagery";
 export * from "./geojson-z";
 export * from "./color-ramp";
 export * from "./paths";
@@ -14,8 +15,12 @@ export * from "./vector-color";
 export * from "./expressions";
 export * from "./external-native-paint";
 export * from "./attribute-form";
+export * from "./popup";
 export * from "./joins";
 export * from "./virtual-fields";
+export * from "./quick-filters";
+export * from "./capabilities";
+export * from "./deployment-capabilities";
 export * from "./selection";
 export * from "./selection-actions";
 export * from "./scale-units";
@@ -27,6 +32,7 @@ export * from "./layer-library";
 export * from "./layer-defaults";
 export * from "./layer-style-clipboard";
 export * from "./layer-groups";
+export * from "./pixel-format";
 export * from "./print-layout-config";
 export { createSampleStoryMap } from "./storymap-sample";
 export {
@@ -49,12 +55,14 @@ export {
   canRedoProjectRestore,
   canUndoProjectRestore,
   DEFAULT_COLLABORATION_STATE,
+  IDENTIFY_ALL_LAYERS_ID,
   projectPathLabel,
   registerProjectRestoreHistory,
   subscribeProjectRestoreHistory,
   redo,
   undo,
   useAppStore,
+  useAppCapability,
   type AppState,
   type ConversionToolKind,
   type GpsStatusFix,
@@ -117,6 +125,7 @@ export {
   type ReverseGeocodeDisplay,
 } from "./geocoding";
 export {
+  getBuildEnvironment,
   getCesiumIonToken,
   getGoogleMapsApiKey,
   getMapboxAccessToken,

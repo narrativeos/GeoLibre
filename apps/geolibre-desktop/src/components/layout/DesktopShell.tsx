@@ -60,6 +60,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -77,6 +78,7 @@ import { useProjectFileActions } from "../../hooks/useProjectFileActions";
 import { useProjectHistory } from "../../hooks/useProjectHistory";
 import {
   isRasterFileName,
+  isGeoLibreProjectFileName,
   isTauri,
   loadDroppedPhotoFiles,
   loadDroppedPhotoPaths,
@@ -89,6 +91,7 @@ import {
   isLoadedModel,
   loadDroppedVectorFiles,
   loadDroppedVectorPaths,
+  readLocalFileText,
   type DroppedRaster,
 } from "../../lib/tauri-io";
 import { buildKmlModelLayer } from "../../lib/kml-model-layer";
@@ -107,6 +110,7 @@ import {
   OSM_PBF_SIZE_WARN_BYTES,
 } from "../../lib/osm-pbf-loader";
 import { restoreLocalFileLayers } from "../../lib/restore-local-layers";
+import { listenForNativeProjectOpen } from "../../lib/native-project-open";
 import {
   createAppAPI,
   getPluginManager,
@@ -132,6 +136,7 @@ import { KnowledgeGraphEditor } from "../knowledgegraph/KnowledgeGraphEditor";
 const KnowledgeGraphViz = lazy(() =>
   import("../knowledgegraph/KnowledgeGraphViz").then((m) => ({ default: m.KnowledgeGraphViz })),
 );
+import { useGlobalRasterIdentify } from "../../hooks/useGlobalRasterIdentify";
 import { useNetcdfIdentify } from "../../hooks/useNetcdfIdentify";
 import { useCogSpectralIdentify } from "../../hooks/useCogSpectralIdentify";
 import {
@@ -571,6 +576,22 @@ export function DesktopShell({
   onMapReady,
 }: DesktopShellProps) {
   const { t } = useTranslation();
+  const identifyRasterLayerAt = useGlobalRasterIdentify();
+  const identifyAllLabels = useMemo(
+    () => ({
+      title: (count: number) => t("map.identifyAll.title", { count }),
+      resultCount: (count: number) => t("map.identifyAll.resultCount", { count }),
+      featureFallback: (index: number) => t("map.identifyAll.featureFallback", { index }),
+      pixel: t("map.identifyAll.pixel"),
+      expandAll: t("map.identifyAll.expandAll"),
+      collapseAll: t("map.identifyAll.collapseAll"),
+      loadingTitle: t("map.identifyAll.loadingTitle"),
+      loading: t("map.identifyAll.loading"),
+      errorLabel: t("map.identifyAll.errorLabel"),
+      error: t("map.identifyAll.error"),
+    }),
+    [t],
+  );
   const shellRef = useRef<HTMLDivElement>(null);
   const verticalResizeGuideRef = useRef<HTMLDivElement>(null);
   // Push the translated bookmark labels into the framework-agnostic plugins
@@ -723,6 +744,8 @@ export function DesktopShell({
   const addImageOverlayLayer = useAppStore((s) => s.addImageOverlayLayer);
   const addTileLayer = useAppStore((s) => s.addTileLayer);
   const addLayerGroup = useAppStore((s) => s.addLayerGroup);
+  const moveLayerGroupToGroup = useAppStore((s) => s.moveLayerGroupToGroup);
+  const moveLayerToGroup = useAppStore((s) => s.moveLayerToGroup);
   const { isActive: isPluginActive, toggle: togglePlugin } = usePluginRegistry();
   const addLayer = useAppStore((s) => s.addLayer);
   const projectGeneration = useAppStore((s) => s.projectGeneration);
@@ -741,6 +764,24 @@ export function DesktopShell({
   // Browser panel, so their "open recent" calls coordinate their aborts (two
   // instances would race). Lifted here for the same reason as `collaboration`.
   const projectFiles = useProjectFileActions(mapControllerRef);
+  const projectFilesRef = useRef(projectFiles);
+  projectFilesRef.current = projectFiles;
+  useEffect(() => {
+    let disposed = false;
+    let stopListening: (() => void) | null = null;
+    void listenForNativeProjectOpen((path) => projectFilesRef.current.handleNativeProjectOpen(path))
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stopListening = unlisten;
+      })
+      .catch((error: unknown) => {
+        console.error("[GeoLibre] Could not listen for opened project files", error);
+      });
+    return () => {
+      disposed = true;
+      stopListening?.();
+    };
+  }, []);
   const notebookOpen = useAppStore((s) => s.ui.notebookOpen);
   const storymapPresenting = useAppStore((s) => s.ui.storymapPresenting);
   // A plugin panel docks at one of four positions beside the Layers/Style
@@ -1357,7 +1398,20 @@ export function DesktopShell({
       // Frame ids for each time-animated overlay sequence (keyed by the loader's
       // group marker), so they can be gathered into one layer group afterward.
       const frameGroups = new Map<string, string[]>();
+      // KML Folder ancestry becomes nested GeoLibre groups. Prefix keys with
+      // the source path so identically named folders from separate files do not
+      // get combined when several files are imported in one batch.
+      const kmlGroups = new Map<string, string>();
+      // GeoJSON layer ids contributed by each source file. A folder-aware KML
+      // splits into one layer per placemark, so the final fit needs every id
+      // from that file to frame the whole import rather than one placemark.
+      const layerIdsBySource = new Map<string, string[]>();
+      // Tracked across every record kind (not just the GeoJSON ones) so a file
+      // whose placemarks are followed by an overlay or model is still
+      // recognized as the last source imported.
+      let lastSourcePath: string | null = null;
       for (const layer of importedLayers) {
+        if (layer.path) lastSourcePath = layer.path;
         if (isLoadedKmlSuperOverlay(layer)) {
           lastLayerId = addTileLayer(layer.name || layerNameFromPath(layer.path), {
             tiles: [layer.url],
@@ -1414,17 +1468,42 @@ export function DesktopShell({
           nonGeographic.push(layerName);
           console.warn(
             `[GeoLibre] "${layerName}" declares geographic coordinates but its values are out of range ` +
-              `(max |x| ${Math.round(offRange.maxAbsX).toLocaleString()}, max |y| ${Math.round(offRange.maxAbsY).toLocaleString()} ` +
+              `(max |x| ${Math.round(offRange.maxAbsX).toLocaleString()}, max |y| ${Math.round(
+                offRange.maxAbsY,
+              ).toLocaleString()} ` +
               `over ${offRange.sampled.toLocaleString()} sampled coordinates). The file's CRS is almost certainly ` +
               `mislabelled — reproject it, or correct its .prj/crs, and load it again.`,
           );
         }
         lastLayerId = addGeoJsonLayer(layerName, layer.data, layer.path);
+        if (layer.path) {
+          const sourceIds = layerIdsBySource.get(layer.path) ?? [];
+          sourceIds.push(lastLayerId);
+          layerIdsBySource.set(layer.path, sourceIds);
+        }
+        if (layer.groupPath?.length) {
+          let parentId: string | null = null;
+          const pathParts: string[] = [];
+          for (const folderName of layer.groupPath) {
+            pathParts.push(folderName);
+            const key = `${layer.path}\0${pathParts.join("\0")}`;
+            let groupId = kmlGroups.get(key);
+            if (!groupId) {
+              groupId = addLayerGroup(folderName);
+              if (parentId) moveLayerGroupToGroup(groupId, parentId);
+              kmlGroups.set(key, groupId);
+            }
+            parentId = groupId;
+          }
+          if (parentId) moveLayerToGroup(lastLayerId, parentId);
+        }
       }
 
       setCrsWarning(
         nonGeographic.length > 0
-          ? t("addData.nonGeographicCoordinates", { names: nonGeographic.join(", ") })
+          ? t("addData.nonGeographicCoordinates", {
+              names: nonGeographic.join(", "),
+            })
           : null,
       );
 
@@ -1445,6 +1524,28 @@ export function DesktopShell({
       // stepped through immediately, without the user hunting for the plugin.
       if (hasTimeAnimation && !isPluginActive(TIME_SLIDER_PLUGIN_ID)) {
         togglePlugin(TIME_SLIDER_PLUGIN_ID, createAppAPI(mapControllerRef));
+      }
+
+      // A folder-aware KML becomes one layer per placemark, so framing the last
+      // layer alone would open on a single point. Combine the extents of every
+      // layer the last source contributed and fit that instead.
+      const sourceLayerIds = lastSourcePath ? (layerIdsBySource.get(lastSourcePath) ?? []) : [];
+      if (sourceLayerIds.length > 1) {
+        const sourceLayerIdSet = new Set(sourceLayerIds);
+        const bounds = useAppStore
+          .getState()
+          .layers.filter((layer) => sourceLayerIdSet.has(layer.id))
+          .map(getLayerBounds)
+          .filter((value): value is [number, number, number, number] => value !== null);
+        if (bounds.length) {
+          mapControllerRef.current?.fitBounds([
+            Math.min(...bounds.map((value) => value[0])),
+            Math.min(...bounds.map((value) => value[1])),
+            Math.max(...bounds.map((value) => value[2])),
+            Math.max(...bounds.map((value) => value[3])),
+          ]);
+          return;
+        }
       }
 
       const importedLayer = useAppStore.getState().layers.find((layer) => layer.id === lastLayerId);
@@ -1474,6 +1575,8 @@ export function DesktopShell({
       addTileLayer,
       addLayer,
       addLayerGroup,
+      moveLayerGroupToGroup,
+      moveLayerToGroup,
       isPluginActive,
       togglePlugin,
       t,
@@ -1496,7 +1599,9 @@ export function DesktopShell({
         // pyramid, which a path-less browser File cannot support.
         const layers =
           paths.length === imports.length
-            ? await loadDroppedVectorPaths(paths, { onLargeDataset: confirmLargeVectorDataset })
+            ? await loadDroppedVectorPaths(paths, {
+                onLargeDataset: confirmLargeVectorDataset,
+              })
             : await loadDroppedVectorFiles(
                 imports.map(({ file }) => file),
                 {
@@ -1628,12 +1733,15 @@ export function DesktopShell({
   // Dropping a file adds a layer to the project, so it belongs with the menus,
   // shortcuts, and command palette the viewer preset switches off — otherwise
   // drag and drop is a way back into authoring that the read-only chrome never
-  // advertises. Both drop paths are gated: the Tauri native listener here and
-  // the webview handlers below.
-  const viewerReadOnly = layoutOptions.viewer;
+  // advertises. A deployment that withheld `data:add` closes the same door for
+  // the same reason: hiding the Add Data menu means nothing if a file dragged
+  // onto the map still loads (issue #1673). Both drop paths are gated: the
+  // Tauri native listener here and the webview handlers below.
+  const deploymentCapabilities = useAppStore((s) => s.deploymentCapabilities);
+  const dropDisabled = layoutOptions.viewer || !deploymentCapabilities.has("data:add");
 
   useEffect(() => {
-    if (!isTauri() || viewerReadOnly) return;
+    if (!isTauri() || dropDisabled) return;
 
     let unlistenFns: Array<() => void | Promise<void>> = [];
     let disposed = false;
@@ -1678,6 +1786,23 @@ export function DesktopShell({
 
           try {
             const paths = event.payload.paths ?? [];
+            const projectPaths = paths.filter(isGeoLibreProjectFileName);
+            if (projectPaths.length > 0) {
+              if (!deploymentCapabilities.has("project:edit")) {
+                throw new Error(t("toolbar.error.projectDropNotAllowed"));
+              }
+              if (paths.length !== 1) {
+                throw new Error(t("toolbar.error.multipleProjectDrop"));
+              }
+              const projectPath = projectPaths[0];
+              if (!projectPath) return;
+              await projectFilesRef.current.handleDroppedProject(
+                await readLocalFileText(projectPath),
+                projectPath,
+              );
+              setDropMessage(null);
+              return;
+            }
             // OSM PBF files split into three layers, so they bypass the normal
             // single-FeatureCollection pipeline (which would otherwise route a
             // .pbf to DuckDB ST_Read and merge it).
@@ -1738,7 +1863,9 @@ export function DesktopShell({
                   setDropError(
                     err instanceof OsmPbfTooLargeError
                       ? t("toolbar.error.osmPbfTooLarge")
-                      : `Could not parse ${name}: ${err instanceof Error ? err.message : String(err)}`,
+                      : `Could not parse ${name}: ${
+                          err instanceof Error ? err.message : String(err)
+                        }`,
                   );
                 }
               }
@@ -1835,45 +1962,53 @@ export function DesktopShell({
     addDroppedRasters,
     addDroppedPhotos,
     addGeoJsonLayer,
-    viewerReadOnly,
+    deploymentCapabilities,
+    dropDisabled,
     t,
   ]);
 
   const handleDragEnter = useCallback(
     (event: DragEvent<HTMLDivElement>) => {
-      if (viewerReadOnly || !hasDroppedFiles(event)) return;
+      if (dropDisabled || !hasDroppedFiles(event)) return;
       event.preventDefault();
       dragDepthRef.current += 1;
       setIsDraggingFiles(true);
     },
-    [viewerReadOnly],
+    [dropDisabled],
   );
 
   const handleDragOver = useCallback(
     (event: DragEvent<HTMLDivElement>) => {
       // Leaving the default action in place makes the browser refuse the drop,
-      // so the overlay never appears and nothing is imported.
-      if (viewerReadOnly || !hasDroppedFiles(event)) return;
+      // so the overlay never appears and nothing is imported. A drop we will
+      // *not* import still has to be cancelled here, though: the browser's own
+      // default is to navigate the tab to the dropped file, which would take a
+      // viewer or a locked-down kiosk out of the app entirely. Cancel either
+      // way, and say so with the cursor.
+      if (!hasDroppedFiles(event)) return;
       event.preventDefault();
-      event.dataTransfer.dropEffect = "copy";
+      event.dataTransfer.dropEffect = dropDisabled ? "none" : "copy";
     },
-    [viewerReadOnly],
+    [dropDisabled],
   );
 
   const handleDragLeave = useCallback(
     (event: DragEvent<HTMLDivElement>) => {
-      if (viewerReadOnly || !hasDroppedFiles(event)) return;
+      if (dropDisabled || !hasDroppedFiles(event)) return;
       event.preventDefault();
       dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
       if (dragDepthRef.current === 0) setIsDraggingFiles(false);
     },
-    [viewerReadOnly],
+    [dropDisabled],
   );
 
   const handleDrop = useCallback(
     async (event: DragEvent<HTMLDivElement>) => {
-      if (viewerReadOnly || !hasDroppedFiles(event)) return;
+      if (!hasDroppedFiles(event)) return;
+      // Cancel before the capability check, for the same reason as dragover:
+      // an uncancelled drop navigates away from the app.
       event.preventDefault();
+      if (dropDisabled) return;
       dragDepthRef.current = 0;
       setIsDraggingFiles(false);
       setDropError(null);
@@ -1885,6 +2020,20 @@ export function DesktopShell({
 
       try {
         const allFiles = Array.from(event.dataTransfer.files);
+        const projectFilesInDrop = allFiles.filter((file) => isGeoLibreProjectFileName(file.name));
+        if (projectFilesInDrop.length > 0) {
+          if (!deploymentCapabilities.has("project:edit")) {
+            throw new Error(t("toolbar.error.projectDropNotAllowed"));
+          }
+          if (allFiles.length !== 1) {
+            throw new Error(t("toolbar.error.multipleProjectDrop"));
+          }
+          const projectFile = projectFilesInDrop[0];
+          if (!projectFile) return;
+          await projectFilesRef.current.handleDroppedProject(await projectFile.text(), null);
+          setDropMessage(null);
+          return;
+        }
         // OSM PBF files produce three separate layers (points/lines/polygons),
         // so they bypass the single-FeatureCollection vector drop pipeline.
         // Handle them first, then run the rest through the normal pipeline —
@@ -1917,7 +2066,9 @@ export function DesktopShell({
             setDropError(
               err instanceof OsmPbfTooLargeError
                 ? t("toolbar.error.osmPbfTooLarge")
-                : `Could not parse ${file.name}: ${err instanceof Error ? err.message : String(err)}`,
+                : `Could not parse ${file.name}: ${
+                    err instanceof Error ? err.message : String(err)
+                  }`,
             );
             continue;
           }
@@ -1984,7 +2135,8 @@ export function DesktopShell({
       addDroppedRasters,
       addDroppedPhotos,
       addGeoJsonLayer,
-      viewerReadOnly,
+      deploymentCapabilities,
+      dropDisabled,
       t,
     ],
   );
@@ -2360,6 +2512,7 @@ export function DesktopShell({
                   forceBuiltinCollapsed={storymapPresenting}
                   renderBuiltin={({ collapsed, onCollapsedChange }) => (
                     <LayerPanel
+                      themeMode={themeMode}
                       mapControllerRef={mapControllerRef}
                       collaborationApi={collaboration}
                       onResizeStart={startLayerPanelResize}
@@ -2384,9 +2537,13 @@ export function DesktopShell({
             ) : layoutOptions.layerPanelVisible ? (
               <SectionErrorBoundary label="Layer panel" displayName={t("shell.section.layerPanel")}>
                 {layoutOptions.viewer ? (
-                  <ViewerLayerPanel />
+                  <ViewerLayerPanel
+                    mapControllerRef={mapControllerRef}
+                    mapReadyGeneration={mapReadyGeneration}
+                  />
                 ) : (
                   <LayerPanel
+                    themeMode={themeMode}
                     mapControllerRef={mapControllerRef}
                     collaborationApi={collaboration}
                     onResizeStart={startLayerPanelResize}
@@ -2447,6 +2604,8 @@ export function DesktopShell({
               <MapCanvas
                 canUseRemoteElevation={hasElevationConsent}
                 controllerRef={mapControllerRef}
+                identifyAllLabels={identifyAllLabels}
+                identifyRasterLayerAt={identifyRasterLayerAt}
                 onMapDiagnosticEvent={handleMapDiagnosticEvent}
                 onControllerReady={handleMapControllerReady}
               />
@@ -2538,7 +2697,9 @@ export function DesktopShell({
                   const file = new File([bytes as BlobPart], fileName ?? `${name}.tif`, {
                     type: "image/tiff",
                   });
-                  await addRasterToMap(createAppAPI(mapControllerRef), file, { name });
+                  await addRasterToMap(createAppAPI(mapControllerRef), file, {
+                    name,
+                  });
                 }}
               />
             </Suspense>
@@ -2643,6 +2804,7 @@ export function DesktopShell({
                   renderBuiltin={({ collapsed, onCollapsedChange }) => (
                     <StylePanel
                       mapControllerRef={mapControllerRef}
+                      mapReadyGeneration={mapReadyGeneration}
                       onResizeStart={startStylePanelResize}
                       openRequest={stylePanelOpenRequest}
                       collapsed={collapsed}
@@ -2664,6 +2826,7 @@ export function DesktopShell({
               <SectionErrorBoundary label="Style panel" displayName={t("shell.section.stylePanel")}>
                 <StylePanel
                   mapControllerRef={mapControllerRef}
+                  mapReadyGeneration={mapReadyGeneration}
                   onResizeStart={startStylePanelResize}
                   openRequest={stylePanelOpenRequest}
                   autoCollapse={
