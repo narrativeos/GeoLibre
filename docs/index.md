@@ -12,7 +12,8 @@ hide:
       GeoLibre runs everywhere you do, in the web browser, on the desktop, on
       mobile, and inside Jupyter notebooks, all while keeping your data local
       and private. It is built with Tauri, React, TypeScript, MapLibre GL JS,
-      DuckDB-WASM Spatial, and deck.gl, with fast local and cloud-native data
+      DuckDB-WASM Spatial, and deck.gl, with four interchangeable rendering
+      engines, fast local and cloud-native data
       work, project files, styling, plugins, and modern geospatial workflows.
     </p>
     <div class="hero__actions">
@@ -103,7 +104,7 @@ Build interactive maps in RStudio, Quarto, R Markdown, and Shiny with the [`geol
 <div class="feature-card" markdown>
 ### AI Assistant
 
-Chat with your data: a natural-language [assistant](user-guide/ai-assistant.md) that turns plain-English requests into GeoLibre operations — Spatial SQL, symbology, add or remove data, and map control — applied through the app so they stay auditable and undoable. Provider-pluggable (Google Gemini, Anthropic, OpenAI) with your own API key, disabled until configured.
+Chat with your data: a natural-language [assistant](user-guide/ai-assistant.md) that turns plain-English requests into GeoLibre operations — Spatial SQL, symbology, add or remove data, and map control — applied through the app so they stay auditable and undoable. Provider-pluggable (Google Gemini, Anthropic, OpenAI, OpenRouter, Vercel AI Gateway, TrustedRouter, Amazon Bedrock, a local Ollama, or any OpenAI-compatible endpoint) with your own credentials, disabled until configured.
 </div>
 
 <div class="feature-card" markdown>
@@ -143,15 +144,15 @@ Open a project by passing a public `.geolibre.json` URL with the `url` query par
 https://web.geolibre.app/?url=https://share.geolibre.app/giswqs/3d-tiles.geolibre.json
 ```
 
-You can also open hosted data directly. `data` accepts GeoJSON, GeoParquet, PMTiles, REST endpoints returning GeoJSON or ZIP, ZIP archives containing multiple GeoJSON files, and COGs. Add `style` to apply hosted vector or raster symbology:
+You can also open hosted data directly. `data` accepts GeoJSON, GeoParquet, PMTiles, COGs, LiDAR point clouds (LAS, LAZ, COPC, or an EPT `ept.json`), REST endpoints returning GeoJSON or ZIP, and ZIP archives containing multiple GeoJSON files. Add `style` to apply hosted vector or raster symbology:
 
 ```text
 https://web.geolibre.app/?data=https://assets.geolibre.app/data/places.geojson&style=https://assets.geolibre.app/data/sample.style.json
 ```
 
-Vector layers can produce a compatible file from **Layer actions → Styles → Export GeoLibre URL style**, and apply it again with **Import style (GeoLibre URL / Mapbox GL / SLD / QML)…**.
+Vector layers can produce a compatible file from **Layer actions → Styles → Export GeoLibre URL style**, and apply it again with **Import style from file (GeoLibre URL / Mapbox GL / SLD / QML)…**, or with **Import style from text…** by pasting the style itself.
 
-For narrow embeds, add `?layout=compact` to the demo URL to use icon-only toolbar buttons and hide project metadata:
+For narrow embeds, add `&layout=compact` to the demo URL to use icon-only toolbar buttons and hide project metadata:
 
 ```text
 https://web.geolibre.app/?url=https://share.geolibre.app/giswqs/3d-tiles.geolibre.json&layout=compact
@@ -174,7 +175,7 @@ For a fully chrome-free, map-only embed, add `&maponly` to hide the toolbar menu
 https://web.geolibre.app/?url=https://share.geolibre.app/giswqs/3d-tiles.geolibre.json&maponly
 ```
 
-For a read-only embed that viewers can still explore, use `&layout=viewer`. It keeps the Layers list, View and Controls menus, basemaps, and search/identify, and hides everything that would change the project:
+For a read-only embed that viewers can still explore, use `&layout=viewer`. It keeps the Layers list, View and Controls menus, basemaps, and search/identify, and hides everything that would change the project (add `&draw` to let readers sketch with the geometry editor; see [Drawing in a viewer embed](user-guide/embedding.md#drawing-in-a-viewer-embed)):
 
 ```text
 https://web.geolibre.app/?url=https://share.geolibre.app/giswqs/3d-tiles.geolibre.json&layout=viewer
@@ -190,8 +191,9 @@ Other parameters control the toolbar, panels, and theme. See [Embedding & Sharin
 GeoLibre is **stable and in active development**, with regular releases on
 [GitHub](https://github.com/opengeos/GeoLibre/releases). For the complete,
 current inventory see [Features](features.md); for how GeoLibre compares to
-QGIS, ArcGIS, Felt, and kepler.gl, see the [Comparison](comparison.md); for the
-full release history and what comes next, see the [Roadmap](roadmap.md).
+QGIS, ArcGIS, CARTO, Felt, kepler.gl, and Google Earth, see the
+[Comparison](comparison.md); for the full release history and what comes next,
+see the [Roadmap](roadmap.md).
 
 ### What ships today
 
@@ -201,7 +203,8 @@ full release history and what comes next, see the [Roadmap](roadmap.md).
 - **SQL and scripting** — the SQL Workspace for DuckDB Spatial SQL (with PGlite PostGIS and Apache Sedona engines), a docked Notebook panel running Jupyter beside the map (JupyterLite on the web, a JupyterLab server on desktop), a natural-language AI assistant, and an in-app Python Console.
 - **Field and collaboration** — a Field Collection tool for point, line, and polygon observations, real-time multi-user collaboration, and a scroll-driven story map builder.
 - **Map surface** — multi-provider geocoding, the Time Slider plugin, a Controls menu (Measure, Bookmark, Minimap, View State), Layout settings, runtime environment variables, and diagnostics.
-- **3D and planetary** — a CesiumJS 3D globe view for any secondary map pane, a multi-map grid of synchronized views, a free-flight camera, and planetary mapping for the Moon, Mars, Mercury, Venus, the Galilean moons, Titan, Pluto, and Charon, with a per-project ellipsoid driving measurements.
+- **[Four rendering engines](user-guide/rendering-engines.md)** — MapLibre GL JS by default, plus Mapbox GL JS, CesiumJS, and the ArcGIS Maps SDK for JavaScript. Any engine can draw the primary map or an individual split pane, and the same project state follows each switch.
+- **3D and planetary** — native Cesium globes and ArcGIS 3D scenes, globe projections in MapLibre and Mapbox, a multi-map grid of synchronized views, a free-flight camera, and planetary mapping for the Moon, Mars, Mercury, Venus, the Galilean moons, Titan, Pluto, and Charon, with a per-project ellipsoid driving measurements.
 - **Styling and labeling** — a rule-based renderer with per-rule symbol properties and scale-dependent visibility, a Style Manager preset library, diagram symbology, an auto-generated on-map Legend, a shared Expression Builder driving data-defined labeling and Select by Expression, and symbology interchange as OGC SLD, QGIS QML, Mapbox GL, and GeoLibre URL style JSON.
 - **Attribute depth** — virtual fields, persistent attribute joins, an attribute form designer, a Raster Attribute Table, and editable source layers that write vector edits back to GeoPackage, GeoJSON, and PostGIS.
 - **Catalog browsers** — a QGIS-style Browser panel (Data Source Manager) plus panels for STAC, NASA Earthdata, Hugging Face, GeoLens, Natural Earth, Source Cooperative, ArcGIS Hub, Socrata, and CKAN.
@@ -210,19 +213,12 @@ full release history and what comes next, see the [Roadmap](roadmap.md).
 
 ### Recently added
 
-Newest capabilities, still settling in: autosave with crash recovery and a
-browsable [project history](user-guide/projects.md#project-history-and-crash-recovery),
-[QGIS](user-guide/projects.md#importing-a-qgis-project) and
-[ArcGIS Pro project import](user-guide/projects.md#importing-an-arcgis-pro-project), nested
-[layer groups](user-guide/layers.md#layer-groups) with multi-select moves,
-anchored [review comments](user-guide/map-controls.md#review-comments) that sync
-through a collaboration session, an
-[Elements panel](user-guide/map-controls.md#annotations-and-the-elements-panel)
-for map annotations, [ArcGIS Hub and open-data catalog
-browsers](user-guide/adding-data.md#more-data-sources), address geocoding of
-delimited text at import time, KML Super-Overlay support, a Dashboard selector
-widget that cross-filters the other widgets, and
-[NMEA receiver support](user-guide/map-controls.md#gps-tracking) in GPS Tracking.
+Newest capabilities, still settling in. The v3.6 release adds the
+[India GIS](user-guide/web-services.md#india-gis) catalog, lets external
+[plugins](plugin-api.md) add point clouds and read private S3 objects, gives the
+[Python](python.md) API awaitable `*_async()` commands, adds a raster and vector
+example to the [Notebook panel](notebook.md), lifts editable database layers to
+1,000,000 features, and makes browser COG conversion cancellable.
 
 The [roadmap](roadmap.md) tracks every release, version by version.
 

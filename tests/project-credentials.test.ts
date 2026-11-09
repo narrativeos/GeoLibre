@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  DEFAULT_LAYER_STYLE,
   PROJECT_CREDENTIAL_FIELDS,
   createEmptyProject,
   redactCredentials,
   redactProjectCredentials,
   serializeProject,
+  setRegistryPublishableSettings,
+  type GeoLibreProject,
 } from "@geolibre/core";
+
+/** One plugin's saved settings blob, read as a record (the store types it `unknown`). */
+function pluginSetting(project: GeoLibreProject, id: string): Record<string, unknown> | undefined {
+  return project.plugins?.settings[id] as Record<string, unknown> | undefined;
+}
 
 function credentialProject() {
   const project = createEmptyProject("Credential fixture");
@@ -17,6 +25,13 @@ function credentialProject() {
   project.preferences.geocoding.forwardEndpoint =
     "https://geocode.example.com/search?key=endpoint-secret";
   project.basemapStyleUrl = "https://styles.example.com/map.json?access_token=basemap-secret";
+  project.preferences = {
+    ...project.preferences,
+    map: {
+      ...project.preferences.map,
+      mapboxStyleUrl: "https://api.mapbox.com/styles/v1/acme/day?access_token=mapbox-style-secret",
+    },
+  };
   project.layers = [
     {
       id: "auth",
@@ -28,7 +43,7 @@ function credentialProject() {
       },
       visible: true,
       opacity: 1,
-      style: {},
+      style: { ...DEFAULT_LAYER_STYLE },
       metadata: {
         endpoint: "https://example.com/data?%58-Amz-Signature=signed-secret&format=json",
         brokerRef: "credential-broker://tiles/auth",
@@ -55,6 +70,7 @@ describe("project credential redaction", () => {
       "geocoder-secret",
       "endpoint-secret",
       "basemap-secret",
+      "mapbox-style-secret",
       "password",
       "url-secret",
       "encoded-secret",
@@ -70,8 +86,13 @@ describe("project credential redaction", () => {
     assert.deepEqual(project.plugins?.settings, {});
     assert.ok(redactedPaths.includes("plugins.settings"));
     assert.equal(redactedPaths.includes("basemapStyleUrl"), true);
-    assert.equal(redactProjectCredentials(original).redactedCount, 9);
-    assert.equal(original.plugins?.settings.external.arbitraryName, "plugin-secret");
+    assert.equal(redactedPaths.includes("preferences.map.mapboxStyleUrl"), true);
+    assert.equal(
+      project.preferences.map.mapboxStyleUrl,
+      "https://api.mapbox.com/styles/v1/acme/day",
+    );
+    assert.equal(redactProjectCredentials(original).redactedCount, 10);
+    assert.equal(pluginSetting(original, "external")?.arbitraryName, "plugin-secret");
   });
 
   it("keeps the first-party map controls so an export still renders them", () => {
@@ -80,12 +101,42 @@ describe("project credential redaction", () => {
       external: { arbitraryName: "plugin-secret" },
       "maplibre-gl-components": { legend: { A: "#112233" } },
       "maplibre-gl-swipe": { position: 50 },
+      "maplibre-gl-time-slider": {
+        startDate: "2024-01-01T00:00:00.000Z",
+        interval: 1,
+        granularity: "day",
+        currentDate: "2024-01-01T00:00:00.000Z",
+        speed: 800,
+        loop: false,
+        sources: [
+          {
+            type: "mosaic",
+            id: "acdom",
+            url: "https://example.com/{date:YYYYMMDD}_acdom.json",
+          },
+        ],
+      },
     };
     const { project, redactedPaths } = redactProjectCredentials(original);
     const settings = project.plugins!.settings;
 
     assert.deepEqual(settings["maplibre-gl-components"], { legend: { A: "#112233" } });
     assert.deepEqual(settings["maplibre-gl-swipe"], { position: 50 });
+    assert.deepEqual(settings["maplibre-gl-time-slider"], {
+      startDate: "2024-01-01T00:00:00.000Z",
+      interval: 1,
+      granularity: "day",
+      currentDate: "2024-01-01T00:00:00.000Z",
+      speed: 800,
+      loop: false,
+      sources: [
+        {
+          type: "mosaic",
+          id: "acdom",
+          url: "https://example.com/{date:YYYYMMDD}_acdom.json",
+        },
+      ],
+    });
     // An unknown plugin's blob is free-form and can hold a key, so it still goes.
     assert.ok(!("external" in settings));
     assert.ok(redactedPaths.includes("plugins.settings"));
@@ -112,7 +163,7 @@ describe("project credential redaction", () => {
     const { project } = redactProjectCredentials(original);
 
     assert.ok(!serializeProject(project).includes("swipe-secret"));
-    assert.equal(project.plugins!.settings["maplibre-gl-swipe"].position, 50);
+    assert.equal(pluginSetting(project, "maplibre-gl-swipe")?.position, 50);
   });
 
   it("reports nothing redacted when only publishable plugin settings are present", () => {
@@ -122,6 +173,69 @@ describe("project credential redaction", () => {
     assert.ok(!redactedPaths.includes("plugins.settings"));
   });
 
+  it("does not count God's Eye View feed toggles as credentials", () => {
+    // Regression: the plugin's blob is booleans plus a numeric speed, but it was
+    // absent from the allowlist, so every toggle was counted as a credential and
+    // the "Strip credentials?" prompt fired on saving any project, blank ones
+    // included. The count is what drives that prompt, so assert on it directly.
+    const plugins = {
+      manifestUrls: [],
+      activePluginIds: ["gods-eye-view"],
+      mapControlPositions: {},
+      settings: {
+        "gods-eye-view": { earthquakes: true, satellites: true, cctv: false, speed: 1 },
+      },
+    };
+    // Measured as a delta against the same project without the blob: the count
+    // is what the prompt shows, and adding feed toggles must not move it.
+    const before = redactProjectCredentials(createEmptyProject("Feed toggles")).redactedCount;
+    const original = createEmptyProject("Feed toggles");
+    original.plugins = plugins;
+    const { project, redactedCount, redactedPaths } = redactProjectCredentials(original);
+
+    assert.equal(redactedCount, before);
+    assert.ok(!redactedPaths.includes("plugins.settings"));
+    // The toggles survive, so a shared project reopens with the same feeds on.
+    assert.deepEqual(project.plugins!.settings["gods-eye-view"], {
+      earthquakes: true,
+      satellites: true,
+      cctv: false,
+      speed: 1,
+    });
+  });
+
+  it("keeps point cloud annotation labels but scrubs a signed source URL", () => {
+    // The labels are compressed class edits; dropping them on save would lose
+    // the user's annotation. Their source URL is a value, so the sweep still
+    // redacts a presigned one.
+    const original = createEmptyProject("Labels");
+    original.plugins = {
+      manifestUrls: [],
+      activePluginIds: [],
+      mapControlPositions: {},
+      settings: {
+        "geolibre-point-cloud-annotation": {
+          version: 1,
+          sources: [
+            { url: "https://example.com/a.copc.laz", nodes: { "0-0-0-0": "eJwDAAAAAAE=" } },
+            {
+              url: "https://bucket.example.com/b.copc.laz?X-Amz-Signature=abc123&sig=zzz",
+              nodes: { "1-0-0-0": "eJwDAAAAAAE=" },
+            },
+          ],
+        },
+      },
+    };
+    const { project, redactedPaths } = redactProjectCredentials(original);
+    const kept = project.plugins!.settings["geolibre-point-cloud-annotation"] as {
+      sources: { url: string; nodes: Record<string, string> }[];
+    };
+    assert.equal(kept.sources[0].url, "https://example.com/a.copc.laz");
+    assert.deepEqual(kept.sources[0].nodes, { "0-0-0-0": "eJwDAAAAAAE=" });
+    assert.ok(!kept.sources[1].url.includes("zzz"));
+    assert.ok(redactedPaths.length > 0);
+  });
+
   it("provides a stable schema-level credential decision registry", () => {
     assert.deepEqual(PROJECT_CREDENTIAL_FIELDS.preferences, [
       "environmentVariables",
@@ -129,6 +243,34 @@ describe("project credential redaction", () => {
     ]);
     assert.ok(PROJECT_CREDENTIAL_FIELDS.layerConfiguration.includes("requestHeaders"));
     assert.deepEqual(PROJECT_CREDENTIAL_FIELDS.pluginState, ["plugins.settings"]);
+  });
+
+  it("keeps header values that only reference a variable and drops literal secrets", () => {
+    const project = createEmptyProject("Header references");
+    project.layers = [
+      {
+        id: "tiles",
+        name: "Tiles",
+        type: "3d-tiles",
+        source: {
+          url: "https://example.com/tileset.json",
+          requestHeaders: { Authorization: "Bearer ${T}", "X-Key": "literal-secret" },
+        },
+        visible: true,
+        opacity: 1,
+        style: { ...DEFAULT_LAYER_STYLE },
+        metadata: {},
+      },
+    ];
+    const result = redactProjectCredentials(project);
+    assert.deepEqual(result.project.layers[0].source.requestHeaders, {
+      Authorization: "Bearer ${T}",
+    });
+    assert.equal(serializeProject(result.project).includes("literal-secret"), false);
+    assert.deepEqual(
+      result.redactedPaths.filter((path) => path.startsWith("layers")),
+      ["layers[0].source.requestHeaders"],
+    );
   });
 
   it("is idempotent", () => {
@@ -185,6 +327,38 @@ describe("project credential redaction", () => {
       assert.ok(!serialized.includes(secret), `redacted ${secret}`);
     }
     assert.deepEqual(safe.layers[0].source, { sr: 4326, key: "layer-identifier" });
+  });
+
+  it("strips tokens from the resolved ArcGIS vector-tile sources", () => {
+    // The ArcGIS plugin persists the SDK's resolved sources on the layer so
+    // the Cesium drape can rebuild them; a token-bearing tile URL rides along.
+    const project = credentialProject();
+    project.layers[0] = {
+      ...project.layers[0],
+      type: "arcgis",
+      source: {
+        arcgisSources: {
+          parcels: {
+            type: "vector",
+            tiles: ["https://tiles.example.com/{z}/{x}/{y}.pbf?token=arcgis-secret&f=pbf"],
+          },
+        },
+        arcgisLayers: [
+          { id: "parcels-fill", type: "fill", source: "parcels", "source-layer": "parcels" },
+        ],
+      },
+      metadata: { nativeLayerIds: ["parcels-fill"] },
+    };
+
+    const { project: safe, redactedPaths } = redactProjectCredentials(project);
+    const serialized = serializeProject(safe);
+    assert.ok(!serialized.includes("arcgis-secret"));
+    const sources = safe.layers[0].source.arcgisSources as {
+      parcels: { tiles: string[] };
+    };
+    assert.deepEqual(sources.parcels.tiles, ["https://tiles.example.com/{z}/{x}/{y}.pbf?f=pbf"]);
+    assert.deepEqual(safe.layers[0].source.arcgisLayers, project.layers[0].source.arcgisLayers);
+    assert.ok(redactedPaths.includes("layers[0].source.arcgisSources.parcels.tiles[0]"));
   });
 
   it("sweeps a layer's connection record, not only its source", () => {
@@ -256,5 +430,66 @@ describe("project credential redaction", () => {
     const result = redactProjectCredentials(project);
     assert.ok(!serializeProject(result.project).includes("too-deep-secret"));
     assert.ok(result.redactedPaths.includes(`layers[0].source${".child".repeat(12)}`));
+  });
+});
+
+describe("registry-declared publishable plugin settings", () => {
+  function withState(state: Record<string, unknown>) {
+    const project = createEmptyProject("External plugin state");
+    project.plugins = {
+      manifestUrls: [],
+      activePluginIds: ["ext-plugin"],
+      mapControlPositions: {},
+      settings: { "ext-plugin": state },
+    };
+    return project;
+  }
+
+  it("drops an undeclared external plugin's state", () => {
+    setRegistryPublishableSettings([]);
+    const { project, redactedPaths } = redactProjectCredentials(withState({ search: "rivers" }));
+    assert.ok(redactedPaths.includes("plugins.settings"));
+    assert.equal(project.plugins!.settings["ext-plugin"], undefined);
+  });
+
+  it("keeps the declared keys and drops the rest", () => {
+    setRegistryPublishableSettings([["ext-plugin", ["search"]]]);
+    try {
+      const { project } = redactProjectCredentials(withState({ search: "rivers", token: "x" }));
+      assert.deepEqual(project.plugins!.settings["ext-plugin"], { search: "rivers" });
+    } finally {
+      setRegistryPublishableSettings([]);
+    }
+  });
+
+  it("keeps the whole blob when declared null, still sweeping credentials", () => {
+    setRegistryPublishableSettings([["ext-plugin", null]]);
+    try {
+      const { project, redactedPaths } = redactProjectCredentials(
+        withState({ search: "rivers", apiKey: "secret" }),
+      );
+      assert.equal(pluginSetting(project, "ext-plugin")?.search, "rivers");
+      assert.ok(!serializeProject(project).includes("secret"));
+      assert.ok(redactedPaths.some((path) => path.startsWith("plugins.settings")));
+    } finally {
+      setRegistryPublishableSettings([]);
+    }
+  });
+
+  it("cannot widen a built-in plugin's allowlist", () => {
+    setRegistryPublishableSettings([["maplibre-gl-components", null]]);
+    try {
+      const project = createEmptyProject("Built-in");
+      project.plugins = {
+        manifestUrls: [],
+        activePluginIds: [],
+        mapControlPositions: {},
+        settings: { "maplibre-gl-components": { html: "<b>x</b>", legend: {} } },
+      };
+      const { project: out } = redactProjectCredentials(project);
+      assert.equal(pluginSetting(out, "maplibre-gl-components")?.html, undefined);
+    } finally {
+      setRegistryPublishableSettings([]);
+    }
   });
 });

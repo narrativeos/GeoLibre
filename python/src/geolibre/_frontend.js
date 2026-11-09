@@ -245,7 +245,7 @@ async function render({ model, el }) {
     return;
   }
 
-  const layout = model.get("layout") || "embed";
+  const layout = model.get("app_layout") || "embed";
   const params = new URLSearchParams({ embed: "1", theme: model.get("theme") || "light" });
   if (layout === "maponly") {
     params.set("maponly", "1");
@@ -284,7 +284,57 @@ async function render({ model, el }) {
       project,
       trustedWidget: true,
     });
+    // Loading a project disarms Identify, so re-arm whatever Python asked for.
+    pushUiState({ controls: false });
   };
+
+  // UI state Python set that the project does not carry (`_ui`): the Identify
+  // target and shown/hidden map controls and panels. Replayed as ordinary
+  // scripting commands, fire-and-forget: Python drops a reply whose requestId
+  // it never registered.
+  let uiRequestCounter = 0;
+  const postUiCommand = (method, params) => {
+    uiRequestCounter += 1;
+    post({
+      type: "geolibre:command",
+      requestId: `geolibre-ui-${uiRequestCounter}`,
+      method,
+      params,
+    });
+  };
+  // Options last sent per control, as JSON. `change:_ui` replays every
+  // control, and re-sending `collapsed` would fold a panel the viewer has since
+  // opened (GeoLibre#3241), so a setting with options is sent only when it
+  // changed. Cleared on `geolibre:ready`: a reloaded iframe starts from scratch.
+  const sentControlOptions = new Map();
+  function pushUiState({ identify = true, controls = true } = {}) {
+    if (!ready) return;
+    const ui = model.get("_ui") || {};
+    if (identify && Object.prototype.hasOwnProperty.call(ui, "identify")) {
+      postUiCommand("setIdentify", { layerId: ui.identify ?? null });
+    }
+    if (!controls) return;
+    for (const [control, setting] of Object.entries(ui.controls || {})) {
+      // `show_control(..., collapsed=..., distance_unit=...)` stores
+      // `{ visible, ...options }` instead of a plain boolean.
+      if (setting && typeof setting === "object") {
+        const { visible, ...options } = setting;
+        const params = { control, visible: Boolean(visible) };
+        // Only Measure and Minimap take options; the app rejects them elsewhere,
+        // which would leave that panel closed.
+        if (Object.keys(options).length > 0 && (control === "measure" || control === "minimap")) {
+          params.options = options;
+        }
+        const key = JSON.stringify(params);
+        if (sentControlOptions.get(control) === key) continue;
+        sentControlOptions.set(control, key);
+        postUiCommand("setControlVisible", params);
+      } else {
+        sentControlOptions.delete(control);
+        postUiCommand("setControlVisible", { control, visible: Boolean(setting) });
+      }
+    }
+  }
 
   // Commands (geolibre:command) issued from Python before the iframe app has
   // signalled readiness are held here and flushed once geolibre:ready arrives,
@@ -304,7 +354,10 @@ async function render({ model, el }) {
     if (!data || typeof data !== "object") return;
     if (data.type === "geolibre:ready") {
       ready = true;
+      sentControlOptions.clear();
       pushProject();
+      // pushProject already re-armed Identify.
+      pushUiState({ identify: false });
       flushCommands();
     } else if (data.type === "geolibre:state") {
       // Record the project object that came from the app, then write it back to
@@ -368,14 +421,17 @@ async function render({ model, el }) {
   const onHeight = () => {
     iframe.style.height = model.get("height") || "800px";
   };
+  const onUiChange = () => pushUiState();
   model.on("change:project", onProjectChange);
   model.on("change:height", onHeight);
+  model.on("change:_ui", onUiChange);
 
   return () => {
     window.removeEventListener("message", onMessage);
     model.off("msg:custom", onCustom);
     model.off("change:project", onProjectChange);
     model.off("change:height", onHeight);
+    model.off("change:_ui", onUiChange);
   };
 }
 

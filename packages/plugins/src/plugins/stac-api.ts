@@ -1,9 +1,15 @@
 import type { BBox, Feature, Geometry } from "geojson";
 
 export const STAC_INDEX_CATALOGS_URL = "https://stacindex.org/api/catalogs";
+export const PORTOLAN_REGISTRY_URL =
+  "https://raw.githubusercontent.com/portolan-sdi/portolan-registry/refs/heads/main/exports/catalogs.json";
 const USGS_ASTROGEOLOGY_API_URL = "https://stac.astrogeology.usgs.gov/api";
 // No item-search endpoint to ask, so a page is however much of the tree the walk covers.
 const STATIC_SEARCH_READS_PER_PAGE = 300;
+// A `next` chain is only as finite as the server makes it, and `visited` catches a cycle that
+// repeats a URL, not a long walk of distinct ones. Stop after this many pages and use what was
+// reached, the same bound STATIC_SEARCH_READS_PER_PAGE puts on a static catalog crawl.
+const COLLECTION_PAGES_MAX = 50;
 const STATIC_SEARCH_CONCURRENCY = 12;
 
 export interface StacIndexCatalog {
@@ -89,6 +95,11 @@ export interface StacConnection {
   /** A static catalog's top-level children, to be opened on demand. Empty for an API. */
   children?: StacCatalogNode[];
   root: Record<string, unknown>;
+  /**
+   * The collection the URL named, when it was one collection of a STAC API: the connection is to
+   * the API it belongs to, so it can be searched, and this is the collection to search.
+   */
+  focusCollection?: string;
 }
 
 export interface StacCatalogNode {
@@ -266,6 +277,46 @@ export async function loadStacIndex(
     .sort((a, b) => a.title.localeCompare(b.title));
 }
 
+/** The Portolan registry publishes its catalog list as a static STAC catalog. */
+export async function loadPortolanIndex(
+  fetcher: FetchLike = fetch,
+  signal?: AbortSignal,
+): Promise<StacIndexCatalog[]> {
+  const document = await fetchJson<Record<string, unknown>>(
+    PORTOLAN_REGISTRY_URL,
+    { signal },
+    fetcher,
+  );
+  return portolanIndexFromDocument(document);
+}
+
+/**
+ * Reuse a connected registry document for discovery without fetching it again.
+ *
+ * @param document - The registry's root catalog document.
+ * @param base - The URL the document was fetched from, for resolving relative links.
+ */
+export function portolanIndexFromDocument(
+  document: Record<string, unknown>,
+  base: string = PORTOLAN_REGISTRY_URL,
+): StacIndexCatalog[] {
+  if (!document || document.type !== "Catalog" || !Array.isArray(document.links)) {
+    throw new Error("Portolan Registry returned an invalid catalog list");
+  }
+  return linksOf(document.links, base)
+    .filter((link) => link.rel === "child" && httpUrl(link.href))
+    .map((link, id) => ({
+      id,
+      url: link.href,
+      slug: link.href,
+      title: link.title || link.href,
+      summary: "",
+      access: "public" as const,
+      isApi: false,
+    }))
+    .sort((a, b) => a.title.localeCompare(b.title));
+}
+
 function linksOf(value: unknown, base: string): StacLink[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((link) => {
@@ -361,6 +412,52 @@ function collectionBbox(
   return horizontalBbox(Array.isArray(boxes) ? boxes[0] : undefined);
 }
 
+function isStacCollection(value: unknown): value is StacCollection {
+  return (
+    Boolean(value) && typeof value === "object" && typeof (value as StacCollection).id === "string"
+  );
+}
+
+/** One page of a `/collections` response: the collections it carries and the links off it. */
+interface StacCollectionsPage {
+  collections?: unknown;
+  links?: unknown;
+}
+
+async function loadStacCollections(
+  href: string,
+  fetcher: FetchLike,
+  signal?: AbortSignal,
+): Promise<StacCollection[]> {
+  const collections: StacCollection[] = [];
+  const visited = new Set<string>();
+  let pageUrl: string | undefined = href;
+
+  while (pageUrl && !visited.has(pageUrl) && visited.size < COLLECTION_PAGES_MAX) {
+    visited.add(pageUrl);
+    // The annotation is load-bearing: narrowing `pageUrl` here means following it through the
+    // assignment at the bottom of the loop, which reads `data` — a cycle TypeScript reports as
+    // TS7022 unless `data` states its own type.
+    let data: StacCollectionsPage | null;
+    try {
+      data = await fetchJson<StacCollectionsPage | null>(pageUrl, { signal }, fetcher);
+    } catch {
+      // A page failing does not un-fetch the pages before it. The caller treats discovery as
+      // optional, so the pages that did arrive are worth more than the whole crawl thrown away.
+      break;
+    }
+    // `response.json()` hands back a JSON `null` body as `null`, which no field read survives —
+    // and a page that is not an object carries neither collections nor a link onward.
+    if (typeof data !== "object" || data === null) break;
+    if (Array.isArray(data.collections)) {
+      collections.push(...data.collections.filter(isStacCollection));
+    }
+    pageUrl = linksOf(data.links, pageUrl).find((link) => link.rel === "next")?.href;
+  }
+
+  return collections;
+}
+
 /** Presents a Collection's own assets as one item so the existing asset browser can render it. */
 function collectionAssetItem(document: Record<string, unknown>, url: string): StacItem | undefined {
   if (document.type !== "Collection" || typeof document.id !== "string") return undefined;
@@ -392,6 +489,12 @@ function collectionAssetItem(document: Record<string, unknown>, url: string): St
         ...(start && start === end ? { datetime: start } : {}),
         ...(start && start !== end ? { start_datetime: start } : {}),
         ...(end && start !== end ? { end_datetime: end } : {}),
+        // A collection-level Zarr asset (dynamical.org) lists its variables on the collection, and
+        // zarrTargets reads them off the item.
+        ...("cube:dimensions" in document
+          ? { "cube:dimensions": document["cube:dimensions"] }
+          : {}),
+        ...("cube:variables" in document ? { "cube:variables": document["cube:variables"] } : {}),
       },
       assets,
       links: document.links as StacLink[] | undefined,
@@ -417,10 +520,71 @@ export async function openCatalogNode(
   };
 }
 
-export async function connectStac(
+/**
+ * Connect to the STAC API a collection document belongs to, focused on that collection.
+ *
+ * A collection of an API (`/collections/{id}`) carries no search link of its own, so connecting to
+ * it directly would find nothing to search. Its `root` link names the API, which does.
+ *
+ * Args:
+ *   document: The fetched document the user's URL returned.
+ *   links: The document's links, resolved against `url`.
+ *   url: The URL the document was fetched from.
+ *   fetcher: The fetch implementation.
+ *   signal: Aborts the root request.
+ *
+ * Returns:
+ *   The API's connection with `focusCollection` set, or undefined when the document is not a
+ *   collection, its root is not an API, or the root cannot be read (the caller then treats the
+ *   collection as a static catalog, as before).
+ */
+async function apiOfCollection(
+  document: Record<string, unknown>,
+  links: StacLink[],
+  url: string,
+  fetcher: FetchLike,
+  signal?: AbortSignal,
+): Promise<StacConnection | undefined> {
+  // A collection that carries its own search link is still one of its API's collections, and
+  // connecting to the API is what lists it and lets the panel search it.
+  if (document.type !== "Collection" || typeof document.id !== "string") return undefined;
+  const rootHref = links.find((link) => link.rel === "root")?.href;
+  if (!rootHref || !httpUrl(rootHref) || browserCatalogHref(rootHref) === url) return undefined;
+  let api: StacConnection;
+  try {
+    // One hop only: a root misreported as another collection must not start a chain of fetches.
+    api = await connectStacAt(rootHref, fetcher, signal, false);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    // Say why, since the static-catalog fallback looks the same as a root that is not an API.
+    console.warn(
+      `[STAC] Could not read the API root ${rootHref} of collection ${document.id}`,
+      error,
+    );
+    return undefined;
+  }
+  if (!api.isApi) return undefined;
+  const id = document.id;
+  // The collections walk stops after a page cap, so a large API may not have listed this one.
+  const collections = api.collections.some((collection) => collection.id === id)
+    ? api.collections
+    : [...api.collections, document as unknown as StacCollection];
+  return { ...api, collections, focusCollection: id };
+}
+
+export function connectStac(
   inputUrl: string,
   fetcher: FetchLike = fetch,
   signal?: AbortSignal,
+): Promise<StacConnection> {
+  return connectStacAt(inputUrl, fetcher, signal, true);
+}
+
+async function connectStacAt(
+  inputUrl: string,
+  fetcher: FetchLike,
+  signal: AbortSignal | undefined,
+  followCollectionRoot: boolean,
 ): Promise<StacConnection> {
   if (!httpUrl(inputUrl)) throw new Error("Enter a valid HTTP or HTTPS STAC URL");
   const url = browserCatalogHref(inputUrl);
@@ -428,6 +592,10 @@ export async function connectStac(
   if (typeof root !== "object" || root === null)
     throw new Error("The URL did not return a STAC document");
   const links = linksOf(root.links, url);
+  const apiConnection = followCollectionRoot
+    ? await apiOfCollection(root, links, url, fetcher, signal)
+    : undefined;
+  if (apiConnection) return apiConnection;
   const conforms = Array.isArray(root.conformsTo) ? root.conformsTo.map(String) : [];
   const searchLink = links.find((link) => link.rel === "search");
   const isApi =
@@ -441,14 +609,11 @@ export async function connectStac(
   );
   if (collectionsLink) {
     try {
-      const data = await fetchJson<{ collections?: StacCollection[] }>(
-        collectionsLink.href,
-        { signal },
-        fetcher,
-      );
-      if (Array.isArray(data.collections)) collections = data.collections;
+      collections = await loadStacCollections(collectionsLink.href, fetcher, signal);
     } catch {
-      // Collection discovery is helpful but not required for item search.
+      // Collection discovery is helpful but not required for item search. A failed or malformed
+      // page no longer reaches here -- loadStacCollections stops the walk and returns what it
+      // gathered -- so this stays only as a backstop for anything it does not anticipate.
     }
   }
 
@@ -493,6 +658,32 @@ function parseItems(raw: unknown, responseUrl: string): StacSearchResult {
         }
       : undefined,
   };
+}
+
+/**
+ * Builds a STAC `datetime` interval from the panel's date-only start and end fields.
+ *
+ * STAC Item Search requires RFC 3339 date-times, so a bare `2025-07-01` is rejected by
+ * strict APIs such as Earth Search ("datetime value is invalid"). The dates are read as UTC
+ * calendar days, matching the UTC timestamps STAC items carry: the start is widened to the
+ * first instant of its day and the end to the last, so a range that ends on a given day
+ * still includes the scenes captured that afternoon. STAC intervals are closed, so the end
+ * is the day's last microsecond rather than the next midnight, which would also match
+ * items stamped at exactly 00:00 of the following day; microseconds cover the finest
+ * precision common backends store (pgstac's `timestamptz`). An empty side becomes the open
+ * `..` bound; with both empty there is no filter.
+ *
+ * @param start - Start date as `YYYY-MM-DD`, or empty for an open start.
+ * @param end - End date as `YYYY-MM-DD`, or empty for an open end.
+ * @returns The interval, or undefined when neither date is set.
+ */
+export function stacDateInterval(start: string, end: string): string | undefined {
+  const from = start.trim();
+  const to = end.trim();
+  if (!from && !to) return undefined;
+  const bound = (value: string, time: string) =>
+    !value ? ".." : /^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T${time}Z` : value;
+  return `${bound(from, "00:00:00")}/${bound(to, "23:59:59.999999")}`;
 }
 
 export async function searchStacApi(
@@ -775,7 +966,7 @@ export function itemBbox(item: StacItem): [number, number, number, number] | und
 }
 
 /** A format {@link assetFormat} recognizes, and {@link visualizeAsset} knows how to add. */
-export type StacAssetFormat = "pmtiles" | "geojson" | "cog" | "parquet" | "zarr";
+export type StacAssetFormat = "pmtiles" | "geojson" | "cog" | "parquet" | "zarr" | "pointcloud";
 export type StacAssetDisplayFormat = StacAssetFormat;
 
 interface AssetFormatRule {
@@ -793,6 +984,13 @@ const ASSET_FORMATS: readonly AssetFormatRule[] = [
   { format: "cog", mediaType: "geotiff", extension: /\.tiff?($|\?)/i },
   { format: "parquet", mediaType: "parquet", extension: /\.parquet($|\?)/i },
   { format: "zarr", mediaType: "zarr", extension: /\.zarr(\/|$|\?)/i },
+  // An Icechunk repository is a Zarr hierarchy behind a manifest; isIcechunkAsset routes it to its
+  // own reader.
+  { format: "zarr", mediaType: "x-icechunk", extension: /\.icechunk(\/|$|\?)/i },
+  // LAS/LAZ/COPC (`application/vnd.laszip+copc`, `application/vnd.laszip`, `application/vnd.las`)
+  // and Entwine Point Tiles, whose root is an `ept.json` catalogs type as plain JSON or not at all
+  // (USGS 3DEP on AWS). The LiDAR control streams COPC and EPT by URL.
+  { format: "pointcloud", mediaType: "vnd.las", extension: /(\.(laz|las)|\/ept\.json)($|\?)/i },
 ];
 
 export function assetDisplayFormat(asset: StacAsset): StacAssetDisplayFormat | null {
@@ -1161,7 +1359,15 @@ export function isIcechunkAsset(asset: StacAsset, item?: StacItem): boolean {
   // Presence, not usability: naming the field at all declares the format, and an empty or
   // malformed value means no branch was named rather than that this is a plain store. Falling back
   // to the URL reader would give 404s and "unavailable"; the default branch gives the layer.
-  return "icechunk:branch" in asset || "icechunk:branch" in (item?.properties ?? {});
+  if ("icechunk:branch" in asset || "icechunk:branch" in (item?.properties ?? {})) return true;
+  // dynamical.org names no branch, only the media type (`application/x-icechunk`) and a
+  // `.icechunk` repository path.
+  if ((asset.type ?? "").toLowerCase().includes("x-icechunk")) return true;
+  try {
+    return /\.icechunk\/?$/i.test(new URL(asset.href).pathname);
+  } catch {
+    return false;
+  }
 }
 
 /**

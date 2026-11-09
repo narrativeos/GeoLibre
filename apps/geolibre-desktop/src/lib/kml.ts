@@ -1,4 +1,5 @@
 import type { Feature, FeatureCollection, GeoJsonProperties, Geometry, Position } from "geojson";
+import { KML_ICON_HREF_PROPERTY } from "./kml-icons";
 
 /**
  * A minimal KML reader that, unlike the DuckDB/GDAL path, preserves the
@@ -27,12 +28,20 @@ interface KmlStyle {
   // that the spec has no key for, so it is round-tripped here and wired into
   // circle-opacity by the map package.
   "marker-opacity"?: number;
-  /** Archive-relative/remote KML icon reference, resolved by the KMZ loader. */
-  __geolibre_kml_icon_href?: string;
+  /** Archive-relative/remote KML icon reference, resolved by `resolveKmlFeatureIcons`. */
+  [KML_ICON_HREF_PROPERTY]?: string;
 }
 
 /** Internal import metadata used to reconstruct KML Folder groups. */
 export const KML_FOLDER_PATH_PROPERTY = "__geolibre_kml_folder_path";
+
+/**
+ * Internal import metadata carrying a placemark's (possibly inherited) KML
+ * `<TimeSpan>`/`<TimeStamp>` as {@link KmlTimeBounds}, so the importer can turn
+ * time-tagged placemarks into Time Slider frames. Stripped before the features
+ * reach the store.
+ */
+export const KML_TIME_PROPERTY = "__geolibre_kml_time";
 
 /**
  * Parse a KML document into a styled GeoJSON FeatureCollection.
@@ -62,12 +71,14 @@ export function parseKmlText(text: string): FeatureCollection {
     const geometry = geometryFromPlacemark(placemark);
     if (!geometry) continue;
     const folders = folderPath(placemark);
+    const time = parseKmlTime(placemark);
     features.push({
       type: "Feature",
       geometry,
       properties: {
         ...placemarkProperties(placemark, styles, styleMaps),
         ...(folders.length > 0 ? { [KML_FOLDER_PATH_PROPERTY]: folders } : {}),
+        ...(time ? { [KML_TIME_PROPERTY]: time } : {}),
       },
     });
   }
@@ -520,7 +531,7 @@ function styleFromElement(element: Element): KmlStyle {
     }
     const icon = directChild(iconStyle, "Icon");
     const href = icon ? childText(icon, "href") : undefined;
-    if (href) style.__geolibre_kml_icon_href = href;
+    if (href) style[KML_ICON_HREF_PROPERTY] = href;
   }
 
   return style;

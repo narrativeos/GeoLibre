@@ -13,13 +13,13 @@ import {
 } from "@geolibre/ui";
 import { Plus, Trash2, Crosshair } from "lucide-react";
 import type { KGGeoRef, KGNode } from "@geolibre/core";
-import type { MapController } from "@geolibre/map";
+import type { MapEngine } from "@geolibre/map";
 
 interface KgGeoRefEditorProps {
   open: boolean;
   onClose: () => void;
   node: KGNode | null;
-  mapControllerRef: React.RefObject<MapController | null>;
+  mapControllerRef: React.RefObject<MapEngine | null>;
   onSave: (nodeId: string, geoRefs: KGGeoRef[]) => void;
 }
 

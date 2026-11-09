@@ -2,14 +2,17 @@ import { normalizeModelGraph, useAppStore } from "@geolibre/core";
 import {
   ALGORITHMS,
   VECTOR_TOOLS,
-  H3_TOOLS,
   STATISTICS_TOOLS,
   fetchRemoteWhiteboxCatalogSnapshot,
   listWasmToolManifests,
   mergeWasmToolManifests,
+  runAlgorithmInBackground,
   runWhiteboxToolWasm,
   topologicalOrder,
   validateModelGraph,
+  evaluateCondition,
+  switchSourceLayerId,
+  portsFor,
   type ProcessingAlgorithm,
   type ProcessingContext,
   type WhiteboxLayerInput,
@@ -18,15 +21,32 @@ import {
 import { SKETCHES_SOURCE_KIND, addRasterToMap } from "@geolibre/plugins";
 import type { Feature, FeatureCollection } from "geojson";
 import type { RefObject } from "react";
-import type { MapController } from "@geolibre/map";
+import type { MapEngine } from "@geolibre/map";
 import { isTiff } from "./binary-output";
 import { beginProcessingRun } from "../processing-history";
-import { captureMapImage } from "../print-layout-export";
+import { imageBlobToDataUrl } from "@geolibre/map";
 import { styleParamPatch } from "./style-params";
+import {
+  base64ToBytes,
+  cogOptionsFromParams,
+  requireHttpUrl,
+  tileOptionsFromParams,
+} from "./raster-params";
 import { parameterKind } from "../whitebox-param-kind";
 import { canUseLayerForParameter, fetchLayerBytes } from "../whitebox-layer-inputs";
 import { createAppAPI } from "../../hooks/usePlugins";
 import { buildModelToolCatalog } from "../model-tool-catalog";
+import {
+  SCRIPT_MAP_CONTROL_EVENT,
+  SCRIPTABLE_MAP_CONTROLS,
+  SCRIPTABLE_PANELS,
+  getScriptIdentify,
+  isScriptableMapControl,
+  isScriptablePanel,
+  recordScriptMapControl,
+  setScriptIdentify,
+  type ScriptMapControlDetail,
+} from "./ui-controls";
 
 // The scripting command surface, shared by every programmatic entry point: the
 // Jupyter widget's postMessage bridge (useCommandBridge) and the in-app Python
@@ -41,7 +61,24 @@ export type ScriptingHandlers = Record<string, ScriptingHandler>;
 
 export interface ScriptingDeps {
   /** Lazily resolve the live map controller (it is created asynchronously). */
-  getController: () => MapController | null;
+  getController: () => MapEngine | null;
+}
+
+/**
+ * Adapt a lazy controller accessor into the ref `createAppAPI` expects.
+ *
+ * The controller is created asynchronously and can be replaced, so the app API
+ * has to read it on each access rather than capture it once.
+ *
+ * @param getController - Lazy accessor for the live map controller.
+ * @returns A ref whose `current` resolves the controller on every read.
+ */
+function controllerRefFrom(getController: () => MapEngine | null): RefObject<MapEngine | null> {
+  return {
+    get current() {
+      return getController();
+    },
+  } as RefObject<MapEngine | null>;
 }
 
 /**
@@ -59,20 +96,13 @@ export interface ScriptingDeps {
  * @returns The id of the added layer.
  */
 function addWhiteboxRasterOutput(
-  getController: () => MapController | null,
+  getController: () => MapEngine | null,
   bytes: Uint8Array,
   name: string,
   fileName: string,
 ): Promise<string> {
-  // A live view of the controller, since it is created asynchronously and the
-  // app API reads it lazily.
-  const controllerRef = {
-    get current() {
-      return getController();
-    },
-  } as RefObject<MapController | null>;
   const file = new File([bytes as BlobPart], fileName, { type: "image/tiff" });
-  return addRasterToMap(createAppAPI(controllerRef), file, { name });
+  return addRasterToMap(createAppAPI(controllerRefFrom(getController)), file, { name });
 }
 
 function whiteboxToolName(tool: WhiteboxTool): string {
@@ -107,7 +137,7 @@ async function whiteboxTools(): Promise<WhiteboxTool[]> {
  * "Copy as Python" eligibility can never drift from what actually runs.
  */
 export function allAlgorithms(): ProcessingAlgorithm[] {
-  return [...ALGORITHMS, ...VECTOR_TOOLS, ...H3_TOOLS, ...STATISTICS_TOOLS];
+  return [...ALGORITHMS, ...VECTOR_TOOLS, ...STATISTICS_TOOLS];
 }
 
 /** Validate a required string `layerId` param, with a clear error if missing. */
@@ -134,7 +164,7 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
     getCenter: () => getController()?.readView().center ?? null,
     getBounds: () => getController()?.readView().bbox ?? null,
     flyTo: (params) => {
-      getController()?.flyTo(params as Parameters<MapController["flyTo"]>[0]);
+      getController()?.flyTo(params as Parameters<MapEngine["flyTo"]>[0]);
       return null;
     },
     fitBounds: (params) => {
@@ -207,6 +237,50 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
       }
       return layerId;
     },
+    addTileLayer: (params) => {
+      const url = requireHttpUrl("addTileLayer", params.url);
+      const app = createAppAPI(controllerRefFrom(getController));
+      if (!app.addTileLayer) throw new Error("addTileLayer: not available in this app");
+      return app.addTileLayer(
+        String(params.name ?? "Tile layer"),
+        url,
+        tileOptionsFromParams(params.options),
+      );
+    },
+    addCogLayer: async (params) => {
+      const url = requireHttpUrl("addCogLayer", params.url);
+      const app = createAppAPI(controllerRefFrom(getController));
+      if (!app.addCogLayer) throw new Error("addCogLayer: not available in this app");
+      return app.addCogLayer(
+        String(params.name ?? "COG"),
+        url,
+        cogOptionsFromParams(params.options),
+      );
+    },
+    addRasterBytes: async (params) => {
+      if (typeof params.data !== "string" || !params.data) {
+        throw new Error("addRasterBytes: data must be a base64-encoded GeoTIFF");
+      }
+      const name = String(params.name ?? "Raster");
+      const file = new File([base64ToBytes(params.data) as BlobPart], `${name}.tif`, {
+        type: "image/tiff",
+      });
+      const { colormap, rescaleMin, rescaleMax, nodata, opacity, beforeLayerId, zoomTo } =
+        cogOptionsFromParams(params.options);
+      return addRasterToMap(createAppAPI(controllerRefFrom(getController)), file, {
+        name,
+        ...(beforeLayerId ? { beforeId: beforeLayerId } : {}),
+        ...(zoomTo !== undefined ? { zoomTo } : {}),
+        state: {
+          ...(colormap !== undefined ? { colormap } : {}),
+          ...(rescaleMin !== undefined && rescaleMax !== undefined
+            ? { rescale: [[rescaleMin, rescaleMax]] }
+            : {}),
+          ...(nodata !== undefined ? { nodata } : {}),
+          ...(opacity !== undefined ? { opacity } : {}),
+        },
+      });
+    },
     removeLayer: (params) => {
       useAppStore.getState().removeLayer(requireLayerId(params));
       return null;
@@ -240,6 +314,68 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
       }
       useAppStore.getState().setBasemapStyleUrl(url);
       return null;
+    },
+    // -- UI state (not saved in the project) ---------------------------------
+    setIdentify: (params) => setScriptIdentify(params.layerId),
+    getIdentify: () => getScriptIdentify(),
+    setControlVisible: (params) => {
+      const control = params.control;
+      const visible = Boolean(params.visible);
+      const options = params.options;
+      if (
+        options !== undefined &&
+        (options === null || typeof options !== "object" || Array.isArray(options))
+      ) {
+        throw new Error("setControlVisible: options must be an object");
+      }
+      if (isScriptablePanel(control)) {
+        // The shared helpers make opens idempotent. Always forward a close
+        // so it can cancel initialization before a panel becomes visible.
+        // Options (Measure's collapsed state and units, Minimap's size) are
+        // validated by the panel itself (GeoLibre#3241).
+        const app = createAppAPI(controllerRefFrom(getController));
+        if (!visible) app.closeControlPanel(control);
+        else if (options === undefined) app.openControlPanel(control);
+        else app.openControlPanel(control, options);
+        return visible;
+      }
+      if (options !== undefined) {
+        throw new Error("setControlVisible: options are only supported for measure and minimap");
+      }
+      if (isScriptableMapControl(control)) {
+        // Record before applying. The controller is created asynchronously, so a
+        // command flushed right after `geolibre:ready` can find none, and a
+        // renderer swap or project load drops what the old one had mounted.
+        // `useScriptControlRestore` replays this record onto each new
+        // controller, which is also what makes this work in `?maponly` embeds
+        // where no toolbar is mounted to re-apply anything.
+        recordScriptMapControl(control, visible);
+        // The boolean this returns is deliberately not gated on. It is not a
+        // clean success flag: on the MapLibre engine `addNavigationControl` and
+        // friends return false when the control is *already* mounted, so an
+        // idempotent `show_control` on a shown control -- normal for an API that
+        // sets absolute state rather than toggling -- would report failure.
+        // `toggleMapControl` can check it only because it always flips, so it
+        // never asks for a state that already holds. Telling a real refusal
+        // (Mapbox declines to hide attribution) from that benign case needs a
+        // visibility getter on MapEngine, which does not exist yet.
+        getController()?.setBuiltInControlVisible(control, visible);
+        // The toolbar, when mounted, owns the checkmark state and re-applies it
+        // on a renderer swap, so it has to hear about the change or it would
+        // undo it.
+        window.dispatchEvent(
+          new CustomEvent<ScriptMapControlDetail>(SCRIPT_MAP_CONTROL_EVENT, {
+            detail: { control, visible },
+          }),
+        );
+        return visible;
+      }
+      throw new Error(
+        `setControlVisible: unknown control ${JSON.stringify(control)}; expected one of ${[
+          ...SCRIPTABLE_PANELS,
+          ...SCRIPTABLE_MAP_CONTROLS,
+        ].join(", ")}`,
+      );
     },
     zoomToLayer: (params) => {
       const layerId = requireLayerId(params);
@@ -307,13 +443,16 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
           },
           duckdb: createDuckDbCapability(),
           viewportBounds: () => {
-            const map = getController()?.getMap();
-            if (!map) return null;
-            const b = map.getBounds();
-            return [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
+            // `readView().bbox`, not `map.getBounds()`: the extent is a camera
+            // fact every engine reports, and the MapLibre escape hatch is null
+            // on the globe — which would have made every bounds-aware algorithm
+            // silently see "no viewport" there (#2268 review).
+            const view = getController()?.readView();
+            return view?.bbox ?? null;
           },
         };
-        await algo.run(ctx);
+        // Off the main thread for the Turf vector tools (#2858).
+        await runAlgorithmInBackground(algo, ctx);
       } catch (error) {
         tracker.finish("error", error instanceof Error ? error.message : String(error));
         throw error;
@@ -455,6 +594,17 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
       const byKey = new Map(catalog.map((descriptor) => [descriptor.key, descriptor]));
       const resolve = (provider: string | undefined, toolId: string | undefined) =>
         provider && toolId ? byKey.get(`${provider}:${toolId}`) : undefined;
+      for (const node of graph.nodes) {
+        if (
+          node.kind === "iterate-features" ||
+          node.kind === "iterate-rasters" ||
+          node.kind === "collect-results"
+        ) {
+          throw new Error(
+            `runModelBuilder: Iteration nodes ("${node.kind}") are not supported via scripting API execution; run this model in Model Builder to execute iterators.`,
+          );
+        }
+      }
       const issues = validateModelGraph(graph, resolve);
       if (issues.length) throw new Error(issues.map((issue) => issue.message).join("\n"));
       const ordered = topologicalOrder(graph);
@@ -466,9 +616,43 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
         list.push(edge);
         incoming.set(edge.to, list);
       }
+      const SKIPPED = "__SKIPPED__";
       const produced = new Map<string, Map<string, string>>();
       const outputLayerIds: string[] = [];
       for (const node of ordered) {
+        const incomingEdges = incoming.get(node.id) ?? [];
+        let anyReal = false;
+        let anySkipped = false;
+        let allSkipped = incomingEdges.length > 0;
+        for (const edge of incomingEdges) {
+          const lId = produced.get(edge.from)?.get(edge.fromPort);
+          if (lId === SKIPPED) {
+            anySkipped = true;
+          } else if (lId !== undefined) {
+            anyReal = true;
+            allSkipped = false;
+          } else {
+            allSkipped = false;
+          }
+        }
+        // Any input from an unselected branch puts the node on that branch
+        // (as in runModelGraph); only a merge takes one live branch of two.
+        if (node.kind === "conditional-merge") {
+          if (anyReal) allSkipped = false;
+        } else if (anySkipped) {
+          allSkipped = true;
+        }
+        if (allSkipped) {
+          const desc = node.kind === "tool" ? resolve(node.provider, node.toolId) : undefined;
+          const nodePorts = portsFor(node, desc);
+          const skippedOutputs = new Map<string, string>();
+          for (const outPort of nodePorts.outputs) {
+            skippedOutputs.set(outPort.id, SKIPPED);
+          }
+          produced.set(node.id, skippedOutputs);
+          continue;
+        }
+
         if (node.kind === "input") {
           const layerId = node.layerId ?? "";
           if (!useAppStore.getState().layers.some((layer) => layer.id === layerId)) {
@@ -480,9 +664,80 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
         if (node.kind === "output") {
           const edge = incoming.get(node.id)?.[0];
           const layerId = edge ? produced.get(edge.from)?.get(edge.fromPort) : undefined;
+          if (layerId === SKIPPED) continue;
           if (!layerId) throw new Error(`No result reached output "${node.name ?? node.id}"`);
           if (node.name?.trim()) useAppStore.getState().updateLayer(layerId, { name: node.name });
           outputLayerIds.push(layerId);
+          continue;
+        }
+
+        if (node.kind === "conditional-switch") {
+          const edge =
+            incoming.get(node.id)?.find((e) => e.toPort === "input") ?? incoming.get(node.id)?.[0];
+          // Like runModelGraph: an unwired switch routes the layer it names.
+          const layerId = edge
+            ? produced.get(edge.from)?.get(edge.fromPort)
+            : switchSourceLayerId(node);
+          if (!layerId || layerId === SKIPPED) {
+            produced.set(
+              node.id,
+              new Map([
+                ["true", SKIPPED],
+                ["false", SKIPPED],
+              ]),
+            );
+            continue;
+          }
+          const layer = useAppStore.getState().layers.find((l) => l.id === layerId);
+          const isVector = layer?.type === "geojson" && layer.geojson;
+          const cond = evaluateCondition({
+            // A raster condition reads only the name (and metadata), so the
+            // layer's bytes are not fetched here.
+            inputValue: isVector
+              ? { kind: "vector", geojson: layer.geojson as FeatureCollection }
+              : layer
+                ? { kind: "raster", bytes: new Uint8Array(), name: layer.name }
+                : undefined,
+            parameters: node.parameters,
+          });
+          if (cond) {
+            produced.set(
+              node.id,
+              new Map([
+                ["true", layerId],
+                ["false", SKIPPED],
+              ]),
+            );
+          } else {
+            produced.set(
+              node.id,
+              new Map([
+                ["true", SKIPPED],
+                ["false", layerId],
+              ]),
+            );
+          }
+          continue;
+        }
+
+        if (node.kind === "conditional-merge") {
+          const trueEdge = incoming.get(node.id)?.find((e) => e.toPort === "true");
+          const falseEdge = incoming.get(node.id)?.find((e) => e.toPort === "false");
+          const trueId = trueEdge ? produced.get(trueEdge.from)?.get(trueEdge.fromPort) : undefined;
+          const falseId = falseEdge
+            ? produced.get(falseEdge.from)?.get(falseEdge.fromPort)
+            : undefined;
+          const activeId =
+            trueId && trueId !== SKIPPED
+              ? trueId
+              : falseId && falseId !== SKIPPED
+                ? falseId
+                : undefined;
+          if (!activeId) {
+            produced.set(node.id, new Map([["out", SKIPPED]]));
+          } else {
+            produced.set(node.id, new Map([["out", activeId]]));
+          }
           continue;
         }
 
@@ -516,14 +771,10 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
     },
 
     // -- export -------------------------------------------------------------
-    toImage: () => {
-      const map = getController()?.getMap();
-      if (!map) throw new Error("The map is not ready yet");
-      // toDataURL is a synchronous PNG encode (100-400ms on a large/high-DPI
-      // viewport). In the in-app console (main thread) this briefly freezes the
-      // UI, so callers should avoid it in tight loops; the notebook path hides
-      // this behind the postMessage round-trip.
-      return captureMapImage(map).image.toDataURL("image/png");
+    toImage: async () => {
+      const engine = getController();
+      if (!engine) throw new Error("The map is not ready yet");
+      return imageBlobToDataUrl(await engine.captureImage());
     },
   };
   return handlers;

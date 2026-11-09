@@ -25,12 +25,12 @@ import {
   normalizeTileColumns,
   parseDataset,
   rasterTemplatesForServer,
-  rasterTileAuthHeaders,
   resolveRasterTiles,
   searchDatasets,
   stacCatalogUrl,
   stacCollectionsUrl,
   tileColumnsOf,
+  tileTableName,
   tileUrlPrefix,
   vectorTileTemplate,
   withTileColumns,
@@ -54,8 +54,16 @@ describe("normalizeBaseUrl", () => {
   it("trims, defaults to https, and strips trailing slashes", () => {
     assert.equal(normalizeBaseUrl("  demo.getgeolens.com/  "), "https://demo.getgeolens.com");
     assert.equal(normalizeBaseUrl("http://localhost:8080///"), "http://localhost:8080");
+    assert.equal(normalizeBaseUrl("http://127.0.0.1:8080/"), "http://127.0.0.1:8080");
+    assert.equal(normalizeBaseUrl("http://[::1]:8080/"), "http://[::1]:8080");
     assert.equal(normalizeBaseUrl("https://x.example"), "https://x.example");
     assert.equal(normalizeBaseUrl(""), "");
+  });
+
+  it("rejects plaintext remote and non-HTTP URLs", () => {
+    assert.equal(normalizeBaseUrl("http://demo.getgeolens.com"), "");
+    assert.equal(normalizeBaseUrl("ftp://demo.getgeolens.com"), "");
+    assert.equal(normalizeBaseUrl("not a URL"), "");
   });
 });
 
@@ -169,6 +177,43 @@ describe("vectorTileTemplate", () => {
     assert.ok(out.tiles.includes("/{z}/{x}/{y}.pbf?"), "placeholders must stay literal");
     assert.deepEqual(tileColumnsOf(out.tiles), ["nature", "year"]);
     assert.ok(out.tiles.includes("sig=abc123"));
+  });
+
+  it("keeps a partitioned scope out of the path but verbatim in the query", () => {
+    // GeoLens 1.20+ mints `{table}:{partition}` scopes. `:` is not a legal
+    // PostgreSQL identifier, so leaving it in the path makes the tile service
+    // answer `400 Invalid table name`.
+    const out = vectorTileTemplate(
+      { baseUrl: "https://demo.getgeolens.com" },
+      {
+        kind: "vector",
+        sig: "abc123",
+        exp: 1790046000,
+        scope: "nyc_subway_lines_mta:p0",
+        expiresIn: 720,
+      },
+    );
+    assert.equal(out.sourceLayer, "data.nyc_subway_lines_mta");
+    assert.ok(
+      out.tiles.startsWith(
+        "https://demo.getgeolens.com/api/tiles/data.nyc_subway_lines_mta/{z}/{x}/{y}.pbf?",
+      ),
+    );
+    assert.ok(!out.tiles.slice(0, out.tiles.indexOf("?")).includes(":p0"));
+    // The signature was minted over the full scope, so the query keeps it.
+    assert.equal(
+      new URLSearchParams(out.tiles.slice(out.tiles.indexOf("?") + 1)).get("scope"),
+      "nyc_subway_lines_mta:p0",
+    );
+  });
+});
+
+describe("tileTableName", () => {
+  it("strips a partition suffix and leaves a plain scope alone", () => {
+    assert.equal(tileTableName("nyc_subway_lines_mta:p0"), "nyc_subway_lines_mta");
+    assert.equal(tileTableName("world_countries"), "world_countries");
+    assert.equal(tileTableName("tracks:p12"), "tracks");
+    assert.equal(tileTableName(""), "");
   });
 });
 
@@ -536,43 +581,6 @@ describe("tileUrlPrefix", () => {
 
   it("returns a template without placeholders unchanged", () => {
     assert.equal(tileUrlPrefix("https://h/tiles.png"), "https://h/tiles.png");
-  });
-});
-
-describe("rasterTileAuthHeaders", () => {
-  const keys = new Map([
-    ["https://demo.example.com/raster-tiles/abc/tiles/", "key-abc"],
-    ["https://other.example.com/raster-tiles/xyz/tiles/", "key-xyz"],
-  ]);
-
-  it("attaches the key registered for that tile endpoint", () => {
-    assert.deepEqual(
-      rasterTileAuthHeaders("https://demo.example.com/raster-tiles/abc/tiles/3/2/1.png", keys),
-      { "X-Api-Key": "key-abc" },
-    );
-  });
-
-  it("picks the matching server when several are registered", () => {
-    assert.deepEqual(
-      rasterTileAuthHeaders("https://other.example.com/raster-tiles/xyz/tiles/0/0/0.png", keys),
-      { "X-Api-Key": "key-xyz" },
-    );
-  });
-
-  it("does not leak the key to a basemap or another host", () => {
-    assert.equal(rasterTileAuthHeaders("https://tiles.openfreemap.org/1/2/3.pbf", keys), null);
-    assert.equal(rasterTileAuthHeaders("https://demo.example.com.evil.test/x", keys), null);
-  });
-
-  it("does not attach a key to a different dataset on the same server", () => {
-    assert.equal(
-      rasterTileAuthHeaders("https://demo.example.com/raster-tiles/zzz/tiles/1/1/1.png", keys),
-      null,
-    );
-  });
-
-  it("returns null when nothing is registered", () => {
-    assert.equal(rasterTileAuthHeaders("https://demo.example.com/x", new Map()), null);
   });
 });
 

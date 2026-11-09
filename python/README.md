@@ -99,11 +99,11 @@ The click payload has the form `{"lngLat": {"lng": ..., "lat": ...},
 
 | Method | Description |
 | --- | --- |
-| `Map(center, zoom, basemap=, height=, layout=, theme=)` | Create a map. `layout` is `"embed"`, `"full"`, or `"maponly"`. |
+| `Map(center, zoom, basemap=, height=, app_layout=, layout=, theme=)` | Create a map. `app_layout` is `"embed"`, `"full"`, or `"maponly"`. `layout` takes an `ipywidgets.Layout`, as on any widget. |
 | `add_geojson(data, name=, **style)` | Add GeoJSON (dict, path, URL, JSON, or GeoDataFrame). |
 | `add_gdf(gdf, name=, column=None, **style)` | Add a GeoDataFrame, optionally as a choropleth. |
 | `add_csv` / `add_xy_data` `(data, x=, y=, name=, **style)` | Add points from CSV, a DataFrame, or row mappings. |
-| `add_heatmap(points, name=, radius=, intensity=, **style)` | Add a point density heatmap. |
+| `add_heatmap(points, name=, radius=, intensity=, color_ramp=, weight_field=, **style)` | Add a point density heatmap, optionally weighted by a numeric field. |
 | `add_vector(data, name=, render_mode=, data_format=, source_layer=, **style)` | Add a vector dataset from a URL (GeoParquet, FlatGeobuf, zipped Shapefile, GeoJSON) or a local file (read via GeoPandas, inlined). |
 | `add_geoparquet` / `add_flatgeobuf` / `add_shp` / `add_kml` / `add_gpkg` | Format-specific wrappers over `add_vector`. |
 | `add_vector_tiles(url, name=, source_layers=, source_layer=, **style)` | Add vector tiles from a TileJSON endpoint. |
@@ -233,6 +233,10 @@ anywhere untrusted, or use `Map.save_project`, which redacts by default.
   `[raster]` install just one half each -- `[all]` pulls in rasterio (and GDAL).
   The kernel reads local vectors and inlines them as GeoJSON; remote URLs for
   those formats stream through the in-browser vector control and need no extras.
+- `add_icesat2` / `add_gedi` read ICESat-2 (ATL06, ATL08) and GEDI (L2A, L2B,
+  L4A) HDF5 granules with h5py: `pip install "geolibre[spaceborne]"`. Download
+  granules with `earthaccess` (`earthaccess.download(...)`), then pass the path;
+  use `bbox=` for a regional subset of a GEDI orbit.
 - `add_geojson` inlines file/URL data into the project (up to 50 MB), so a large
   dataset is held in memory and re-synced on every project update. For very large
   layers, prefer a tile or COG source (`add_tile_layer`/`add_cog`) the app fetches

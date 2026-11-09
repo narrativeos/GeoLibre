@@ -9,18 +9,23 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-import * as maplibregl from "maplibre-gl";
 import {
   type GeocodeMatch,
+  type GeocodeSuggestion,
+  type GeocoderConfig,
   geocodeForward,
+  geocodeSuggest,
   geocoderMinIntervalMs,
+  geocoderSupportsSuggest,
   resolveGeocoderConfig,
   useAppStore,
+  useLayersWhen,
 } from "@geolibre/core";
-import type { MapController } from "@geolibre/map";
+import type { MapEngine } from "@geolibre/map";
 import { Input } from "@geolibre/ui";
 import { Hexagon, Loader2, LocateFixed, MapPin, Search, Table2, X } from "lucide-react";
 import { formatLatLon, parseLatLon } from "../../lib/coordinates";
+import { parseGridReference } from "../../lib/grid-reference";
 import { type H3CellMatch, parseH3Cell } from "../../lib/h3-search";
 import {
   type FeatureSearchGroup,
@@ -32,7 +37,7 @@ import {
 } from "../../lib/feature-search";
 
 interface LayerPanelPlaceSearchProps {
-  mapControllerRef: RefObject<MapController | null>;
+  mapControllerRef: RefObject<MapEngine | null>;
 }
 
 /** Fast-UI minimum debounce before firing a forward-geocode while typing. */
@@ -51,12 +56,6 @@ const MAX_RESULTS = 6;
  * `searchLayerFeatures` enforces itself.
  */
 const MIN_QUERY_LENGTH = 2;
-/** Ephemeral map ids for the outline drawn around a searched H3 cell. */
-const H3_SOURCE_ID = "geolibre-h3-search-cell";
-const H3_FILL_LAYER_ID = "geolibre-h3-search-cell-fill";
-const H3_LINE_LAYER_ID = "geolibre-h3-search-cell-line";
-/** Highlight color for the H3 cell, matching the place-search marker. */
-const H3_HIGHLIGHT_COLOR = "#ef4444";
 
 type SearchStatus = "idle" | "loading" | "error" | "empty";
 
@@ -68,6 +67,12 @@ type SearchStatus = "idle" | "loading" | "error" | "empty";
  */
 type SearchRow =
   | { kind: "place"; match: GeocodeMatch }
+  | {
+      kind: "suggestion";
+      suggestion: GeocodeSuggestion;
+      /** The geocoder that suggested it, which must also resolve it. */
+      config: GeocoderConfig;
+    }
   | { kind: "coordinate"; match: GeocodeMatch }
   | { kind: "h3"; match: GeocodeMatch; cell: H3CellMatch }
   | { kind: "feature"; match: FeatureSearchMatch };
@@ -85,10 +90,11 @@ type SearchRow =
  *   and the matches are listed below the data groups; selecting one flies the
  *   map to the place and drops a marker.
  *
- * Two query forms bypass the geocoder entirely and resolve locally: a lat/lon
- * coordinate (see `coordinates.ts`) and an H3 cell index in either spelling
- * (see `h3-search.ts`), the latter fitting the view to the cell and outlining
- * it on the map.
+ * Three query forms bypass the geocoder entirely and resolve locally: a lat/lon
+ * coordinate (see `coordinates.ts`), an MGRS/USNG or UTM grid reference (see
+ * `grid-reference.ts`), and an H3 cell index in either spelling (see
+ * `h3-search.ts`), the latter fitting the view to the cell and outlining it on
+ * the map.
  */
 export function LayerPanelPlaceSearch({
   mapControllerRef,
@@ -97,16 +103,18 @@ export function LayerPanelPlaceSearch({
   // Per-instance id so multiple mounts never collide on the aria-controls link.
   const resultsId = `${useId()}-results`;
   const geocodingPrefs = useAppStore((s) => s.preferences.geocoding);
-  const layers = useAppStore((s) => s.layers);
   const layerGroups = useAppStore((s) => s.layerGroups);
   const [query, setQuery] = useState("");
+  // The layers are only scanned for a query long enough to search features, so
+  // subscribe to them only then; an empty box ignores layer edits entirely.
+  const layers = useLayersWhen(query.trim().length >= MIN_FEATURE_QUERY_LENGTH);
   const [placeRows, setPlaceRows] = useState<SearchRow[]>([]);
   const [featureGroups, setFeatureGroups] = useState<FeatureSearchGroup[]>([]);
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<SearchStatus>("idle");
   const [activeIndex, setActiveIndex] = useState(-1);
   const abortRef = useRef<AbortController | null>(null);
-  const markerRef = useRef<maplibregl.Marker | null>(null);
+  const searchDisposeRef = useRef<(() => void) | null>(null);
   const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   // `open` read by the local scan's gate. It is a ref rather than a dependency
@@ -136,29 +144,18 @@ export function LayerPanelPlaceSearch({
     return Math.max(DEBOUNCE_MS, geocoderMinIntervalMs(endpoint));
   }, [geocodingPrefs]);
 
-  /**
-   * Remove the H3 cell outline from the map, if one is currently drawn. Safe to
-   * call when the map is gone or was never given the highlight (style reloads
-   * drop it), so callers never have to track whether it exists.
-   */
-  const clearH3Highlight = useCallback(() => {
-    const map = mapControllerRef.current?.getMap();
-    if (!map) return;
-    for (const layerId of [H3_FILL_LAYER_ID, H3_LINE_LAYER_ID]) {
-      if (map.getLayer(layerId)) map.removeLayer(layerId);
-    }
-    if (map.getSource(H3_SOURCE_ID)) map.removeSource(H3_SOURCE_ID);
-  }, [mapControllerRef]);
+  const clearSearchResult = useCallback(() => {
+    searchDisposeRef.current?.();
+    searchDisposeRef.current = null;
+  }, []);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    return () => {
       abortRef.current?.abort();
-      markerRef.current?.remove();
-      clearH3Highlight();
+      clearSearchResult();
       if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
-    },
-    [clearH3Highlight],
-  );
+    };
+  }, [clearSearchResult]);
 
   const runSearch = useCallback(
     async (text: string) => {
@@ -169,14 +166,26 @@ export function LayerPanelPlaceSearch({
       setOpen(true);
       try {
         const config = resolveGeocoderConfig(geocodingPrefs);
-        const matches = await geocodeForward(text, {
-          signal: controller.signal,
-          config,
-          limit: MAX_RESULTS,
-        });
+        // A locator that suggests answers partial text cheaply; a suggestion is
+        // resolved to a location only when it is picked (see handleSelect).
+        const rows: SearchRow[] = geocoderSupportsSuggest(config)
+          ? (
+              await geocodeSuggest(text, {
+                signal: controller.signal,
+                config,
+                limit: MAX_RESULTS,
+              })
+            ).map((suggestion) => ({ kind: "suggestion", suggestion, config }))
+          : (
+              await geocodeForward(text, {
+                signal: controller.signal,
+                config,
+                limit: MAX_RESULTS,
+              })
+            ).map((match) => ({ kind: "place", match }));
         if (controller.signal.aborted) return;
-        setPlaceRows(matches.map((match) => ({ kind: "place", match })));
-        setStatus(matches.length ? "idle" : "empty");
+        setPlaceRows(rows);
+        setStatus(rows.length ? "idle" : "empty");
       } catch {
         if (controller.signal.aborted) return;
         setPlaceRows([]);
@@ -247,6 +256,28 @@ export function LayerPanelPlaceSearch({
           kind: "h3",
           cell,
           match: { lat: cell.lat, lon: cell.lon, displayName: cell.cell, score: null },
+        },
+      ]);
+      setStatus("idle");
+      setOpen(true);
+      return;
+    }
+    // Grid-reference short-circuit: MGRS/USNG (`18SUJ2337106519`,
+    // `18S UJ 23371 06519`) or UTM (`18N 323394 4307395`) resolves locally to
+    // the referenced point, like a lat/lon below. Checked first because a UTM
+    // zone letter would otherwise read as a hemisphere to the lat/lon parser.
+    const grid = parseGridReference(trimmed);
+    if (grid) {
+      abortRef.current?.abort();
+      setPlaceRows([
+        {
+          kind: "coordinate",
+          match: {
+            lat: grid.lat,
+            lon: grid.lon,
+            displayName: `${grid.label} (${formatLatLon({ lat: grid.lat, lon: grid.lon })})`,
+            score: null,
+          },
         },
       ]);
       setStatus("idle");
@@ -329,13 +360,41 @@ export function LayerPanelPlaceSearch({
 
   const handleSelect = useCallback(
     (row: SearchRow) => {
-      const map = mapControllerRef.current?.getMap();
+      if (row.kind === "suggestion") {
+        // Resolve the picked suggestion to its location, then show it as a
+        // place. The box settles on the suggestion right away; a lookup that
+        // fails or finds nothing reopens the dropdown to say so.
+        // settle() aborts the search in flight, so it cannot land after this.
+        settle(row.suggestion.text);
+        const controller = new AbortController();
+        abortRef.current = controller;
+        geocodeForward(row.suggestion.text, {
+          signal: controller.signal,
+          config: row.config,
+          magicKey: row.suggestion.magicKey,
+          limit: 1,
+        }).then(
+          (matches) => {
+            if (controller.signal.aborted) return;
+            if (matches[0]) handleSelectRef.current({ kind: "place", match: matches[0] });
+            else {
+              setStatus("empty");
+              setOpen(true);
+            }
+          },
+          () => {
+            if (controller.signal.aborted) return;
+            setStatus("error");
+            setOpen(true);
+          },
+        );
+        return;
+      }
+      const engine = mapControllerRef.current;
       // Drop the previous marker and cell outline unconditionally so neither is
       // ever orphaned when the map is briefly unavailable (mount/teardown/
       // headless) or when the next result is of a different kind.
-      markerRef.current?.remove();
-      markerRef.current = null;
-      clearH3Highlight();
+      clearSearchResult();
 
       // A place, a coordinate, or a cell takes the box's attention off the
       // feature it had selected, so release that selection the way clearing the
@@ -371,52 +430,52 @@ export function LayerPanelPlaceSearch({
         return;
       }
 
-      if (map && row.kind === "h3") {
-        // An H3 cell spans anything from a continent (resolution 0) to under a
-        // square meter (resolution 15), so frame the cell itself rather than
-        // flying to a fixed zoom, and outline it so the match is visible.
-        map.addSource(H3_SOURCE_ID, {
-          type: "geojson",
-          data: {
-            type: "Feature",
-            properties: { h3: row.cell.cell, resolution: row.cell.resolution },
-            geometry: { type: "Polygon", coordinates: [row.cell.boundary] },
-          },
-        });
-        map.addLayer({
-          id: H3_FILL_LAYER_ID,
-          type: "fill",
-          source: H3_SOURCE_ID,
-          paint: { "fill-color": H3_HIGHLIGHT_COLOR, "fill-opacity": 0.15 },
-        });
-        map.addLayer({
-          id: H3_LINE_LAYER_ID,
-          type: "line",
-          source: H3_SOURCE_ID,
-          paint: { "line-color": H3_HIGHLIGHT_COLOR, "line-width": 2 },
-        });
-        const bounds = new maplibregl.LngLatBounds();
-        for (const position of row.cell.boundary) bounds.extend(position);
-        map.fitBounds(bounds, { padding: 60 });
-      } else if (map) {
-        map.flyTo({
-          center: [row.match.lon, row.match.lat],
-          zoom: Math.max(map.getZoom(), 12),
-        });
-        markerRef.current = new maplibregl.Marker({ color: H3_HIGHLIGHT_COLOR })
-          .setLngLat([row.match.lon, row.match.lat])
-          .addTo(map);
+      if (engine) {
+        if (row.kind === "h3") {
+          searchDisposeRef.current = engine.showSearchResult({
+            type: "Polygon",
+            coordinates: [row.cell.boundary],
+          });
+          const longitudes = row.cell.boundary.map((p) => p[0]);
+          const latitudes = row.cell.boundary.map((p) => p[1]);
+          engine.fitBounds([
+            Math.min(...longitudes),
+            Math.min(...latitudes),
+            Math.max(...longitudes),
+            Math.max(...latitudes),
+          ]);
+        } else {
+          const center: [number, number] = [row.match.lon, row.match.lat];
+          searchDisposeRef.current = engine.showSearchResult({
+            type: "Point",
+            coordinates: center,
+          });
+          // Preserve the globe's existing instant placement. Its animated
+          // camera path differs in flat scene modes; search previously used
+          // the store's applyView path rather than a flight there.
+          // eslint-disable-next-line local/no-renderer-kind-checks -- the Cesium camera's flight path, not a capability, is why the globe jumps instead
+          if (engine.kind === "cesium") {
+            const store = useAppStore.getState();
+            store.setMapView({ center, zoom: Math.max(store.mapView.zoom, 12) });
+          } else {
+            engine.flyTo({ center, zoom: Math.max(engine.readView().zoom, 12) });
+          }
+        }
       }
       settle(row.match.displayName);
     },
-    [clearH3Highlight, mapControllerRef, settle],
+    [clearSearchResult, mapControllerRef, settle],
   );
+  // The resolved suggestion re-enters the latest handler, not the one captured
+  // when the lookup started.
+  const handleSelectRef = useRef(handleSelect);
+  useEffect(() => {
+    handleSelectRef.current = handleSelect;
+  }, [handleSelect]);
 
   const handleClear = useCallback(() => {
     abortRef.current?.abort();
-    markerRef.current?.remove();
-    markerRef.current = null;
-    clearH3Highlight();
+    clearSearchResult();
     // Clearing the box clears what the box put on the map, and a picked feature
     // row leaves a live selection behind. Dropping it here takes the highlight
     // overlay with it, through the store rather than by touching MapLibre. Only
@@ -433,7 +492,7 @@ export function LayerPanelPlaceSearch({
     setActiveIndex(-1);
     setStatus("idle");
     setOpen(false);
-  }, [clearH3Highlight]);
+  }, [clearSearchResult]);
 
   const hasRows = rows.length > 0;
 
@@ -469,7 +528,9 @@ export function LayerPanelPlaceSearch({
       ) : (
         <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
       )}
-      {row.kind === "feature" ? (
+      {row.kind === "suggestion" ? (
+        <span className="line-clamp-2">{row.suggestion.text}</span>
+      ) : row.kind === "feature" ? (
         <span className="min-w-0 flex-1">
           <span className="line-clamp-2 block">{row.match.value}</span>
           <span className="block truncate text-[10px] text-muted-foreground">

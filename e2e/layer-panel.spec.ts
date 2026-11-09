@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page } from "./test";
 import { dropGeoJson, layerRow, readFixture, waitForMap } from "./helpers";
 
 const FIXTURE_TEXT = readFixture("smoke.geojson");
@@ -74,6 +74,11 @@ test("long layer names truncate without widening the layer panel", async ({ page
 
   await expect(renamedRow).toBeVisible();
   await expect(name).toHaveCSS("text-overflow", "ellipsis");
+  // The truncated name stays readable in full from the tooltip.
+  await expect(name).toHaveAttribute(
+    "title",
+    /^This is an exceptionally long vector layer name that should truncate cleanly\n/,
+  );
   await expect(typeBadge).toBeVisible();
   await expect(opacitySlider).toBeVisible();
   await expect
@@ -140,8 +145,9 @@ test("opens the Style panel from the layer card by keyboard", async ({ page }) =
   const styleButton = (name: string) =>
     layerRow(page, name).getByRole("button", { name: "Open Style panel" });
 
-  // The card is a role="button" wrapper; its key handler must not swallow the
-  // activation of the action buttons nested inside it.
+  // Each action button on the card must activate from the keyboard on its own
+  // (the card used to be a role="button" wrapper whose key handler could
+  // swallow it; it is a plain listitem now).
   await styleButton("first").focus();
   await page.keyboard.press("Enter");
   await expect(stylePanel).toBeVisible();

@@ -1,6 +1,6 @@
-import { useAppStore } from "@geolibre/core";
+import { useAppStore, useLayersWhen } from "@geolibre/core";
 import type { GeoLibreLayer } from "@geolibre/core";
-import type { MapController } from "@geolibre/map";
+import type { MapEngine } from "@geolibre/map";
 import { addRasterToMap } from "@geolibre/plugins";
 import {
   RASTER_TOOLS,
@@ -119,14 +119,16 @@ function toolDefaults(tool: RasterTool): Record<string, unknown> {
 }
 
 interface RasterToolsDialogProps {
-  mapControllerRef: RefObject<MapController | null>;
+  mapControllerRef: RefObject<MapEngine | null>;
 }
 
 export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps): ReactElement {
   const { t } = useTranslation();
   const openTool = useAppStore((s) => s.ui.rasterToolOpen);
   const setRasterToolOpen = useAppStore((s) => s.setRasterToolOpen);
-  const layers = useAppStore((s) => s.layers);
+  // Layers are only read while the dialog is open; closed, it stays mounted (to
+  // keep its form, log and in-flight run) without re-rendering on layer edits.
+  const layers = useLayersWhen(openTool !== null);
   const rerun = useAppStore((s) => s.ui.processingRerun);
   const setProcessingRerun = useAppStore((s) => s.setProcessingRerun);
 
@@ -581,8 +583,10 @@ export function RasterToolsDialog({ mapControllerRef }: RasterToolsDialogProps):
       try {
         // Encode the computed Float32 samples directly. Passing the temporary
         // geotiff.js file through the WASM reader can reinterpret its byte
-        // order and corrupt otherwise-correct calculated values.
-        const cogBytes = await convertRasterDataToCog(result);
+        // order and corrupt otherwise-correct calculated values. NoData goes in
+        // as NaN so the overviews the auto stretch reads hold no NoData blends
+        // (#3255); the Download button keeps the raster's own sentinel.
+        const cogBytes = await convertRasterDataToCog(result, { nanNodata: true });
         await addRasterToMap(
           app,
           // TypeScript widens wasm byte buffers to ArrayBufferLike, which is

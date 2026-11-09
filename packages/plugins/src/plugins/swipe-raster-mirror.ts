@@ -1,5 +1,7 @@
 import type { Map as MapLibreMap } from "maplibre-gl";
 import type { RasterControl, RasterLayerState } from "maplibre-gl-raster";
+import { datumShiftEpsgResolver } from "./epsg-datum-resolver";
+import type { RasterControlInternals } from "./maplibre-raster";
 
 export interface SwipeRasterSnapshot {
   id: string;
@@ -34,9 +36,13 @@ function structuralFingerprint(raster: SwipeRasterSnapshot): string {
 
 const DEFAULT_DEPS: SwipeRasterMirrorDeps = {
   createControl: async (map) => {
-    const { RasterControl: RasterControlClass } = await import("maplibre-gl-raster");
+    const { RasterControl: RasterControlClass, createResilientEpsgResolver } =
+      await import("maplibre-gl-raster");
     const control = new RasterControlClass({
       collapsed: true,
+      // The same datum-aware resolver as the main raster control, so the
+      // mirrored raster lines up with the original.
+      epsgResolver: datumShiftEpsgResolver(createResilientEpsgResolver()),
       engine: "maplibre-gl-raster",
       interleaved: true,
     });
@@ -74,6 +80,30 @@ export class SwipeRasterMirror {
 
   getMap(): MapLibreMap {
     return this.map;
+  }
+
+  /** Probe the private comparison overlay, never the main-map shared Deck. */
+  getLoadState(layerId: string): { loading: boolean; error: string | null } {
+    const entry = this.applied.get(layerId);
+    const raster = entry && this.control?.getRaster(entry.mirrorId);
+    // RasterControl has no public tile-readiness API. This is the same manager
+    // seam used by patchWebRasterOverlayFactory, verified against 0.14.11.
+    // Missing internals fail closed after a dependency upgrade.
+    const overlay = (this.control as unknown as RasterControlInternals | null)?._layerManager
+      ?._overlay;
+    const layers = overlay?._props?.layers;
+    return {
+      loading:
+        !raster ||
+        raster.loading ||
+        !overlay?._deck?.isInitialized ||
+        !layers?.length ||
+        layers.some((layer) => !layer.isLoaded) ||
+        !this.map.loaded() ||
+        !this.map.areTilesLoaded() ||
+        this.map.isMoving(),
+      error: raster?.error?.message ?? null,
+    };
   }
 
   sync(desired: SwipeRasterSnapshot[]): Promise<void> {

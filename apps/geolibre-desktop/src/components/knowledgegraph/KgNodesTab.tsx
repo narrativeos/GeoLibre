@@ -10,7 +10,7 @@ import {
 import { Plus, Trash2, ChevronDown, ChevronUp, MapPin } from "lucide-react";
 import type { KGNode, KGNodeCategory, KnowledgeGraph } from "@geolibre/core";
 import { DEFAULT_CATEGORY_COLORS } from "./types";
-import type { MapController } from "@geolibre/map";
+import type { MapEngine } from "@geolibre/map";
 
 const CATEGORIES: KGNodeCategory[] = [
   "LOCATION", "ORGANIZATION", "PERSON", "TIME", "EVENT", "CONCEPT", "ARTIFACT",
@@ -19,7 +19,7 @@ const CATEGORIES: KGNodeCategory[] = [
 interface KgNodesTabProps {
   draft: KnowledgeGraph;
   onChange: (patch: Partial<KnowledgeGraph>) => void;
-  mapControllerRef: React.RefObject<MapController | null>;
+  mapControllerRef: React.RefObject<MapEngine | null>;
   /** Open the geoRef editor for a node. */
   onEditGeoRefs: (nodeId: string) => void;
 }

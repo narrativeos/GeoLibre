@@ -1,11 +1,15 @@
 export * from "./types";
+export * from "./tile-address";
 export * from "./diagram";
 export * from "./marker-shape";
 export * from "./hyperlink";
 export * from "./photo";
 export * from "./ellipsoids";
+export * from "./geodesic";
 export * from "./regional-basemaps";
 export * from "./cesium-imagery";
+export * from "./arcgis-projection";
+export * from "./map-crs";
 export * from "./geojson-z";
 export * from "./color-ramp";
 export * from "./paths";
@@ -13,12 +17,21 @@ export * from "./routing";
 export * from "./polyline";
 export * from "./vector-color";
 export * from "./expressions";
+export * from "./style-layer-evaluator";
+export * from "./document-locale";
+export * from "./label-number-format";
 export * from "./external-native-paint";
 export * from "./attribute-form";
+export * from "./layer-descriptive-metadata";
+export * from "./map-click-claims";
 export * from "./popup";
 export * from "./joins";
 export * from "./virtual-fields";
 export * from "./quick-filters";
+export * from "./layer-filters";
+export * from "./level-filter";
+export * from "./zip-directory";
+export * from "./imdf-detect";
 export * from "./capabilities";
 export * from "./deployment-capabilities";
 export * from "./selection";
@@ -27,14 +40,27 @@ export * from "./scale-units";
 export * from "./elevation";
 export * from "./camera-altitude";
 export * from "./project";
+export * from "./i3s-building-state";
+export * from "./project-diff";
 export * from "./style-library";
 export * from "./layer-library";
 export * from "./layer-defaults";
 export * from "./layer-style-clipboard";
+export * from "./layer-style-file";
+export * from "./layers-file";
 export * from "./layer-groups";
 export * from "./pixel-format";
+export * from "./s3";
 export * from "./print-layout-config";
 export { createSampleStoryMap } from "./storymap-sample";
+export * from "./storymap-duration";
+export {
+  applyStoryLayerOpacity,
+  isStoryHiddenLayer,
+  storyLayerOpacityFactor,
+  storyLocationView,
+  storyVisibleLayers,
+} from "./storymap-playback";
 export {
   scrubWidgetsForRemovedLayers,
   scrubCommentsForRemovedLayers,
@@ -52,15 +78,21 @@ export {
 } from "./knowledgegraph-io";
 export {
   clearHistory,
+  withoutHistory,
   canRedoProjectRestore,
   canUndoProjectRestore,
   DEFAULT_COLLABORATION_STATE,
   IDENTIFY_ALL_LAYERS_ID,
+  type IdentifyState,
+  identifyAllIncludes,
+  identifyStateWithoutLayers,
+  resolveIdentifyTarget,
   projectPathLabel,
   registerProjectRestoreHistory,
   subscribeProjectRestoreHistory,
   redo,
   undo,
+  shouldZoomToNewLayers,
   useAppStore,
   useAppCapability,
   type AppState,
@@ -71,6 +103,18 @@ export {
   type StatisticsToolKind,
   type VectorToolKind,
 } from "./store";
+export {
+  NO_LAYERS,
+  selectLayerById,
+  selectLayerIds,
+  selectLayerSummaries,
+  selectLayersWhen,
+  useLayer,
+  useLayerIds,
+  useLayerSummaries,
+  useLayersWhen,
+  type LayerSummary,
+} from "./layer-selectors";
 export {
   getHistoryCoalesceMs,
   setHistoryCoalesceMs,
@@ -92,6 +136,7 @@ export {
   GEOCODE_SCORE_KEY,
   GEOCODE_PROVIDER_KEY,
   GEOCODE_STATUS_KEY,
+  GEOCODE_ATTRIBUTE_PREFIX,
   DEFAULT_GEOCODING_PROVIDER_ID,
   GEOCODING_PROVIDERS,
   getGeocoderConfig,
@@ -111,13 +156,29 @@ export {
   nominatimReverseResultToDisplay,
   csvRowsToGeocodeRequests,
   geocodeForward,
+  geocodeSuggest,
+  parseArcGISSuggestions,
+  arcgisLocatorInputField,
   geocodeReverse,
   setGeocodingFetch,
+  setGeocodingTokenProvider,
+  geocoderSupportsReverse,
+  geocoderSupportsSuggest,
+  selectedGeocodingLocator,
+  normalizeArcGISLocatorUrl,
+  normalizeGeocodingLocator,
+  parseArcGISLocatorInfo,
+  fetchArcGISLocatorInfo,
+  GeocoderServiceError,
+  GeocoderUnsupportedError,
+  type ArcGISLocatorCapabilities,
+  type GeocodingTokenProvider,
   type GeocoderConfig,
   type GeocodingProvider,
   type GeocodingProviderId,
   type GeocodingPreferenceInput,
   type GeocodeMatch,
+  type GeocodeSuggestion,
   type GeocodeStatus,
   type NominatimForwardResult,
   type NominatimReverseResult,
@@ -125,6 +186,7 @@ export {
   type ReverseGeocodeDisplay,
 } from "./geocoding";
 export {
+  getArcgisApiKey,
   getBuildEnvironment,
   getCesiumIonToken,
   getGoogleMapsApiKey,
@@ -136,6 +198,35 @@ export {
 } from "./runtime-env";
 export { isIpadDesktopUserAgent } from "./platform";
 export {
+  CESIUM_ION_QUICK_PICKS,
+  CESIUM_ION_SOURCE_KIND,
+  CESIUM_OSM_BUILDINGS_ASSET_ID,
+  CESIUM_BING_AERIAL_ASSET_ID,
+  CESIUM_GOOGLE_PHOTOREALISTIC_ASSET_ID,
+  cesiumIonAssetId,
+  cesiumIonAssetKind,
+  createCesiumIonLayer,
+  isCesiumIonLayer,
+  isCesiumOnlyLayer,
+  parseCesiumIonAssetId,
+  type CesiumIonAssetKind,
+  type CesiumIonQuickPick,
+  type CesiumIonQuickPickGroup,
+  type CesiumIonLayerOptions,
+} from "./cesium-ion";
+export {
+  CZML_QUICK_PICKS,
+  CZML_SOURCE_KIND,
+  createCzmlLayer,
+  czmlSource,
+  isCzmlLayer,
+  parseCzml,
+  type CzmlDocument,
+  type CzmlLayerOptions,
+  type CzmlPacket,
+  type CzmlSource,
+} from "./czml";
+export {
   GOOGLE_MAPS_API_KEY_HEADER,
   googleMapsApiKeyHeaderValue,
   isGooglePhotorealisticTilesetUrl,
@@ -145,13 +236,36 @@ export {
   stripGoogleMapsApiKeyHeader,
 } from "./three-d-tiles";
 export {
+  changedPreferenceCredentials,
+  environmentVariableAccount,
+  geocodingApiKeyAccount,
+  isSecretEnvironmentVariable,
+  lookupProjectCredential,
+  overlayStoredEnvironmentVariables,
+  overlayStoredGeocodingApiKeys,
+  overlayStoredPreferenceCredentials,
+  resolveProjectHeaderReferences,
+  setProjectCredentialLookup,
+  splitProjectCredentials,
+  type ProjectCredentialLookup,
+} from "./project-credential-refs";
+export {
+  allowsCredentialHeaders,
+  hasHeaderReferences,
+  isHeaderReferenceOnly,
+  resolveHeaderReferences,
+} from "./header-references";
+export {
   isCredentialFieldName,
+  isCredentialUrlParam,
   MAX_REDACT_DEPTH,
   PROJECT_CREDENTIAL_FIELDS,
   PUBLISHABLE_PLUGIN_SETTINGS,
+  redactConfigurationCredentials,
   redactCredentials,
   redactProjectCredentials,
   redactUrlCredentials,
+  setRegistryPublishableSettings,
   type CredentialRedactionResult,
 } from "./credentials";
 export { excludeHiddenFieldsFromGeojson, excludeHiddenFieldsFromProject } from "./visibility";
@@ -161,3 +275,27 @@ export {
   readStoredAuthorName,
   setStoredAuthorName,
 } from "./editor-identity";
+export {
+  CESIUM_KML_SOURCE_KIND,
+  isCesiumKmlLayer,
+  cesiumKmlSource,
+  createCesiumKmlLayer,
+  type CesiumKmlLayerOptions,
+} from "./cesium-kml";
+export { localFileName, uniqueImportedLayerName } from "./file-name";
+export {
+  datumShiftFor,
+  installCogTilerDatumShift,
+  withDatumShift,
+  withGeoKeysDatumShift,
+  withWktDatumShift,
+} from "./datum-shift";
+
+export {
+  convertTiffYCbCrToRgb,
+  isAbbreviatedJpegCompression,
+  patchJpegCogSource,
+  withJpegTablesPatch,
+} from "./cog-jpeg-tables";
+
+export * from "./geoarrow";

@@ -1,4 +1,24 @@
+export {
+  registerAssistantTool,
+  registerAssistantToolSpec,
+  registerAssistantGuidance,
+  listAssistantTools,
+  listAssistantToolEntries,
+  listAssistantGuidance,
+  getAssistantToolsVersion,
+  unregisterAssistantToolsByOwner,
+  MAX_ASSISTANT_GUIDANCE_LENGTH,
+  type AssistantGuidanceEntry,
+  type AssistantToolEntry,
+} from "./assistant-tool-registry";
 export * from "./types";
+export {
+  setI3sBuildingNodeVisible,
+  visibleI3sBuildingSublayers,
+  type I3sBuildingNode,
+  type I3sBuildingState,
+} from "./plugins/i3s-building";
+export { openControlPanel, closeControlPanel, isControlPanelVisible } from "./control-panels";
 export { PluginManager } from "./plugin-manager";
 export {
   registerRightPanel,
@@ -30,6 +50,24 @@ export {
   type ToolbarMenuEntry,
 } from "./toolbar-menu-registry";
 export {
+  registerMenuContribution,
+  unregisterMenuContribution,
+  listMenuContributions,
+  getMenuContributionsSnapshot,
+  subscribeMenuContributions,
+  isMenuContributionTarget,
+  type MenuContributionsSnapshot,
+  type MenuContributionEntry,
+} from "./menu-contribution-registry";
+export {
+  registerFileHandler,
+  unregisterFileHandler,
+  listFileHandlers,
+  findFileHandlerByDataType,
+  isFileHandlerDataType,
+  type FileHandlerEntry,
+} from "./file-handler-registry";
+export {
   registerFloatingPanel,
   unregisterFloatingPanel,
   openFloatingPanel,
@@ -55,7 +93,28 @@ export {
   resolveToolbarLabel,
   type GeoLibreToolbarLabel,
 } from "./toolbar-menu-label";
-export { maplibreLayerControlPlugin } from "./plugins/layer-control";
+// The translator plugins use to resolve `plugin.<id>.*` keys through the app
+// API with an interpolated English fallback (see docs/plugin-api.md).
+export {
+  createPluginTranslator,
+  interpolatePluginText,
+  pluginDisplayTitle,
+  type PluginTranslate,
+  type PluginTranslateParams,
+} from "./plugin-i18n";
+export {
+  LocalizedError,
+  localizedMessage,
+  setLocalizedErrorTranslator,
+  type LocalizedErrorTranslator,
+} from "./localized-error";
+export { LAYER_CONTROL_PLUGIN_ID, maplibreLayerControlPlugin } from "./plugins/layer-control";
+export { getStyleMap } from "./plugins/style-map";
+export {
+  createAnnotationMarker,
+  type AnnotationMarker,
+  type AnnotationMarkerOptions,
+} from "./plugins/annotation-marker";
 export { osmBasemapPlugin } from "./plugins/osm-basemap";
 export { cartoLightPlugin } from "./plugins/carto-light";
 export {
@@ -67,6 +126,11 @@ export {
 } from "./plugins/maplibre-basemap-control";
 export {
   addArcGISLayer,
+  arcGISAttributeConstraints,
+  isArcGISWritableLayer,
+  saveArcGISLayerEdits,
+  arcGISLayerHasPendingEdits,
+  setArcGISFetch,
   fetchArcGISImageServiceRasterFunctions,
   fetchArcGISMapServiceSublayers,
   ARCGIS_FEATURE_SOURCE_KIND,
@@ -79,17 +143,63 @@ export {
   refreshArcGISFeatureLayer,
   reloadArcGISViewportLayer,
   restoreArcGISViewportLayers,
+  type ArcGISAttributeConstraints,
   type ArcGISLayerOptions,
   type ArcGISImageServiceRasterFunction,
   type ArcGISLayerType,
   type ArcGISMapServiceSublayer,
   type ArcGISSourceType,
 } from "./plugins/arcgis-layer";
+export type { ArcGISDomainDiagnostic } from "./plugins/arcgis-domains";
 export {
-  addCogRasterLayer,
+  arcGISContingencyChecks,
+  arcGISContingentChoices,
+  blocksArcGISEdit,
+  type ArcGISContingencyCheck,
+  type ArcGISContingentValues,
+} from "./plugins/arcgis-contingent-values";
+export {
+  arcGISLayerCreationTemplates,
+  type ArcGISCreationTemplate,
+  type ArcGISCreationTemplateSelection,
+} from "./plugins/arcgis-defaults";
+export {
+  addArcGISAttachment,
+  arcGISAttachmentObjectId,
+  arcGISAttachmentSupport,
+  arcGISRelatedAttachmentSupport,
+  deleteArcGISAttachments,
+  downloadArcGISAttachment,
+  listArcGISAttachments,
+  updateArcGISAttachment,
+  type ArcGISAttachmentInfo,
+  type ArcGISAttachmentSource,
+  type ArcGISAttachmentSupport,
+} from "./plugins/arcgis-attachments";
+export {
+  addArcGISRelatedRecord,
+  arcGISRelatedEditSupport,
+  arcGISRelatedFields,
+  arcGISRelatedNewRecordDefaults,
+  arcGISRelatedParentKey,
+  arcGISRelatedParentObjectId,
+  arcGISRelationships,
+  deleteArcGISRelatedRecord,
+  fetchArcGISRelatedTableInfo,
+  queryArcGISRelatedRecords,
+  updateArcGISRelatedRecord,
+  type ArcGISRelatedEditSupport,
+  type ArcGISRelatedField,
+  type ArcGISRelatedRecord,
+  type ArcGISRelatedRecords,
+  type ArcGISRelatedTableInfo,
+  type ArcGISRelationship,
+} from "./plugins/arcgis-related-records";
+export {
   closeBookmarkPanel,
   closeColorbarPanel,
   closeHtmlPanel,
+  closeImagePanel,
   closeLegendPanel,
   closeMaplibreComponentControls,
   closeMeasurePanel,
@@ -101,6 +211,7 @@ export {
   isBookmarkPanelVisible,
   isColorbarPanelVisible,
   isHtmlPanelVisible,
+  isImagePanelVisible,
   isLegendPanelVisible,
   isMeasurePanelVisible,
   isMinimapPanelVisible,
@@ -115,10 +226,31 @@ export {
   openFlatGeobufAddVectorLayerPanel,
   openColorbarPanel,
   openHtmlPanel,
+  openHtmlPanelWithEntry,
+  setImageControl,
+  setImageLabels,
+  removeImageControl,
+  getImageControlStates,
+  MAX_IMAGE_CONTROLS,
+  subscribeImagePanel,
+  DEFAULT_IMAGE_STATE,
+  IMAGE_RATIO_MAX,
+  IMAGE_RATIO_MIN,
+  IMAGE_SIZE_MAX,
+  IMAGE_SIZE_MIN,
+  formatAspectRatio,
+  normalizeImageUrl,
+  isRatioHeightInRange,
+  ratioHeight,
+  parseAspectRatio,
+  type ComponentImageState,
+  type ImageSizeMode,
   openLegendPanel,
   openLegendPanelWithItems,
   LIDAR_SOURCE_KIND,
   openLidarLayerPanel,
+  addLidarLayerFromBytes,
+  addLidarLayerFromUrl,
   restoreLidarLayers,
   openMeasurePanel,
   openMinimapPanel,
@@ -128,12 +260,14 @@ export {
   openSearchPlacesPanel,
   openSpinGlobePanel,
   openSplattingLayerPanel,
+  restoreSplattingLayers,
   openStacSearchLayerPanel,
   openViewStatePanel,
   openZarrLayerPanel,
   addCloudNetcdfLayer,
   type CloudNetcdfLayerOptions,
   addZarrRasterLayer,
+  restoreArcgisZarrLayers,
   queryZarrLayer,
   setZarrLayerSelector,
   setZarrLocalStoreProvider,
@@ -152,7 +286,6 @@ export {
   subscribeSearchPlacesPanel,
   subscribeSpinGlobePanel,
   subscribeViewStatePanel,
-  type CogRasterLayerOptions,
 } from "./plugins/maplibre-components";
 export {
   KerchunkReferenceStore,
@@ -177,6 +310,7 @@ export {
   buildInlineZarrStore,
   composeColormappedImage,
   composeRgbImage,
+  crossesAntimeridian,
   gridBounds,
   gridPixelAt,
   gridValueAt,
@@ -193,11 +327,27 @@ export {
   type LocalNetcdfImage,
   type LocalNetcdfVariable,
   type LocalNetcdfLayerRefs,
+  type LocalNetcdfLayerRefsOptions,
   type LocalNetcdfRgbImage,
   type LocalNetcdfRgbOptions,
   type LocalNetcdfWindow,
+  type InlineZarrAxis,
   type InlineZarrGrid,
 } from "./plugins/local-netcdf";
+export {
+  alongTrackKm,
+  detectSpaceborneLidarProduct,
+  openSpaceborneLidar,
+  SPACEBORNE_LIDAR_PRODUCTS,
+  type SpaceborneLidarBeam,
+  type SpaceborneLidarField,
+  type SpaceborneLidarFieldSpec,
+  type SpaceborneLidarFile,
+  type SpaceborneLidarFootprints,
+  type SpaceborneLidarProductId,
+  type SpaceborneLidarProductSpec,
+  type SpaceborneLidarReadOptions,
+} from "./plugins/spaceborne-lidar";
 export {
   closeDuckDBLayerPanel,
   getDuckDBFeatureBounds,
@@ -237,6 +387,7 @@ export {
   restoreThreeDTilesLayers,
   THREE_D_TILES_SOURCE_KIND,
 } from "./plugins/maplibre-3d-tiles";
+export { probeArcgisI3sLayers } from "./plugins/arcgis-i3s-tiles";
 export { isRecoverableNonTiledRasterError } from "./plugins/non-tiled-raster-error";
 export {
   addRasterToMap,
@@ -246,16 +397,23 @@ export {
   closeRasterLayerPanel,
   openRasterLayerPanel,
   restoreRasterLayers,
+  getRasterLoadState,
   readRasterPixel,
+  readRasterWindow,
   setLocalRasterFileReader,
   setLocalRasterPicker,
   setNonTiledRasterHandler,
   setRasterPixelInspect,
+  setUnrestorableRasterHandler,
   type LocalRasterFileReader,
   type LocalRasterPicker,
   type NonTiledRasterRequest,
   type PickedLocalRaster,
+  type UnrestorableRasterHandler,
 } from "./plugins/maplibre-raster";
+// Lets the save flow warn about local rasters a saved project cannot reload.
+export { isUnsavableLocalRaster } from "./plugins/raster-layer-sync";
+export { getSharedDeckLoadState } from "./plugins/shared-deck-overlay";
 export {
   RASTER_MAX_CLASSES,
   RASTER_MAX_STORED_CLASSES,
@@ -266,7 +424,9 @@ export {
   type RasterSymbology,
   clampRasterClassCount,
   computeRasterBreaks,
+  customColorsForRasterClassEdit,
   defaultRasterSymbology,
+  normalizeRasterClassOpacities,
   savedRasterSymbology,
 } from "./plugins/raster-symbology";
 export { RASTER_SOURCE_KIND, getRasterBandStats } from "./plugins/raster-symbology-texture";
@@ -281,8 +441,10 @@ export { colormapColors, normalizeRampColor, warmColormapColors } from "./plugin
 export { setTerrainMeasureBodyNames, setTerrainMeasureLabels } from "./plugins/terrain-measure";
 export {
   addVectorLayerFromUrl,
+  addVectorFileToMap,
   closeVectorLayerPanel,
   getVectorLayerPropertyValues,
+  getVectorLayerGeoJSON,
   materializeEmbeddableVectorLayers,
   openVectorLayerPanel,
   reloadVectorControlLayer,
@@ -299,8 +461,13 @@ export {
 // tests import the sync helpers from the module paths directly. These two are
 // the exception — the Layer Library (issue #1520) has to recognize a
 // control-painted vector layer to read its features before saving it, and to
-// route a re-add back to restoreVectorLayers.
-export { isEmbeddableLocalVectorLayer, VECTOR_SOURCE_KIND } from "./plugins/vector-layer-sync";
+// route a re-add back to restoreVectorLayers. The adopted kind routes there too,
+// since an adopted layer saved by path is replayed through the control.
+export {
+  ADOPTED_VECTOR_SOURCE_KIND,
+  isEmbeddableLocalVectorLayer,
+  VECTOR_SOURCE_KIND,
+} from "./plugins/vector-layer-sync";
 export {
   clearDirectionsWaypoints,
   type DirectionsRouteLegMetric,
@@ -387,7 +554,7 @@ export {
   DECK_VIZ_SOURCE_KIND,
   isDeckVizLayer,
 } from "./plugins/deckgl-viz/store-layer";
-export { VIEWER_BLOCKED_PLUGIN_IDS } from "./viewer-plugins";
+export { VIEWER_BLOCKED_PLUGIN_IDS, isViewerBlockedPlugin } from "./viewer-plugins";
 export {
   maplibreAnnotationsPlugin,
   ANNOTATIONS_PLUGIN_ID,
@@ -395,6 +562,24 @@ export {
   setAnnotationLabels,
   type AnnotationLabels,
 } from "./plugins/maplibre-annotations";
+export {
+  maplibreDimensionsPlugin,
+  DIMENSIONS_PLUGIN_ID,
+  DIMENSIONS_SOURCE_KIND,
+  DIMENSION_UNITS,
+  setDimensionLabels,
+  metersToUnit,
+  formatDistance,
+  formatAngle,
+  flattenFeatureVertices,
+  resolveTiePosition,
+  parseAssociativeDimension,
+  spliceRebuiltDimensionGroups,
+  type DimensionLabels,
+  type DimensionUnit,
+  type DimensionTie,
+  type ParsedAssociativeDimension,
+} from "./plugins/maplibre-dimensions";
 export { maplibreEnviroAtlasPlugin } from "./plugins/maplibre-enviroatlas";
 export { maplibreEsriWaybackPlugin } from "./plugins/maplibre-esri-wayback";
 export { maplibreFemaWmsPlugin } from "./plugins/maplibre-fema-wms";
@@ -403,12 +588,17 @@ export {
   GEO_EDITOR_PLUGIN_ID,
   DEFAULT_GEO_EDITOR_LABELS,
   setGeoEditorLabels,
+  setGeoEditorFileTools,
   type GeoEditorLabels,
   canEditLayerGeometry,
   SKETCHES_SOURCE_KIND,
   startLayerGeometryEdit,
   endLayerGeometryEdit,
   getGeometryEditTargetLayerId,
+  getLastGeometryEditEnd,
+  type GeometryEditEnd,
+  selectGeometryEditFeature,
+  isGeoEditorUsingRightClick,
   subscribeGeometryEdit,
   isGeoEditorAvailableForImport,
   getGeoEditorFeatureCount,
@@ -429,6 +619,31 @@ export {
 } from "./plugins/geo-editor-view-import";
 export { maplibreGeoAgentPlugin, GEOAGENT_PLUGIN_ID } from "./plugins/maplibre-geoagent";
 export { maplibreUsgsLidarPlugin } from "./plugins/maplibre-usgs-lidar";
+export {
+  pointCloudAnnotationPlugin,
+  POINT_CLOUD_ANNOTATION_PLUGIN_ID,
+  setPointCloudAnnotationFileSaver,
+  setPointCloudPrelabelRunner,
+  setPointCloudLabelWriter,
+  type PointCloudAnnotationFileSaver,
+  type PointCloudLabelWriter,
+} from "./plugins/point-cloud-annotation";
+export {
+  buildBasinUrl,
+  buildFlowtraceBody,
+  buildHydrolocationUrl,
+  buildNavigationSourceUrl,
+  buildNavigationUrl,
+  maplibreUsgsNldiPlugin,
+  parseFlowtraceResponse,
+  setUsgsNldiLabels,
+  DEFAULT_USGS_NLDI_LABELS,
+  NLDI_API,
+  USGS_NLDI_PLUGIN_ID,
+  type NldiDirection,
+  type NldiTraceResult,
+  type UsgsNldiLabels,
+} from "./plugins/maplibre-usgs-nldi";
 export { maplibreNasaEarthdataPlugin } from "./plugins/maplibre-nasa-earthdata";
 export {
   DEFAULT_EARTHDATA_GIS_LABELS,
@@ -448,6 +663,15 @@ export {
   type EarthdataGisSearchResult,
   type EarthdataServiceKind,
 } from "./plugins/earthdata-gis-api";
+export { EARTHACCESS_PLUGIN_ID, maplibreEarthaccessPlugin } from "./plugins/maplibre-earthaccess";
+export {
+  CMR_SEARCH_URL,
+  EARTHDATA_PRESETS,
+  searchEarthdataCollections,
+  searchEarthdataGranules,
+  type EarthdataCollection,
+  type EarthdataGranule,
+} from "./plugins/earthaccess-api";
 export {
   DEFAULT_OPENAERIALMAP_LABELS,
   maplibreOpenAerialMapPlugin,
@@ -456,15 +680,136 @@ export {
   type OpenAerialMapLabels,
 } from "./plugins/maplibre-openaerialmap";
 export {
+  maplibreOsmDownloaderPlugin,
+  OSM_DOWNLOADER_PLUGIN_ID,
+} from "./plugins/maplibre-osm-downloader";
+export {
+  FIELDS_OF_THE_WORLD_PLUGIN_ID,
+  maplibreFieldsOfTheWorldPlugin,
+  setFieldsOfTheWorldFileSaver,
+  type FieldsOfTheWorldFileSaver,
+} from "./plugins/maplibre-fields-of-the-world";
+export {
+  SENTINEL2_EXPLORER_PLUGIN_ID,
+  maplibreSentinel2ExplorerPlugin,
+} from "./plugins/maplibre-sentinel2-explorer";
+export { registerSentinel2CompositeProtocol } from "./plugins/sentinel2-composite";
+export {
+  OCEAN_DATA_PLATFORM_PLUGIN_ID,
+  maplibreOceanDataPlatformPlugin,
+  setOceanDataPlatformFileSaver,
+  type OceanDataPlatformFileSaver,
+} from "./plugins/maplibre-ocean-data-platform";
+export { DYNAMICAL_PLUGIN_ID, maplibreDynamicalPlugin } from "./plugins/maplibre-dynamical";
+export { JAXA_EARTH_PLUGIN_ID, maplibreJaxaEarthPlugin } from "./plugins/maplibre-jaxa-earth";
+export { registerJaxaEarthProtocol } from "./plugins/jaxa-earth-api";
+export {
+  maplibreSatelliteEmbeddingsPlugin,
+  SATELLITE_EMBEDDINGS_PLUGIN_ID,
+  setSatelliteEmbeddingsFileSaver,
+  type SatelliteEmbeddingsFileSaver,
+} from "./plugins/maplibre-satellite-embeddings";
+export {
+  SATELLITE_EMBEDDING_DATASETS,
+  type SatelliteEmbeddingDataset,
+  type SatelliteEmbeddingDatasetId,
+} from "./plugins/satellite-embeddings-catalog";
+export {
+  buildOsmDownloadQuery,
+  defaultOverpassEndpoint,
+  downloadOsmGeoJson,
+  escapeOverpassString,
+  INVALID_OVERPASS_ENDPOINT_MESSAGE,
+  overpassJsonToGeoJson,
+  OVERPASS_DEFAULT_ENDPOINT,
+  OVERPASS_DEV_ENDPOINT,
+  OVERPASS_URL_PATTERN,
+  setOverpassEndpoint,
+  type OsmDownloadFilter,
+  type OsmDownloadPreset,
+  type OverpassElement,
+  type OverpassFetch,
+  type OverpassResponse,
+} from "./plugins/osm-downloader-api";
+export { maplibreIgnLidarHdPlugin, IGN_LIDAR_HD_PLUGIN_ID } from "./plugins/maplibre-ign-lidar-hd";
+export {
+  buildIgnLidarHdWfsUrl,
+  fetchIgnLidarHdTiles,
+  parseIgnLidarHdFeatureCollection,
+  IGN_LIDAR_HD_WFS_ENDPOINT,
+  IGN_LIDAR_HD_TYPENAME,
+  IGN_LIDAR_HD_MAX_QUERY_AREA_SQUARE_DEGREES,
+  IGN_LIDAR_HD_MAX_RESULT_COUNT,
+  type IgnLidarHdTile,
+  type IgnLidarHdSearchResult,
+  type IgnLidarHdFetch,
+} from "./plugins/ign-lidar-hd-api";
+export {
   ARCGIS_HUB_PLUGIN_ID,
+  createArcGisHubPlugin,
   DEFAULT_ARCGIS_HUB_LABELS,
   maplibreArcGisHubPlugin,
   setArcGisHubLabels,
+  type ArcGisHubCatalog,
+  type ArcGisHubCatalogSet,
   type ArcGisHubLabels,
+  type ArcGisHubPluginConfig,
+  type ArcGisHubPluginInstance,
 } from "./plugins/maplibre-arcgis-hub";
+export {
+  ARCGIS_PORTAL_PLUGIN_ID,
+  maplibreArcGisPortalPlugin,
+  setArcGisPortalAuth,
+  type ArcGisPortalAuth,
+  type ArcGisPortalConnection,
+} from "./plugins/maplibre-arcgis-portal";
+export {
+  DEFAULT_TENNESSEE_GIS_LABELS,
+  maplibreTennesseeGisPlugin,
+  setTennesseeGisLabels,
+  TENNESSEE_GIS_CATALOG_GROUPS,
+  TENNESSEE_GIS_PLUGIN_ID,
+  TENNESSEE_GIS_PORTAL_URL,
+  TENNESSEE_GIS_SITE_ID,
+} from "./plugins/maplibre-tennessee-gis";
+export {
+  DEFAULT_US_STATE_GIS_LABELS,
+  maplibreUsStateGisPlugin,
+  setUsStateGisLabels,
+  US_STATE_GIS_PLUGIN_ID,
+} from "./plugins/maplibre-us-state-gis";
+export { US_STATE_GIS_CATALOGS } from "./plugins/us-state-gis-catalogs";
+export {
+  DEFAULT_US_LOCAL_GIS_LABELS,
+  maplibreUsLocalGisPlugin,
+  setUsLocalGisLabels,
+  US_LOCAL_GIS_PLUGIN_ID,
+} from "./plugins/maplibre-us-local-gis";
+export { US_LOCAL_GIS_CATALOGS } from "./plugins/us-local-gis-catalogs";
+export {
+  DEFAULT_INDIA_GIS_LABELS,
+  maplibreIndiaGisPlugin,
+  setIndiaGisLabels,
+  INDIA_GIS_PLUGIN_ID,
+} from "./plugins/maplibre-india-gis";
+export { INDIA_GIS_CATALOGS } from "./plugins/india-gis-catalogs";
+export {
+  DEFAULT_US_FEDERAL_GIS_LABELS,
+  maplibreUsFederalGisPlugin,
+  setUsFederalGisLabels,
+  US_FEDERAL_GIS_PLUGIN_ID,
+} from "./plugins/maplibre-us-federal-gis";
+export { US_FEDERAL_GIS_CATALOGS } from "./plugins/us-federal-gis-catalogs";
+export {
+  buildSocrataCatalogUrl,
+  searchSocrataCatalog,
+  SOCRATA_CATALOG_API_URL,
+} from "./plugins/socrata-api";
 export {
   ARCGIS_HUB_PAGE_URL,
   ARCGIS_HUB_PORTAL_URL,
+  ARCGIS_HUB_SEARCH_TYPES,
+  fetchArcGisHubSiteGroups,
   arcGisHubItemDataUrl,
   arcGisHubItemPageUrl,
   arcGisHubItemThumbnailUrl,
@@ -474,6 +819,7 @@ export {
   sanitizeArcGisHubSearchText,
   searchArcGisHub,
   type ArcGisHubItem,
+  type ArcGisHubSearchOptions,
   type ArcGisHubSearchResult,
 } from "./plugins/arcgis-hub-api";
 export {
@@ -488,9 +834,13 @@ export {
 } from "./plugins/openaerialmap-api";
 export {
   maplibrePlanetOpenDataPlugin,
+  maplibrePortolanPlugin,
+  cancelStacCatalogRequest,
   maplibreStacCatalogsPlugin,
   PLANET_DISASTER_DATA_CATALOG_URL,
   PLANET_OPEN_DATA_PLUGIN_ID,
+  PORTOLAN_PLUGIN_ID,
+  requestStacCatalogUrl,
   setStacLabels,
   STAC_PLUGIN_ID,
   type StacLabels,
@@ -501,8 +851,10 @@ export {
   connectStac,
   isVisualizableAsset,
   itemBbox,
+  loadPortolanIndex,
   loadStacIndex,
   openCatalogNode,
+  PORTOLAN_REGISTRY_URL,
   searchStacApi,
   searchStaticStac,
   STAC_INDEX_CATALOGS_URL,
@@ -519,6 +871,13 @@ export {
   type StacSearchOptions,
   type StacSearchResult,
 } from "./plugins/stac-api";
+export {
+  DEFAULT_S3_BROWSER_LABELS,
+  maplibreS3BrowserPlugin,
+  S3_BROWSER_PLUGIN_ID,
+  setS3BrowserLabels,
+  type S3BrowserLabels,
+} from "./plugins/maplibre-s3-browser";
 export {
   DEFAULT_SOURCE_COOP_LABELS,
   maplibreNaturalEarthPlugin,
@@ -549,9 +908,13 @@ export {
   DEFAULT_GEOLENS_FEATURE_LIMIT,
   GEOLENS_FEATURES_SOURCE_KIND,
   GEOLENS_PLUGIN_ID,
+  GEOLENS_SERVER_URL_STORAGE_KEY,
   GEOLENS_SAMPLE_SERVERS,
   maplibreGeoLensPlugin,
   normalizeGeoLensFeatureLimit,
+  readSavedGeoLensServerUrl,
+  resolveGeoLensInitialServerUrl,
+  setGeoLensDefaultServerUrl,
   setGeoLensLabels,
   type GeoLensLabels,
   type GeoLensSampleServer,
@@ -581,6 +944,31 @@ export {
   type SourceCoopProduct,
 } from "./plugins/source-coop-api";
 export { maplibreNationalMapPlugin } from "./plugins/maplibre-national-map";
+export {
+  DEFAULT_USGS_DEM_LABELS,
+  maplibreUsgsDemPlugin,
+  setUsgsDemLabels,
+  USGS_DEM_PLUGIN_ID,
+  type UsgsDemLabels,
+} from "./plugins/maplibre-usgs-dem";
+export {
+  buildUsgsDemSearchUrl,
+  extractRawDemName,
+  filterRedundantDemItems,
+  footprintCollection as usgsDemFootprintCollection,
+  footprintFeature as usgsDemFootprintFeature,
+  get24kQuadGeometry,
+  parseSearchResponse as parseUsgsDemSearchResponse,
+  searchUsgsDem,
+  USGS_24K_QUAD_ENDPOINT,
+  USGS_DEM_DATASETS,
+  USGS_TNM_PRODUCTS_ENDPOINT,
+  type UsgsDemDatasetInfo,
+  type UsgsDemFootprintProps,
+  type UsgsDemItem,
+  type UsgsDemSearchOptions,
+  type UsgsDemSearchResult,
+} from "./plugins/usgs-dem-api";
 export { maplibreOvertureMapsPlugin } from "./plugins/maplibre-overture-maps";
 export { maplibreStreetViewPlugin } from "./plugins/maplibre-streetview";
 export {
@@ -599,7 +987,11 @@ export {
   maplibreElevationProfilePlugin,
   ELEVATION_PROFILE_PLUGIN_ID,
 } from "./plugins/elevation-profile";
-export { maplibreSwipePlugin, SWIPE_PLUGIN_ID } from "./plugins/maplibre-swipe";
+export {
+  maplibreSwipePlugin,
+  SWIPE_PLUGIN_ID,
+  getSwipeRasterLoadState,
+} from "./plugins/maplibre-swipe";
 export {
   maplibreGraticulePlugin,
   GRATICULE_PLUGIN_ID,
@@ -811,6 +1203,146 @@ export {
   togglePrecipitationPlaying,
   subscribePrecipitation,
 } from "./plugins/maplibre-precipitation";
+export {
+  godsEyeViewPlugin,
+  reattachGodsEyeView,
+  GODS_EYE_VIEW_PLUGIN_ID,
+  GODS_EYE_VIEW_EARTHQUAKES_FLAG,
+  GODS_EYE_VIEW_SATELLITES_FLAG,
+  GODS_EYE_VIEW_RADIO_FLAG,
+  GODS_EYE_VIEW_DATACENTERS_FLAG,
+  GODS_EYE_VIEW_DAMS_FLAG,
+  GODS_EYE_VIEW_CABLES_FLAG,
+  GODS_EYE_VIEW_OSM_INFRASTRUCTURE_FLAG,
+  GODS_EYE_VIEW_BIKE_SHARE_FLAG,
+  GODS_EYE_VIEW_SPACE_MISSIONS_FLAG,
+  GODS_EYE_VIEW_ACTIVE_FIRES_FLAG,
+  GODS_EYE_VIEW_STREET_TRAFFIC_FLAG,
+  GODS_EYE_VIEW_MAPPED_ALPR_FLAG,
+  GODS_EYE_VIEW_FLIGHTS_FLAG,
+  GODS_EYE_VIEW_MILITARY_FLIGHTS_FLAG,
+  GODS_EYE_VIEW_CCTV_FLAG,
+  GODS_EYE_VIEW_TRANSIT_FLAG,
+} from "./plugins/gods-eye-view";
+export {
+  ADSB_LOL_EDGE_URL,
+  AIRCRAFT_ENRICHMENT_BUDGET,
+  OPEN_SKY_EDGE_URL,
+  aircraftToCzml,
+  buildAircraftFeedUrl,
+  fetchMilitaryFlightsCzml,
+  fetchOpenSkyCzml,
+  normalizeAdsbLolAircraft,
+  normalizeOpenSkyAircraft,
+  predictAircraftPosition,
+  type AircraftObservation,
+} from "./plugins/gods-eye-view-aircraft-feeds";
+export {
+  CCTV_MAX_CAMERAS,
+  CCTV_CATALOG_CACHE_MS,
+  CCTV_CATALOG_FAILURE_CACHE_MS,
+  CCTV_CATALOG_EDGE_BASE,
+  CCTV_CATALOG_DEV_BASE,
+  CCTV_MAX_VIEW_SPAN_DEGREES,
+  CCTV_QUERY_SNAP_DEGREES,
+  ONTARIO_FRAME_DEV_BASE,
+  ONTARIO_FRAME_EDGE_BASE,
+  cctvCamerasToCzml,
+  fetchCctvCzml,
+  normalizeCalgaryCameras,
+  normalizeFintrafficCameras,
+  normalizeDriveBcCameras,
+  normalizeOntarioCameras,
+  normalizeNswCameras,
+  NSW_FRAME_DEV_BASE,
+  NSW_FRAME_EDGE_BASE,
+  normalizeTflCameras,
+  type CctvCamera,
+} from "./plugins/gods-eye-view-cctv-feeds";
+export {
+  ENTUR_CLIENT_NAME,
+  ENTUR_TRANSIT_URL,
+  GTFS_MAX_ENTITIES,
+  GTFS_MAX_RESPONSE_BYTES,
+  GTFS_MAX_STRING_CHARS,
+  decodeGtfsRealtimeVehicles,
+  fetchTransitCzml,
+  transitVehiclesToCzml,
+  type TransitSnapshot,
+  type TransitVehicle,
+} from "./plugins/gods-eye-view-transit-feeds";
+export {
+  buildCelestrakTleUrl,
+  buildUsgsFeedUrl,
+  czmlPacketsToAttributeGeoJson,
+  CELESTRAK_CORE_GROUPS,
+  fetchCelestrakSatelliteCatalogCzml,
+  fetchCelestrakSatelliteCzml,
+  fetchUsgsEarthquakeCzml,
+  orbitalPeriodSeconds,
+  parseTle,
+  sampleSatellitePosition,
+  tleRecordsToCzml,
+  usgsGeoJsonToCzml,
+  type CzmlTimeWindow,
+  type SatelliteSampleOptions,
+  type SatelliteClassification,
+  type TleRecord,
+  type UsgsFeatureCollection,
+} from "./plugins/gods-eye-view-feeds";
+export {
+  DATACENTERS_URL,
+  DAMS_URL,
+  RADIO_BROWSER_STATIONS_URL,
+  SUBMARINE_CABLES_URL,
+  fetchDamsCzml,
+  fetchDatacentersCzml,
+  fetchOsmInfrastructureCzml,
+  fetchRadioBrowserCzml,
+  fetchSubmarineCablesCzml,
+  infrastructureQueryBounds,
+  osmInfrastructureToCzml,
+  radioBrowserStationsToCzml,
+  submarineCablesToCzml,
+  type GodsEyeViewFeedPayload,
+} from "./plugins/gods-eye-view-catalog-feeds";
+export {
+  buildLaunchLibraryRequestUrls,
+  fetchBikeShareCzml,
+  fetchSpaceMissionsCzml,
+  gbfsSystemToCzml,
+  launchLibraryToCzml,
+  GBFS_SYSTEMS,
+  LAUNCH_LIBRARY_DEV_URL,
+  LAUNCH_LIBRARY_EDGE_URL,
+} from "./plugins/gods-eye-view-global-feeds";
+export {
+  fetchActiveFiresCzml,
+  firmsAcquisitionMs,
+  firmsDetectionsToCzml,
+  firmsRequestUrl,
+  parseFirmsCsv,
+  FIRMS_CELL_DEGREES,
+  FIRMS_DEV_BASE,
+  FIRMS_EDGE_BASE,
+  FIRMS_MAX_CELLS,
+  FIRMS_SATELLITES,
+  type FirmsDetection,
+  type FirmsSatellite,
+} from "./plugins/gods-eye-view-fire-feeds";
+export {
+  ALPR_MAX_VIEW_SPAN_DEGREES,
+  ALPR_QUERY_SNAP_DEGREES,
+  fetchMappedAlprCzml,
+  fetchStreetTrafficCzml,
+  mappedAlprToCzml,
+  streetTrafficToCzml,
+  TRAFFIC_MAX_VIEW_SPAN_DEGREES,
+  TRAFFIC_QUERY_SNAP_DEGREES,
+  viewportBoundsKey,
+  viewportQueryBounds,
+  type ViewBounds,
+} from "./plugins/gods-eye-view-viewport-feeds";
 export {
   maplibreTimeSliderPlugin,
   TIME_SLIDER_PLUGIN_ID,

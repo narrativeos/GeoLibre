@@ -967,7 +967,7 @@ describe("processing registry", () => {
         ],
       },
     };
-    let allNullOut: FeatureCollection | null = null;
+    let allNullOut = null as FeatureCollection | null;
     const allNullLogs: string[] = [];
     tool.run({
       layers: [allNull],
@@ -1031,7 +1031,7 @@ describe("processing registry", () => {
         ],
       },
     };
-    let out: FeatureCollection | null = null;
+    let out = null as FeatureCollection | null;
     tool.run({
       layers: [square],
       parameters: { layer: "square", iterations: 1 },
@@ -1079,7 +1079,7 @@ describe("processing registry", () => {
         ],
       },
     };
-    let malformedOut: FeatureCollection | null = null;
+    let malformedOut = null as FeatureCollection | null;
     assert.doesNotThrow(() =>
       tool.run({
         layers: [malformed],
@@ -1348,7 +1348,10 @@ describe("processing registry", () => {
 
     // The guard runs before the diagram-type branch, so Delaunay rejects the
     // same axis-aligned input...
-    const runCollinear = (type: string, feats: typeof points.geojson.features): string[] => {
+    const runCollinear = (
+      type: string,
+      feats: NonNullable<typeof points.geojson>["features"],
+    ): string[] => {
       const out: string[] = [];
       let made = false;
       tool.run({
@@ -1386,6 +1389,31 @@ describe("processing registry", () => {
 
     calculateBoundsAlgorithm.run({
       layers: [layer],
+      parameters: { layer: "layer-a" },
+      log: (message) => messages.push(message),
+      fitBounds: (bounds) => {
+        fittedBounds = bounds;
+      },
+    });
+
+    assert.deepEqual(messages, ["Bounds: [-78.000000, 35.000000, -77.000000, 36.000000]"]);
+    assert.deepEqual(fittedBounds, [-78, 35, -77, 36]);
+  });
+
+  it("fits the horizontal extent of a layer whose bbox carries elevation", () => {
+    // A collection's own `bbox` member is returned verbatim, and RFC 7946 §5
+    // lets it hold six values. Read as four, the altitude would stand in for a
+    // longitude and the east edge for a latitude.
+    const messages: string[] = [];
+    let fittedBounds: [number, number, number, number] | null = null;
+
+    calculateBoundsAlgorithm.run({
+      layers: [
+        {
+          ...layer,
+          geojson: { ...(layer.geojson as FeatureCollection), bbox: [-78, 35, 0, -77, 36, 1200] },
+        },
+      ],
       parameters: { layer: "layer-a" },
       log: (message) => messages.push(message),
       fitBounds: (bounds) => {

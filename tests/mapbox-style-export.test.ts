@@ -21,6 +21,7 @@ function layer(patch: Partial<ExportableLayer> & { style?: LayerStyle } = {}): E
     visible: patch.visible ?? true,
     style: patch.style ?? style(),
     ...(patch.quickFilters ? { quickFilters: patch.quickFilters } : {}),
+    ...(patch.filterExpression ? { filterExpression: patch.filterExpression } : {}),
   };
 }
 
@@ -76,6 +77,12 @@ function layerById(style_: ReturnType<typeof buildMapboxStyle>["style"], id: str
   return style_.layers.find((l) => l.id === id);
 }
 
+/** A render layer's filter; `background` layers have none, so the union lacks the key. */
+function filterOf(style_: ReturnType<typeof buildMapboxStyle>["style"], id: string): unknown {
+  const found = layerById(style_, id);
+  return found && "filter" in found ? found.filter : undefined;
+}
+
 describe("buildMapboxStyle base document", () => {
   it("emits a version 8 style with the layer's features embedded", () => {
     const { style: doc, warnings } = buildMapboxStyle(layer(), points());
@@ -101,6 +108,24 @@ describe("buildMapboxStyle base document", () => {
     assert.equal(circle?.type, "circle");
     const paint = (circle as { paint: Record<string, unknown> }).paint;
     assert.equal(paint["circle-color"], "#ff0000");
+  });
+});
+
+describe("persistent expression filters", () => {
+  it("writes the layer filter into every exported render layer", () => {
+    const filterExpression = [">=", ["get", "value"], 10];
+    const { style: doc } = buildMapboxStyle(layer({ filterExpression }), mixedGeom());
+
+    assert.deepEqual(filterOf(doc, "my-layer-fill"), [
+      "all",
+      ["match", ["geometry-type"], ["Polygon", "MultiPolygon"], true, false],
+      filterExpression,
+    ]);
+    assert.deepEqual(filterOf(doc, "my-layer-circle"), [
+      "all",
+      ["match", ["geometry-type"], ["Point", "MultiPoint"], true, false],
+      filterExpression,
+    ]);
   });
 });
 
@@ -284,6 +309,36 @@ describe("geometry-gated warnings", () => {
     assert.ok(!mixed.warnings.some((w) => w.toLowerCase().includes("duplicate-label")));
     const pointsOnly = buildMapboxStyle(layer({ style: style({ labels }) }), points());
     assert.ok(pointsOnly.warnings.some((w) => w.toLowerCase().includes("duplicate-label")));
+  });
+
+  it("exports the number-formatted text-field for a numeric label field", () => {
+    // The export shares labelFieldTextField with the live map so the two agree;
+    // this pins the wiring, which the shared builder's own unit tests cannot.
+    const labels = {
+      ...DEFAULT_LAYER_STYLE.labels,
+      enabled: true,
+      field: "pop",
+      numberFormatEnabled: true,
+      numberDecimals: 2,
+      numberLocale: "en-US",
+    };
+    const { style: exported } = buildMapboxStyle(layer({ style: style({ labels }) }), points());
+    const symbol = exported.layers.find((l) => l.type === "symbol");
+    assert.ok(symbol, "expected a symbol layer");
+    const textField = JSON.stringify((symbol.layout as Record<string, unknown>)["text-field"]);
+    assert.ok(textField.includes("number-format"), textField);
+    assert.ok(textField.includes("en-US"), textField);
+    assert.ok(textField.includes("min-fraction-digits"), textField);
+  });
+
+  it("exports a plain text-field when number formatting is off", () => {
+    const labels = { ...DEFAULT_LAYER_STYLE.labels, enabled: true, field: "pop" };
+    const { style: exported } = buildMapboxStyle(layer({ style: style({ labels }) }), points());
+    const symbol = exported.layers.find((l) => l.type === "symbol");
+    assert.deepEqual((symbol?.layout as Record<string, unknown>)["text-field"], [
+      "to-string",
+      ["coalesce", ["get", "pop"], ""],
+    ]);
   });
 
   it("does not warn about dedupe when labeling by expression (no field)", () => {

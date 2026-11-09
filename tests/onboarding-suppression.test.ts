@@ -19,6 +19,15 @@ afterEach(() => {
 });
 
 describe("shouldSuppressOnboarding", () => {
+  it("skips onboarding only for valid coordinate links", () => {
+    withSearch("?lat=40.7&lon=-74&zoom=12");
+    assert.equal(shouldSuppressOnboarding(), true);
+    withSearch("?12/40.7/-74");
+    assert.equal(shouldSuppressOnboarding(), true);
+    withSearch("?lat=91&lon=-74");
+    assert.equal(shouldSuppressOnboarding(), false);
+  });
+
   it("shows the wizard with no query params", () => {
     withSearch("");
     assert.equal(shouldSuppressOnboarding(), false);
@@ -131,5 +140,14 @@ describe("shouldSuppressOnboarding", () => {
     }
     // No env at all (the node test runtime has no import.meta.env).
     assert.equal(shouldSuppressOnboarding(undefined), false);
+  });
+
+  it("lets deployment.json branding.welcome override the build env", () => {
+    withSearch("");
+    const off = { version: 1, branding: { welcome: false } } as const;
+    const on = { version: 1, branding: { welcome: true } } as const;
+    assert.equal(shouldSuppressOnboarding({}, off), true);
+    assert.equal(shouldSuppressOnboarding({ VITE_WELCOME_DISABLED: "1" }, on), false);
+    assert.equal(shouldSuppressOnboarding({ VITE_WELCOME_DISABLED: "1" }, null), true);
   });
 });

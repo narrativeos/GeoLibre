@@ -10,12 +10,14 @@
 // memory (drawn features, processing output) or only in a local file have no
 // re-fetchable source, so those embed their features behind a size cap.
 
+import { cesiumIonAssetId } from "./cesium-ion";
 import type { FeatureCollection } from "geojson";
 import {
   DEFAULT_LAYER_STYLE,
   LAYER_TYPES,
   type AttributeFormConfig,
   type GeoLibreLayer,
+  type LayerDescriptiveMetadata,
   type LayerJoin,
   type LayerLibraryEntry,
   type LayerPopupConfig,
@@ -24,6 +26,7 @@ import {
   type LayerVirtualField,
 } from "./types";
 import { sanitizeLayerStylePatch } from "./style-library";
+import { normalizeLayerDescriptiveMetadata } from "./layer-descriptive-metadata";
 import { hasPathTraversal, isAbsoluteFilesystemPath } from "./paths";
 import { isCredentialFieldName, redactUrlCredentials } from "./credentials";
 
@@ -57,8 +60,9 @@ export const MAX_LAYER_LIBRARY_ENTRIES = 500;
  * Metadata keys dropped when capturing an entry. `resolvedUrl` is the dev-server
  * proxy rewrite of an XYZ template — a per-session artifact that must not be
  * baked into a saved source (the same reason `prepareLayerForSave` strips it).
+ * `geometryEdited` tracks changes to the live layer, not a library source.
  */
-const TRANSIENT_METADATA_KEYS = ["resolvedUrl"] as const;
+const TRANSIENT_METADATA_KEYS = ["resolvedUrl", "geometryEdited"] as const;
 
 function nonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
@@ -81,6 +85,9 @@ export function hasRestorableLayerSource(
   if (nonEmptyString(source.url)) return true;
   if (nonEmptyString(source.data)) return true;
   if (Array.isArray(source.tiles) && source.tiles.some(nonEmptyString)) return true;
+  // A Cesium Ion asset is re-fetched from its id alone (under the cesium-ion
+  // source kind, the same contract the globe loads it by).
+  if (cesiumIonAssetId(layer) !== null) return true;
   return nonEmptyString((layer.metadata ?? {}).originalUrl);
 }
 
@@ -103,7 +110,9 @@ export function hasRestorableLayerSource(
  * Every candidate is re-validated, because a hand-edited project or an imported
  * bundle can set these fields to anything.
  */
-function layerLocalPath(layer: Pick<GeoLibreLayer, "sourcePath" | "metadata">): string | undefined {
+export function layerLocalPath(
+  layer: Pick<GeoLibreLayer, "sourcePath" | "metadata">,
+): string | undefined {
   const metadata = layer.metadata ?? {};
   if (isReReadablePath(metadata.localFilePath)) return metadata.localFilePath;
   if (metadata.localFileReloadable !== true) return undefined;
@@ -200,6 +209,12 @@ function sourceForCapture(layer: GeoLibreLayer): Record<string, unknown> {
       ? source.url
       : null;
   if (!originalUrl) return source;
+  // A TileJSON layer keeps its own tile templates — see `prepareLayerForSave`.
+  // The library re-adds a captured source verbatim, with no re-resolution step,
+  // so collapsing `tiles` onto the document URL here would never load a tile.
+  if (typeof (layer.metadata ?? {}).tilejsonUrl === "string") {
+    return { ...source, url: originalUrl };
+  }
   return { ...source, tiles: [originalUrl], url: originalUrl };
 }
 
@@ -323,6 +338,9 @@ export function captureLayerLibraryEntry(
     ...(layer.virtualFields?.length ? { virtualFields: structuredClone(layer.virtualFields) } : {}),
     ...(layer.attributeForm ? { attributeForm: structuredClone(layer.attributeForm) } : {}),
     ...(layer.popup ? { popup: structuredClone(layer.popup) } : {}),
+    ...(layer.descriptiveMetadata
+      ? { descriptiveMetadata: structuredClone(layer.descriptiveMetadata) }
+      : {}),
   };
   const withFeatures = embed && !controlPainted ? { ...base, geojson: embed } : base;
 
@@ -364,6 +382,7 @@ export interface LayerLibraryConfigPatch {
   virtualFields?: LayerVirtualField[];
   attributeForm?: AttributeFormConfig;
   popup?: LayerPopupConfig;
+  descriptiveMetadata?: LayerDescriptiveMetadata;
 }
 
 /** How an entry should be re-added to the current project. */
@@ -415,6 +434,9 @@ export function planLayerLibraryAdd(
       ...(entry.virtualFields ? { virtualFields: structuredClone(entry.virtualFields) } : {}),
       ...(entry.attributeForm ? { attributeForm: structuredClone(entry.attributeForm) } : {}),
       ...(entry.popup ? { popup: structuredClone(entry.popup) } : {}),
+      ...(entry.descriptiveMetadata
+        ? { descriptiveMetadata: structuredClone(entry.descriptiveMetadata) }
+        : {}),
     },
   };
 }
@@ -435,6 +457,9 @@ export function layerLibraryConfigPatch(entry: LayerLibraryEntry): LayerLibraryC
     ...(entry.virtualFields ? { virtualFields: structuredClone(entry.virtualFields) } : {}),
     ...(entry.attributeForm ? { attributeForm: structuredClone(entry.attributeForm) } : {}),
     ...(entry.popup ? { popup: structuredClone(entry.popup) } : {}),
+    ...(entry.descriptiveMetadata
+      ? { descriptiveMetadata: structuredClone(entry.descriptiveMetadata) }
+      : {}),
   };
 }
 
@@ -660,11 +685,15 @@ export function normalizeLayerLibraryEntries(value: unknown): LayerLibraryEntry[
         const virtualFields = validVirtualFields(candidate.virtualFields);
         const attributeForm = validAttributeForm(candidate.attributeForm);
         const popup = validPopup(candidate.popup);
+        const descriptiveMetadata = normalizeLayerDescriptiveMetadata(
+          candidate.descriptiveMetadata,
+        );
         return {
           ...(joins ? { joins } : {}),
           ...(virtualFields ? { virtualFields } : {}),
           ...(attributeForm ? { attributeForm } : {}),
           ...(popup ? { popup } : {}),
+          ...(descriptiveMetadata ? { descriptiveMetadata } : {}),
         };
       })(),
       ...(geojson ? { geojson: structuredClone(geojson) } : {}),

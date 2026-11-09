@@ -1,10 +1,12 @@
 import { useAppStore } from "@geolibre/core";
 import { type RefObject, useEffect } from "react";
-import { getLayerBounds, type MapController } from "@geolibre/map";
-import { captureMapImage } from "../lib/print-layout-export";
+import { getLayerBounds, type MapEngine } from "@geolibre/map";
+import { imageBlobToDataUrl } from "@geolibre/map";
 import {
+  assertEmbedCapability,
   buildEmbedEvent,
   buildEmbedLayer,
+  createFeaturesChangeTracker,
   embedEventTargets,
   embedEventVersions,
   embedLayerSummaries,
@@ -17,9 +19,11 @@ import {
   type EmbedCommand,
   type EmbedEventType,
 } from "../lib/embed-api";
+import { readDrawnFeatures, readLayerFeatures } from "../lib/plugin-layer-queries";
 import { fetchProjectFromUrl, projectUrlFromLocation } from "../lib/project-url";
 import { resolveProjectXyzLayers } from "../lib/xyz-url";
 import { isKnownWhiteboxToolId } from "../lib/whitebox-tool-url";
+import { queueDataLoad } from "../lib/data-load-queue";
 import { loadDataUrl } from "./useDataUrlLoader";
 import type { createAppAPI } from "./usePlugins";
 
@@ -43,9 +47,10 @@ const VIEW_THROTTLE_MS = 250;
  * Bridges a framed GeoLibre with an arbitrary host page over a versioned
  * `postMessage` protocol.
  *
- * Host → app: `loadProject`, `setView`, `highlightFeature`, `openTool`.
+ * Host → app: `loadProject`, `setView`, `highlightFeature`, `openTool`,
+ * `getLayerFeatures`, `getDrawnFeatures`.
  * App → host: `ready`, `ack`, `projectLoaded`, `selectionChanged`,
- * `viewChanged`, `toolCompleted`, `serverFileWritten`.
+ * `viewChanged`, `toolCompleted`, `serverFileWritten`, `featuresChanged`.
  *
  * The hook is an inert no-op unless the app is framed AND the deployment
  * configured an origin allowlist (see {@link readEmbedOrigins}); a public build
@@ -55,8 +60,13 @@ const VIEW_THROTTLE_MS = 250;
  *   MapCanvas and the other bridges), used to drive and read the camera.
  */
 export function useEmbedApi(
-  mapControllerRef: RefObject<MapController | null>,
+  mapControllerRef: RefObject<MapEngine | null>,
   mapAppAPI: ReturnType<typeof createAppAPI> | null,
+  /**
+   * Bumped whenever a canvas publishes an engine, so the view-listener attach
+   * re-arms on a hand-off — the ref itself is stable (#2268 review).
+   */
+  mapReadyGeneration: number,
 ): void {
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -122,16 +132,6 @@ export function useEmbedApi(
     let projectSourceUrl: string | null = projectUrlFromLocation();
     let loadAbort: AbortController | null = null;
     const dataLoadAborts = new Set<AbortController>();
-    let dataLoadQueue: Promise<void> = Promise.resolve();
-
-    const queueDataLoad = <T>(operation: () => Promise<T>): Promise<T> => {
-      const next = dataLoadQueue.then(operation, operation);
-      dataLoadQueue = next.then(
-        () => undefined,
-        () => undefined,
-      );
-      return next;
-    };
 
     const loadProjectFromUrl = async (url: string) => {
       // A second load supersedes the first; otherwise a slow fetch could land
@@ -144,8 +144,13 @@ export function useEmbedApi(
       if (abort.signal.aborted) return;
       projectSourceUrl = url;
       // Host-driven loads are transient deep links, like `?url=`: they are not
-      // added to the recent-projects list.
-      useAppStore.getState().loadProject(resolved, null, { rememberRecent: false });
+      // added to the recent-projects list. The embedding page (an origin the
+      // deployment allowlisted) picked this project for its own viewers, so its
+      // basemap is the host's choice and skips the regional-basemap prompt. A
+      // deployment block still applies.
+      useAppStore
+        .getState()
+        .loadProject(resolved, null, { rememberRecent: false, trustBasemap: true });
     };
 
     const applySetView = (command: Extract<EmbedCommand, { type: "setView" }>) => {
@@ -215,6 +220,11 @@ export function useEmbedApi(
             throw new Error("Missing project:edit capability");
           await loadProjectFromUrl(command.url);
           return;
+        case "getRenderer":
+          return useAppStore.getState().primaryRenderer;
+        case "setRenderer":
+          useAppStore.getState().setPrimaryRenderer(command.renderer);
+          return;
         case "setView":
           applySetView(command);
           return;
@@ -259,6 +269,7 @@ export function useEmbedApi(
           const result = await queueDataLoad(() =>
             loadDataUrl(mapAppAPI, command.url, {
               styleUrl: command.styleUrl,
+              dataType: command.dataType,
               signal: abort.signal,
               fit: command.fit,
             }),
@@ -283,10 +294,16 @@ export function useEmbedApi(
         case "exportImage": {
           if (!useAppStore.getState().deploymentCapabilities.has("export:data"))
             throw new Error("Missing export:data capability");
-          const map = controller()?.getMap();
-          if (!map) throw new Error("The map is not ready yet");
-          return captureMapImage(map).image.toDataURL("image/png");
+          const engine = controller();
+          if (!engine) throw new Error("The map is not ready yet");
+          return imageBlobToDataUrl(await engine.captureImage());
         }
+        case "getLayerFeatures":
+          assertEmbedCapability(useAppStore.getState().deploymentCapabilities, "export:data");
+          return readLayerFeatures(useAppStore.getState().layers, command.layerId);
+        case "getDrawnFeatures":
+          assertEmbedCapability(useAppStore.getState().deploymentCapabilities, "export:data");
+          return readDrawnFeatures(useAppStore.getState().layers);
       }
     };
 
@@ -323,19 +340,45 @@ export function useEmbedApi(
     // -- events --------------------------------------------------------------
 
     const store = useAppStore.getState();
+    let prevRenderer = store.primaryRenderer;
     let prevGeneration = store.projectGeneration;
     let prevSelectedLayer = store.selectedLayerId;
     let prevSelection = store.selectedFeatureIds.join(" ");
     const emittedRuns = new Set(store.processingHistory.map((run) => run.id));
+    // Debounced per layer so a vertex drag is one event, not one per mouse move.
+    // Emits through `emit`, so it shares the allowlist and version handling.
+    const featuresTracker = createFeaturesChangeTracker(
+      (change) => {
+        // Feature data is what `getLayerFeatures` and `getDrawnFeatures` return, so a deployment that
+        // denies `export:data` must not get the change feed either.
+        if (!useAppStore.getState().deploymentCapabilities.has("export:data")) return;
+        emit("featuresChanged", { ...change });
+      },
+      () => useAppStore.getState().layers,
+    );
+    featuresTracker.reset(store.layers);
+    let prevLayers = store.layers;
 
     const unsubscribe = useAppStore.subscribe((state) => {
+      if (state.primaryRenderer !== prevRenderer) {
+        prevRenderer = state.primaryRenderer;
+        emit("rendererchange", { renderer: prevRenderer });
+      }
       if (state.projectGeneration !== prevGeneration) {
         prevGeneration = state.projectGeneration;
+        // A loaded project replaces every layer; `projectLoaded` covers that,
+        // so re-baseline instead of reporting each replaced layer as an edit.
+        featuresTracker.reset(state.layers);
+        prevLayers = state.layers;
         emit("projectLoaded", {
           url: projectSourceUrl,
           name: state.projectName,
           layerIds: state.layers.map((layer) => layer.id),
         });
+      }
+      if (state.layers !== prevLayers) {
+        prevLayers = state.layers;
+        featuresTracker.update(state.layers);
       }
       const selection = state.selectedFeatureIds.join(" ");
       if (selection !== prevSelection || state.selectedLayerId !== prevSelectedLayer) {
@@ -367,9 +410,10 @@ export function useEmbedApi(
       }
     });
 
-    // Camera events. The controller and its map appear asynchronously, so poll
-    // animation frames until the map exists (same pattern as useCommandBridge).
-    let viewMap: ReturnType<MapController["getMap"]> | null = null;
+    // Camera events. The engine appears asynchronously after its canvas mounts,
+    // so poll only until the renderer-neutral event surface is published.
+    let unsubscribeMove: (() => void) | null = null;
+    let unsubscribeIdle: (() => void) | null = null;
     let lastViewAt = 0;
     let trailingTimer: number | null = null;
     const postView = () => {
@@ -404,30 +448,38 @@ export function useEmbedApi(
     };
     let rafId: number | null = null;
     const attach = () => {
-      const map = controller()?.getMap();
-      if (!map) {
+      const engine = controller();
+      if (!engine) {
         rafId = requestAnimationFrame(attach);
         return;
       }
-      viewMap = map;
-      map.on("move", onMapMove);
-      map.on("moveend", onMapMove);
+      unsubscribeMove = engine.onCameraMove(onMapMove);
+      unsubscribeIdle = engine.onCameraIdle(onMapMove);
     };
     rafId = requestAnimationFrame(attach);
 
-    emit("ready", { version: __GEOLIBRE_VERSION__ });
+    // A renderer hand-off bumps the generation before the destination engine
+    // has published, so this effect re-runs while the ref is still empty (or
+    // aimed at the outgoing engine). `ready` promises every command is usable:
+    // hold it until the engine for the current renderer is live, and the
+    // publish bump re-runs this effect to emit it then.
+    const engine = controller();
+    if (engine && engine.kind === useAppStore.getState().primaryRenderer) {
+      emit("ready", { version: __GEOLIBRE_VERSION__ });
+    }
 
     return () => {
       disposed = true;
       window.removeEventListener("message", handleMessage);
       unsubscribe();
+      featuresTracker.reset();
       loadAbort?.abort();
       for (const abort of dataLoadAborts) abort.abort();
       dataLoadAborts.clear();
       if (rafId !== null) cancelAnimationFrame(rafId);
       if (trailingTimer !== null) window.clearTimeout(trailingTimer);
-      viewMap?.off("move", onMapMove);
-      viewMap?.off("moveend", onMapMove);
+      unsubscribeMove?.();
+      unsubscribeIdle?.();
     };
-  }, [mapControllerRef, mapAppAPI]);
+  }, [mapControllerRef, mapAppAPI, mapReadyGeneration]);
 }

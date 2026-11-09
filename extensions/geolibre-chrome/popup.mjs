@@ -1,3 +1,4 @@
+import { loadBaseUrl } from "./base-url-settings.mjs";
 import { collectRequestedUrls, scanDocumentForDatasets } from "./scanner.mjs";
 import { collectServiceCandidates, mergeServiceCandidates } from "./service-scanner.mjs";
 import { buildGeoLibreUrl } from "./url-builder.mjs";
@@ -22,6 +23,7 @@ const elements = {
   allCount: document.querySelector("#all-count"),
   vectorCount: document.querySelector("#vector-count"),
   rasterCount: document.querySelector("#raster-count"),
+  lidarCount: document.querySelector("#lidar-count"),
 };
 
 let datasets = [];
@@ -113,6 +115,9 @@ function renderDatasets(found) {
   elements.rasterCount.textContent = String(
     datasets.filter((dataset) => dataset.kind === "raster").length,
   );
+  elements.lidarCount.textContent = String(
+    datasets.filter((dataset) => dataset.kind === "lidar").length,
+  );
   updateFilter();
   updateSelection();
 }
@@ -189,7 +194,8 @@ for (const tab of elements.filterTabs) {
 elements.openButton.addEventListener("click", async () => {
   elements.openError.hidden = true;
   try {
-    const url = buildGeoLibreUrl(selectedDatasets());
+    const baseUrl = await loadBaseUrl();
+    const url = buildGeoLibreUrl(selectedDatasets(), baseUrl);
     await chrome.tabs.create({ url });
     window.close();
   } catch (error) {

@@ -1,16 +1,33 @@
 import { useAppStore, type GeoLibreLayer } from "@geolibre/core";
 import { applyMapboxStyleImport, parseMapboxStyle } from "@geolibre/map";
-import { addPMTilesLayerFromUrl, addRasterToMap, addVectorLayerFromUrl } from "@geolibre/plugins";
+import {
+  addLidarLayerFromUrl,
+  addPMTilesLayerFromUrl,
+  addRasterToMap,
+  addVectorLayerFromUrl,
+  findFileHandlerByDataType,
+  listFileHandlers,
+} from "@geolibre/plugins";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   dataUrlParameters,
+  type DataTypeHint,
   fetchRemoteData,
   fetchRemoteStyle,
   mapboxStyleForDataLayer,
   parseRasterUrlStyle,
 } from "../lib/data-url";
 import { deepLinkCogDefaults } from "../lib/cog-render-engine";
-import type { createAppAPI } from "./usePlugins";
+import { queueDataLoad } from "../lib/data-load-queue";
+import {
+  discardHandledLayers,
+  fetchStyleUnlessHandlerHint,
+  finishHandledLoad,
+  trackHandlerLayers,
+  urlFileHandlers,
+} from "../lib/data-url-file-handlers";
+import { isViewerLayout } from "./useLayoutOptions";
+import { type createAppAPI, whenPluginsSettled } from "./usePlugins";
 import type { ProjectUrlLoadState } from "./useProjectUrlLoader";
 
 /** `fitLayerIds` carries the layers the shell still has to frame. */
@@ -19,6 +36,24 @@ export type DataUrlLoadState = ProjectUrlLoadState & { fitLayerIds?: string[] };
 export interface DataUrlLoadResult {
   layerIds: string[];
   fitLayerIds: string[];
+}
+
+/**
+ * The plugin file handlers a URL load may use, or undefined where the drop path
+ * is closed too: the read-only viewer and a deployment without `data:add`. Plugin
+ * activation is awaited (bounded) before the first offer, since `?data=` loads at
+ * startup while plugins register their handlers asynchronously.
+ */
+function fileHandlersForLoad() {
+  return urlFileHandlers({
+    isViewer: () => typeof window !== "undefined" && isViewerLayout(window.location.search),
+    canAddData: () => useAppStore.getState().deploymentCapabilities.has("data:add"),
+    source: {
+      list: listFileHandlers,
+      forDataType: findFileHandlerByDataType,
+      ready: whenPluginsSettled,
+    },
+  });
 }
 
 /** Whether a store layer records the given URL as the data it was loaded from. */
@@ -32,13 +67,66 @@ function layerPointsAt(layer: GeoLibreLayer, url: string): boolean {
 export async function loadDataUrl(
   mapAppAPI: ReturnType<typeof createAppAPI>,
   dataUrl: string,
-  options: { styleUrl?: string | null; signal?: AbortSignal; fit?: boolean } = {},
+  options: {
+    styleUrl?: string | null;
+    dataType?: DataTypeHint | null;
+    signal?: AbortSignal;
+    fit?: boolean;
+  } = {},
 ): Promise<DataUrlLoadResult> {
   const fit = options.fit ?? true;
-  const [remote, rawStyle] = await Promise.all([
-    fetchRemoteData(dataUrl, { signal: options.signal }),
-    options.styleUrl ? fetchRemoteStyle(options.styleUrl, { signal: options.signal }) : null,
-  ]);
+  const layerStore = {
+    layerIds: () => useAppStore.getState().layers.map((layer) => layer.id),
+    removeLayer: (id: string) => useAppStore.getState().removeLayer(id),
+  };
+  // Only the layers added while a handler's `open` runs are the handler's.
+  const gated = fileHandlersForLoad();
+  const tracking = gated ? trackHandlerLayers(gated, layerStore) : null;
+  // One failing request ends the other at once, so its error shows without
+  // waiting for a download that can no longer be used.
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  if (options.signal?.aborted) stop();
+  else options.signal?.addEventListener("abort", stop, { once: true });
+  const remotePromise = fetchRemoteData(dataUrl, {
+    signal: controller.signal,
+    dataType: options.dataType,
+    fileHandlers: tracking?.source,
+    hasStyle: Boolean(options.styleUrl),
+  });
+  const stylePromise = options.styleUrl
+    ? fetchStyleUnlessHandlerHint({
+        handlers: tracking?.source,
+        dataType: options.dataType,
+        fetchStyle: () => fetchRemoteStyle(options.styleUrl!, { signal: controller.signal }),
+        signal: controller.signal,
+      })
+    : Promise.resolve(null);
+  remotePromise.catch(stop);
+  stylePromise.catch(stop);
+  let remote: Awaited<typeof remotePromise>;
+  let rawStyle: Awaited<ReturnType<typeof fetchRemoteStyle>> | null;
+  try {
+    [remote, rawStyle] = await Promise.all([remotePromise, stylePromise]);
+  } catch (error) {
+    // The style failed after a handler already ran: take its layers back.
+    const handled = await remotePromise.catch(() => null);
+    if (handled?.kind === "handled") discardHandledLayers(layerStore, tracking?.added ?? []);
+    throw error;
+  } finally {
+    options.signal?.removeEventListener("abort", stop);
+  }
+  if (remote.kind === "handled") {
+    const layerIds = finishHandledLoad({
+      remote,
+      hasStyle: rawStyle !== null,
+      added: tracking?.added ?? new Set(),
+      store: layerStore,
+      signal: options.signal,
+    });
+    // Framed like the built-in GeoJSON path: the shell fits the set once.
+    return { layerIds, fitLayerIds: layerIds };
+  }
   if (options.signal?.aborted) throw new DOMException("The operation was aborted", "AbortError");
   const store = useAppStore.getState();
   const layerIds: string[] = [];
@@ -54,6 +142,17 @@ export async function loadDataUrl(
       zoomTo: fit,
       ...(rasterStyle ? { state: rasterStyle } : {}),
     });
+    if (options.signal?.aborted) {
+      store.removeLayer(id);
+      throw new DOMException("The operation was aborted", "AbortError");
+    }
+    layerIds.push(id);
+  } else if (remote.kind === "lidar") {
+    if (rawStyle !== null) {
+      throw new Error("A style cannot be applied to a LiDAR point cloud.");
+    }
+    const id = await addLidarLayerFromUrl(mapAppAPI, remote.url, { fit });
+    if (!id) throw new Error(`Could not add ${remote.name} to the map.`);
     if (options.signal?.aborted) {
       store.removeLayer(id);
       throw new DOMException("The operation was aborted", "AbortError");
@@ -137,7 +236,7 @@ export function useDataUrlLoader(
   useEffect(() => {
     if (!params || !mapAppAPI) return;
     const controller = new AbortController();
-    setState({ error: null, message: "Loading data from URL...", status: "loading" });
+    setState({ error: null, message: "Loading data from URL…", status: "loading" });
     const load = async () => {
       // Preserve the established one-dataset behavior. For a batch, prevent
       // each format-specific loader from moving the camera and let the shell
@@ -146,6 +245,7 @@ export function useDataUrlLoader(
         const [entry] = params;
         return loadDataUrl(mapAppAPI, entry.dataUrl, {
           styleUrl: entry.styleUrl,
+          dataType: entry.dataType,
           signal: controller.signal,
         });
       }
@@ -154,6 +254,7 @@ export function useDataUrlLoader(
         for (const entry of params) {
           const result = await loadDataUrl(mapAppAPI, entry.dataUrl, {
             styleUrl: entry.styleUrl,
+            dataType: entry.dataType,
             signal: controller.signal,
             fit: false,
           });
@@ -166,7 +267,7 @@ export function useDataUrlLoader(
       }
       return { layerIds, fitLayerIds: layerIds };
     };
-    void load()
+    void queueDataLoad(load)
       .then(({ layerIds, fitLayerIds }) => {
         if (controller.signal.aborted) return;
         setState({

@@ -129,6 +129,8 @@ describe("projectMenuItemCapability", () => {
     for (const id of [
       "project.share",
       "project.exportHtml",
+      "project.exportLayerStyles",
+      "project.exportLayers",
       "project.print",
       "project.printLayout",
       "project.offlineRegion",

@@ -1,15 +1,34 @@
 import type { FeatureCollection } from "geojson";
 import { AsyncUnzipInflate, strFromU8, Unzip, UnzipPassThrough, type UnzipFile } from "fflate";
+import { isFileHandlerDataType } from "@geolibre/plugins/file-handler-registry";
+import {
+  type DataUrlFileHandlers,
+  offerRemoteFileToHandlers,
+  openRemoteFileWithHandler,
+  STYLE_WITH_HANDLER_MESSAGE,
+  waitForReady,
+  type RemoteFileHandlerResult,
+} from "./data-url-file-handlers";
+
+/**
+ * A `dataType` hint naming the format of a `data` URL that its path cannot
+ * reveal, such as an extensionless API endpoint: the built-in `"lidar"`, or a
+ * name a plugin file handler declares in its `dataTypes`. Any lower-case
+ * `[a-z0-9-]` name parses; whether a handler declares it is decided at load time.
+ */
+export type DataTypeHint = string;
 
 export interface DataUrlParameter {
   dataUrl: string;
   styleUrl: string | null;
+  dataType: DataTypeHint | null;
 }
 const SERVICE_KINDS = new Set([
   "xyz",
   "wms",
   "wmts",
   "wfs",
+  "wcs",
   "ogc-features",
   "ogc-vector-tiles",
   "arcgis",
@@ -62,7 +81,10 @@ export type RemoteData =
   | { kind: "cog"; name: string; url: string }
   | { kind: "pmtiles"; name: string; url: string }
   | { kind: "vector"; name: string; url: string; format: "geoparquet" }
-  | { kind: "geojson"; layers: RemoteGeoJsonLayer[] };
+  | { kind: "lidar"; name: string; url: string }
+  | { kind: "geojson"; layers: RemoteGeoJsonLayer[] }
+  /** A plugin file handler took the file; it adds its own layers. */
+  | ({ kind: "handled" } & RemoteFileHandlerResult);
 
 const MAX_ZIP_GEOJSON_BYTES = 250 * 1024 * 1024;
 
@@ -91,22 +113,49 @@ function httpUrl(value: string | null): string | null {
   }
 }
 
+/**
+ * The STAC catalog, API, or API collection a `?stac=` deep link asks the STAC Catalogs browser to
+ * connect to, or null when the parameter is missing or not an http(s) URL.
+ */
+export function stacUrlParameter(search: string): string | null {
+  return httpUrl(new URLSearchParams(search).get("stac"));
+}
+
 /** Read remote-layer deep links without claiming the project loader's `url` parameter. */
 export function dataUrlParameters(search: string): DataUrlParameter[] | null {
   const params = new URLSearchParams(search);
   const styles = params.getAll("style");
+  // Paired with `data` by position, like `style`; an empty or malformed value
+  // leaves that entry to be classified from its URL. Whether a well-formed name
+  // is known is decided at load time, once plugins have registered.
+  const dataTypes = params.getAll("dataType");
   const entries = params
     .getAll("data")
     .map((value, index) => {
       const dataUrl = httpUrl(value);
-      return dataUrl ? { dataUrl, styleUrl: httpUrl(styles[index] ?? null) } : null;
+      if (!dataUrl) return null;
+      const hint = dataTypes[index]?.trim().toLowerCase() ?? "";
+      if (hint && !isFileHandlerDataType(hint)) {
+        console.warn(
+          `[GeoLibre] Ignoring the malformed dataType "${hint}" in the ?data= link: ` +
+            "use lower-case letters, digits and hyphens, at most 32 characters.",
+        );
+      }
+      return {
+        dataUrl,
+        styleUrl: httpUrl(styles[index] ?? null),
+        dataType: isFileHandlerDataType(hint) ? hint : null,
+      };
     })
     .filter((entry): entry is DataUrlParameter => entry !== null);
   return entries.length ? entries : null;
 }
 
 export function remoteName(url: string): string {
-  const basename = new URL(url).pathname.split("/").pop() || "data";
+  const segments = new URL(url).pathname.split("/");
+  // An EPT dataset's entry file is always `ept.json`; its folder names it.
+  const basename =
+    (segments.at(-1)?.toLowerCase() === "ept.json" ? segments.at(-2) : segments.at(-1)) || "data";
   // A literal `%` in the path (`.../100%.tif`) makes decoding throw, which would
   // surface as a raw "URI malformed" instead of this file's own errors.
   let name: string;
@@ -116,8 +165,45 @@ export function remoteName(url: string): string {
     name = basename;
   }
   return (
-    name.replace(/\.(?:geojson|json|tiff?|cog|zip|pmtiles|geoparquet|parquet)$/i, "") || "data"
+    name
+      .replace(/\.copc\.laz$/i, "")
+      .replace(/\.(?:geojson|json|tiff?|cog|zip|pmtiles|geoparquet|parquet|las|laz)$/i, "") ||
+    "data"
   );
+}
+
+/**
+ * The file name a download carries, for handing it to a plugin file handler:
+ * the `Content-Disposition` filename when there is one, else the last path
+ * segment. Unlike {@link remoteName} the extension is kept, since a handler
+ * filters by it.
+ */
+export function remoteFileName(url: string, disposition: string | null): string {
+  const encoded = disposition?.match(/filename\*\s*=\s*[^']*'[^']*'([^;]+)/i)?.[1];
+  const quoted = disposition
+    ?.match(/filename\s*=\s*"((?:[^"\\]|\\.)*)"/i)?.[1]
+    ?.replace(/\\(.)/g, "$1");
+  const bare = disposition?.match(/filename\s*=\s*([^;"]+)/i)?.[1];
+  const candidates = [encoded, quoted, bare, new URL(url).pathname.split("/").at(-1)];
+  for (const raw of candidates) {
+    let name = raw?.trim() ?? "";
+    try {
+      name = decodeURIComponent(name);
+    } catch {
+      // Keep the undecoded name, as remoteName does.
+    }
+    // A name is a base name: no directories, no control characters, and at
+    // most 255 characters, keeping the end so the extension survives.
+    name = name
+      .split(/[\\/]/)
+      .at(-1)!
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\u0000-\u001f\u007f]/g, "")
+      .trim()
+      .slice(-255);
+    if (name) return name;
+  }
+  return "data";
 }
 
 function extension(url: string): string {
@@ -284,11 +370,105 @@ function unzipGeoJsonEntries(bytes: Uint8Array): Promise<Record<string, Uint8Arr
   });
 }
 
-/** Classify or fetch a supported data URL into startup-loadable layers. */
+/**
+ * Whether a URL names a point cloud the LiDAR control streams itself: a LAS/LAZ
+ * (including COPC) file, or an Entwine Point Tile dataset's `ept.json`.
+ */
+function isLidarUrl(url: string): boolean {
+  const pathname = new URL(url).pathname.toLowerCase();
+  return /\.(?:las|laz)$/.test(pathname) || pathname.endsWith("/ept.json");
+}
+
+/**
+ * Whether maplibre-gl-lidar streams this URL by viewport rather than
+ * downloading it whole. Mirrors the routing at the top of its (unexported)
+ * `loadPointCloud`, string tests included; see docs/maintenance.md.
+ */
+export function isStreamedLidarUrl(url: string): boolean {
+  return url.endsWith("/ept.json") || url.includes("/ept.json?") || /\.copc\./i.test(url);
+}
+
+/**
+ * A point cloud the LiDAR control downloads whole bypasses `readCappedBytes`,
+ * so ask for its size with a one-byte range request first and refuse one past
+ * the same ceiling as any other `?data=` download. The probe only ever refuses
+ * a load it knows would fail or is too large: `Range` forces a CORS preflight
+ * that a plain download endpoint may reject, and maplibre-gl-lidar falls back
+ * to a plain GET in that case, so a probe that cannot get through (or a server
+ * that reports no size) lets the load go ahead, as the Add LiDAR Layer panel
+ * would.
+ */
+async function checkLidarDownloadSize(
+  url: string,
+  signal: AbortSignal | undefined,
+  fetchImpl: typeof fetch,
+): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetchImpl(url, { signal, headers: { Range: "bytes=0-0" } });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    return;
+  }
+  // A server that ignores the range answers with the whole file; stop it here.
+  await response.body?.cancel().catch(() => {});
+  // 416: the server rejects the range itself, which says nothing of the file.
+  if (response.status === 416) return;
+  if (!response.ok) throw new Error(`Could not fetch ${url}: HTTP ${response.status}.`);
+  const total = response.headers.get("content-range")?.match(/\/(\d+)\s*$/)?.[1];
+  const size = total
+    ? Number(total)
+    : response.status === 200
+      ? Number(response.headers.get("content-length"))
+      : NaN;
+  if (Number.isFinite(size) && size > MAX_DOWNLOAD_BYTES) {
+    throw new Error(
+      `${url} is too large to open from a URL (${Math.round(size / (1024 * 1024))} MB). ` +
+        "Convert it to COPC so it can be streamed instead.",
+    );
+  }
+}
+
+/**
+ * Classify or fetch a supported data URL into startup-loadable layers. A
+ * `dataType` hint overrides classification by the URL's path.
+ */
 export async function fetchRemoteData(
   url: string,
-  options: { signal?: AbortSignal; fetchImpl?: typeof fetch } = {},
+  options: {
+    signal?: AbortSignal;
+    fetchImpl?: typeof fetch;
+    dataType?: DataTypeHint | null;
+    /**
+     * Plugin file handlers to offer the download to. Left out, the load never
+     * reaches a handler.
+     */
+    fileHandlers?: DataUrlFileHandlers;
+    /** Whether a style accompanies the URL, which a plugin hint cannot take. */
+    hasStyle?: boolean;
+  } = {},
 ): Promise<RemoteData> {
+  const { fileHandlers } = options;
+  // A plugin's hint skips detection. `lidar` is built in and never reaches a handler.
+  let hinted: ReturnType<DataUrlFileHandlers["forDataType"]>;
+  if (fileHandlers && options.dataType && options.dataType !== "lidar") {
+    await waitForReady(fileHandlers.ready, options.signal);
+    hinted = fileHandlers.forDataType(options.dataType);
+  }
+  if (hinted) {
+    // Before downloading anything: a plugin opens the file itself, so a style has nothing to apply to.
+    if (options.hasStyle) throw new Error(STYLE_WITH_HANDLER_MESSAGE);
+    const response = await fetchOk(url, options.signal, options.fetchImpl ?? fetch);
+    const bytes = await readCappedBytes(response, url);
+    const name = remoteFileName(url, response.headers.get("content-disposition"));
+    return { kind: "handled", ...(await openRemoteFileWithHandler(hinted, name, bytes)) };
+  }
+  if (options.dataType === "lidar" || isLidarUrl(url)) {
+    if (!isStreamedLidarUrl(url)) {
+      await checkLidarDownloadSize(url, options.signal, options.fetchImpl ?? fetch);
+    }
+    return { kind: "lidar", name: remoteName(url), url };
+  }
   const ext = extension(url);
   if (["tif", "tiff", "cog"].includes(ext)) return { kind: "cog", name: remoteName(url), url };
   if (ext === "pmtiles") return { kind: "pmtiles", name: remoteName(url), url };
@@ -314,6 +494,17 @@ export async function fetchRemoteData(
     contentType.includes("zip") ||
     /filename\*?=[^;]*\.zip(?:[;"']|$)/i.test(disposition) ||
     zipSignature;
+  if (fileHandlers) {
+    await waitForReady(fileHandlers.ready, options.signal);
+    const handlers = fileHandlers.list();
+    if (handlers.length > 0) {
+      let name = remoteFileName(url, response.headers.get("content-disposition"));
+      // A file already known to be a zip matches `.zip` handlers whatever the URL calls it.
+      if (isZip && !name.toLowerCase().endsWith(".zip")) name = `${name}.zip`;
+      const result = await offerRemoteFileToHandlers(name, bytes, handlers);
+      if (result.opened.length + result.failed.length > 0) return { kind: "handled", ...result };
+    }
+  }
   if (!isZip) {
     return {
       kind: "geojson",

@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   DEFAULT_LAYER_STYLE,
   DEFAULT_LEGEND_CONFIG,
+  getVectorColorRamp,
   type GeoLibreLayer,
   type LegendConfig,
 } from "../packages/core/src/index";
@@ -275,6 +276,67 @@ describe("buildAutoLegend — vector layers", () => {
     assert.equal(entry.rows[1].shape, "square");
   });
 
+  it("records a graduated layer's classification method and class count", () => {
+    const [graduated, categorized] = buildAutoLegend(
+      [
+        layer({
+          id: "cat",
+          metadata: { geometryType: "polygon" },
+          style: {
+            ...DEFAULT_LAYER_STYLE,
+            vectorStyleMode: "categorized",
+            vectorStyleClassificationScheme: "top-values",
+            vectorStyleStops: [{ value: "a", color: "#111111" }],
+          },
+        }),
+        layer({
+          id: "g",
+          metadata: { geometryType: "polygon" },
+          style: {
+            ...DEFAULT_LAYER_STYLE,
+            vectorStyleMode: "graduated",
+            vectorStyleProperty: "population",
+            vectorStyleClassificationScheme: "geometric-interval",
+            // Fewer stops than requested classes: the caption counts what the
+            // map draws, not vectorStyleClassCount.
+            vectorStyleClassCount: 5,
+            vectorStyleStops: [
+              { value: 1, color: "#111111" },
+              { value: 10, color: "#222222" },
+              { value: 100, color: "#333333" },
+            ],
+          },
+        }),
+      ],
+      config(),
+      EN,
+    );
+    assert.deepEqual(graduated.classification, { scheme: "geometric-interval", classCount: 3 });
+    assert.equal(categorized.classification, undefined);
+  });
+
+  it("drops the classification method once the entry is customized", () => {
+    const graduatedLayer = layer({
+      id: "g",
+      metadata: { geometryType: "polygon" },
+      style: {
+        ...DEFAULT_LAYER_STYLE,
+        vectorStyleMode: "graduated",
+        vectorStyleClassificationScheme: "quantile",
+        vectorStyleStops: [
+          { value: 0, color: "#111111" },
+          { value: 5, color: "#222222" },
+        ],
+      },
+    });
+    const [entry] = buildAutoLegend(
+      [graduatedLayer],
+      config({ customEntries: { g: { items: [{ label: "Low", color: "#111111" }] } } }),
+      EN,
+    );
+    assert.equal(entry.classification, undefined);
+  });
+
   it("renders a categorized layer with value (or stop label) rows", () => {
     const entries = buildAutoLegend(
       [
@@ -342,7 +404,33 @@ describe("buildAutoLegend — vector layers", () => {
     assert.ok(entry.gradient);
     assert.equal(entry.gradient?.minLabel, null);
     assert.equal(entry.gradient?.maxLabel, null);
+    assert.equal(entry.gradient?.colors[0], "rgba(0,0,0,0)");
     assert.ok((entry.gradient?.colors.length ?? 0) >= 2);
+  });
+
+  it("falls back to the default heatmap ramp the map paints, not the first ramp", () => {
+    const entries = buildAutoLegend(
+      [
+        layer({
+          id: "heat",
+          metadata: { geometryType: "point" },
+          style: {
+            ...DEFAULT_LAYER_STYLE,
+            pointRenderer: "heatmap",
+            heatmapColorRamp: "not-a-ramp",
+          },
+        }),
+      ],
+      config(),
+      EN,
+    );
+    // getVectorColorRamp alone would answer "viridis" here, which is not what
+    // heatmapPaint renders: both go through heatmapRampColors, so an unknown
+    // ramp name resolves to the default ("turbo") in the legend too.
+    assert.deepEqual(entries[0].gradient?.colors, [
+      "rgba(0,0,0,0)",
+      ...getVectorColorRamp(DEFAULT_LAYER_STYLE.heatmapColorRamp).colors,
+    ]);
   });
 
   it("adds proportional-symbol size rows for a point layer", () => {

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { useAppStore, DEFAULT_LAYER_STYLE } from "@geolibre/core";
+import type { GeoLibreAppAPI } from "../packages/plugins/src/types";
 import {
   googleMapsApiKeyHeaderValue,
   isGooglePhotorealisticTilesetUrl,
@@ -8,13 +10,52 @@ import {
   resolveThreeDTilesRequestHeaders,
   stripGoogleMapsApiKeyHeader,
 } from "../packages/core/src/three-d-tiles";
-import { deferThreeDTilesRestoreUntilMapIdle } from "../packages/plugins/src/plugins/maplibre-3d-tiles";
+import {
+  createThreeDTilesGlobeStoreLayer,
+  deferThreeDTilesRestoreUntilMapIdle,
+  restoreThreeDTilesLayers,
+  threeDTilesSampleLayerName,
+} from "../packages/plugins/src/plugins/maplibre-3d-tiles";
 
 // Shared 3D-Tiles header resolution: Google Photorealistic tiles keep their
 // X-GOOG-API-KEY out of the store and have it re-injected at render time. Both
 // the MapLibre and Cesium render paths must resolve it the same way.
 
 const GOOGLE = "https://tile.googleapis.com/v1/3dtiles/root.json";
+
+describe("threeDTilesSampleLayerName", () => {
+  const GOOGLE_LABEL = "Google Photorealistic 3D Tiles";
+  const BAG_LABEL = "3D BAG Netherlands (LoD 2.2)";
+
+  it("names the layer after the sample when the field is blank or the default", () => {
+    assert.equal(threeDTilesSampleLayerName("", "AGI HQ"), "AGI HQ");
+    assert.equal(threeDTilesSampleLayerName("  ", "AGI HQ"), "AGI HQ");
+    assert.equal(threeDTilesSampleLayerName("3D Tiles", "AGI HQ"), "AGI HQ");
+  });
+
+  it("replaces the name the previous sample pick filled in (#3258)", () => {
+    assert.equal(threeDTilesSampleLayerName(GOOGLE_LABEL, BAG_LABEL, GOOGLE_LABEL), BAG_LABEL);
+  });
+
+  it("keeps a name the user typed", () => {
+    assert.equal(
+      threeDTilesSampleLayerName("My buildings", BAG_LABEL, GOOGLE_LABEL),
+      "My buildings",
+    );
+  });
+
+  it("keeps a typed name even when it matches a sample label", () => {
+    // Typed over the auto-filled "3D BAG..." name, so it is no longer the
+    // last sample-filled value.
+    assert.equal(threeDTilesSampleLayerName("AGI HQ", BAG_LABEL, GOOGLE_LABEL), "AGI HQ");
+    // No earlier pick filled the name (it was edited, clearing the memory).
+    assert.equal(threeDTilesSampleLayerName(GOOGLE_LABEL, BAG_LABEL), GOOGLE_LABEL);
+  });
+
+  it("leaves the field alone when the picked sample has no label", () => {
+    assert.equal(threeDTilesSampleLayerName("AGI HQ", "", "AGI HQ"), "AGI HQ");
+  });
+});
 
 describe("deferThreeDTilesRestoreUntilMapIdle", () => {
   it("continues immediately when the style is ready", () => {
@@ -164,5 +205,84 @@ describe("nonEmptyRecord", () => {
     assert.equal(nonEmptyRecord(record), record);
     assert.equal(nonEmptyRecord({}), undefined);
     assert.equal(nonEmptyRecord(undefined), undefined);
+  });
+});
+
+describe("restoreThreeDTilesLayers on the globe", () => {
+  it("leaves the 3D Tiles control alone when Cesium is the renderer (issue #2505)", () => {
+    // Cesium draws a 3D Tiles record itself, and the map the control would be
+    // mounted on there is a facade with no style layers: reaching the MapLibre
+    // restore path is what threw `getLayer is not a function`.
+    useAppStore.getState().newProject();
+    useAppStore.getState().addLayer({
+      id: "globe-tiles",
+      name: "Tiles",
+      type: "3d-tiles",
+      visible: true,
+      opacity: 1,
+      style: { ...DEFAULT_LAYER_STYLE },
+      source: { url: "https://example.com/tileset.json" },
+      metadata: { sourceKind: "3d-tiles-url", externalNativeLayer: true },
+    });
+
+    const app = {
+      getMapRenderer: () => "cesium" as const,
+      getMap: () => {
+        throw new Error("the globe has no MapLibre map to restore into");
+      },
+      addMapControl: () => {
+        throw new Error("the 3D Tiles control must not be mounted on the globe");
+      },
+    } as unknown as GeoLibreAppAPI;
+
+    restoreThreeDTilesLayers(app);
+
+    // The record stays put for the globe's own layer sync to draw.
+    assert.equal(useAppStore.getState().layers.length, 1);
+  });
+});
+
+describe("createThreeDTilesGlobeStoreLayer", () => {
+  // Every flavour the panel accepts renders on the globe, but only if its own
+  // sourceKind survives: cesium-layer-sync routes a scene service to
+  // I3SDataProvider on "arcgis-i3s" alone, and the 2D restore paths find a
+  // Google tileset by its Google kind (issue #2505).
+  const panelFields = (url: string) => ({
+    id: "tiles-1",
+    layerId: "tiles-1-tiles",
+    layerName: "Scene",
+    tilesetUrl: url,
+    altitudeOffset: -300,
+    opacity: 0.5,
+    visible: true,
+    status: "loaded" as const,
+  });
+
+  it("files a scene service under the I3S kind so the globe uses I3SDataProvider", () => {
+    const layer = createThreeDTilesGlobeStoreLayer(
+      panelFields(
+        "https://tiles.arcgis.com/tiles/z2tnIkrLQ2BRzr6P/arcgis/rest/services/SanFrancisco_Bldgs/SceneServer/layers/0",
+      ),
+    );
+    assert.equal(layer.type, "3d-tiles");
+    assert.equal(layer.metadata.sourceKind, "arcgis-i3s");
+    assert.equal(layer.opacity, 0.5);
+    assert.equal(layer.name, "Scene");
+  });
+
+  it("files Google Photorealistic tiles under the Google kind", () => {
+    const layer = createThreeDTilesGlobeStoreLayer(panelFields(GOOGLE));
+    assert.equal(layer.metadata.sourceKind, "google-photorealistic-3d-tiles");
+    // The API key header is never persisted on the record, on any renderer.
+    assert.equal(layer.source.requestHeaders, undefined);
+  });
+
+  it("keeps a plain tileset.json on the generic 3D Tiles kind", () => {
+    const layer = createThreeDTilesGlobeStoreLayer(
+      panelFields("https://example.com/3dtiles/tileset.json"),
+    );
+    assert.equal(layer.metadata.sourceKind, "3d-tiles-url");
+    assert.equal(layer.source.url, "https://example.com/3dtiles/tileset.json");
+    assert.equal(layer.source.altitudeOffset, -300);
   });
 });

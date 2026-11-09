@@ -1,4 +1,6 @@
 import { hasPathTraversal, useAppStore, type GeoLibreLayer } from "@geolibre/core";
+import i18next from "i18next";
+import { notify } from "./notify";
 import {
   isAbsoluteLocalPath,
   isLoadedVectorLayer,
@@ -72,7 +74,14 @@ export async function restoreLocalFileLayers(): Promise<void> {
           // One layer per file is the common case; for a multi-layer file match
           // by the layer's display name, then fall back to the first entry.
           let match = loaded[0];
-          if (loaded.length > 1) {
+          const entryKey = layer.metadata?.sourceEntry;
+          const byEntry =
+            typeof entryKey === "string"
+              ? loaded.find((entry) => entry.sourceEntry === entryKey)
+              : undefined;
+          if (byEntry) {
+            match = byEntry;
+          } else if (loaded.length > 1) {
             const named = loaded.find((entry) => entry.name === layer.name);
             if (named) {
               match = named;
@@ -99,4 +108,9 @@ function dropLayers(layers: GeoLibreLayer[], path: string): void {
     );
     useAppStore.getState().removeLayer(layer.id);
   }
+  // Otherwise the layers just vanish from the reopened project.
+  notify.warning(i18next.t("notifications.localLayersDropped", { count: layers.length, path }), {
+    durationMs: null,
+    dedupeKey: `local-layers-dropped:${path}`,
+  });
 }

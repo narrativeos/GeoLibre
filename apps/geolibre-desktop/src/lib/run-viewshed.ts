@@ -1,5 +1,5 @@
-import { useAppStore } from "@geolibre/core";
-import type { MapController } from "@geolibre/map";
+import { shouldZoomToNewLayers, useAppStore } from "@geolibre/core";
+import type { MapEngine } from "@geolibre/map";
 import {
   assembleTerrainDem,
   computeViewshedAsync,
@@ -32,7 +32,7 @@ export interface RunViewshedOptions {
   lng: number;
   lat: number;
   /** Frames the result after adding it, as the sibling quick actions do. */
-  mapControllerRef?: React.RefObject<MapController | null>;
+  mapControllerRef?: React.RefObject<MapEngine | null>;
   radiusMeters: number;
   observerHeightMeters?: number;
   /** Layer name; callers pass a translated string. */
@@ -151,7 +151,7 @@ export async function runViewshed(options: RunViewshedOptions): Promise<Viewshed
   // though the clicked point was on screen, and a banner that flashes and
   // clears with nothing visible reads as "nothing happened".
   const added = useAppStore.getState().layers.find((entry) => entry.id === layerId);
-  if (added) options.mapControllerRef?.current?.fitLayer(added);
+  if (added && shouldZoomToNewLayers()) options.mapControllerRef?.current?.fitLayer(added);
 
   return {
     layerId,

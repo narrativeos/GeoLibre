@@ -27,9 +27,14 @@ import {
   useAppStore,
   type GeoLibreLayer,
 } from "@geolibre/core";
-import type { Map as MapLibreMap, RequestParameters, ResourceType } from "maplibre-gl";
+import {
+  clearTileRequestHeadersWhere,
+  setTileRequestHeaders,
+} from "@geolibre/map/tile-request-headers";
 import { createLayerId } from "../layer-ids";
 import type { GeoLibreAppAPI, GeoLibrePlugin } from "../types";
+import { isTauriRuntime } from "./earth-engine-auth";
+import { getControlMap } from "./style-map";
 import {
   applyFeatureEdits,
   captureFeatureBaseline,
@@ -39,13 +44,13 @@ import {
   fetchCapabilities,
   fetchDatasetFeatures,
   fetchDatasetFields,
+  GEOLENS_API_KEY_HEADER,
   geometryKind,
   isEditPlanEmpty,
   mintTileToken,
   normalizeBaseUrl,
   normalizeTileColumns,
   rasterTemplatesForServer,
-  rasterTileAuthHeaders,
   resolveRasterTiles,
   searchDatasets,
   tileColumnsOf,
@@ -60,6 +65,7 @@ import {
   type GeoLensFeatureBaseline,
   type GeoLensFetch,
 } from "./geolens-api";
+import { setGeoLensProjectState, snapshotGeoLensProjectState } from "./geolens-project-state";
 
 export const GEOLENS_PLUGIN_ID = "maplibre-gl-geolens";
 
@@ -97,6 +103,7 @@ export const DEFAULT_GEOLENS_FEATURE_LIMIT = 10_000;
 const MAX_GEOLENS_FEATURE_LIMIT = 1_000_000;
 const FEATURE_LIMIT_STORAGE_KEY = "geolibre.geolens.featureLimit";
 const VIEW_ONLY_STORAGE_KEY = "geolibre.geolens.viewOnly";
+export const GEOLENS_SERVER_URL_STORAGE_KEY = "geolibre.geolens.serverUrl";
 /** Re-mint the tile token this many seconds before it expires. */
 const TOKEN_REFRESH_LEAD_SECONDS = 30;
 /** Floor on the refresh delay, so a tiny/expired TTL cannot busy-loop. */
@@ -114,6 +121,7 @@ export interface GeoLensLabels {
   hint: string;
   sampleServer: string;
   sampleServerTitle: string;
+  currentOrigin: (origin: string) => string;
   baseUrlPlaceholder: string;
   apiKeyPlaceholder: string;
   connect: string;
@@ -145,6 +153,8 @@ export interface GeoLensLabels {
   viewOnlyHelp: string;
   viewSuffix: string;
   addError: (message: string) => string;
+  /** Why a keyed raster cannot be added on the Mapbox renderer. */
+  privateRasterNeedsMapLibre: string;
   features: (count: number) => string;
   editsHeading: string;
   editsPending: (added: number, changed: number, deleted: number) => string;
@@ -173,6 +183,7 @@ export const DEFAULT_GEOLENS_LABELS: GeoLensLabels = {
   hint: "Connect to a GeoLens server to browse and add its catalog datasets.",
   sampleServer: "Sample server…",
   sampleServerTitle: "Connect to a public GeoLens deployment",
+  currentOrigin: (origin) => `Current origin (${origin})`,
   baseUrlPlaceholder: "GeoLens URL, e.g. https://datasets.geolibre.app",
   apiKeyPlaceholder: "API key (optional, for private data)",
   connect: "Connect",
@@ -211,6 +222,8 @@ export const DEFAULT_GEOLENS_LABELS: GeoLensLabels = {
     "caps what is loaded from that area instead of taking an arbitrary slice of the whole dataset.",
   viewSuffix: "current view",
   addError: (message) => `Could not add layer: ${message}`,
+  privateRasterNeedsMapLibre:
+    "Private rasters need the MapLibre renderer: only it can attach the API key to tile requests.",
   features: (count) => `${count.toLocaleString()} features`,
   editsHeading: "Edits",
   editsPending: (added, changed, deleted) =>
@@ -303,6 +316,52 @@ function writeViewOnly(value: boolean): void {
   } catch {
     // Storage can be unavailable in privacy-restricted webviews.
   }
+}
+
+/** The most recent server whose catalog loaded successfully. */
+export function readSavedGeoLensServerUrl(): string {
+  if (typeof localStorage === "undefined") return "";
+  try {
+    return normalizeBaseUrl(localStorage.getItem(GEOLENS_SERVER_URL_STORAGE_KEY) ?? "");
+  } catch {
+    return "";
+  }
+}
+
+function writeSavedGeoLensServerUrl(value: string): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(GEOLENS_SERVER_URL_STORAGE_KEY, normalizeBaseUrl(value));
+  } catch {
+    // Storage can be unavailable in privacy-restricted webviews.
+  }
+}
+
+const CURRENT_ORIGIN_DEFAULT = "same-origin";
+const DISABLED_DEFAULT = "off";
+let configuredDefaultServerUrl = "";
+
+/** Set the deployment's preferred GeoLens server before the panel mounts. */
+export function setGeoLensDefaultServerUrl(value: string | undefined): void {
+  const trimmed = value?.trim() ?? "";
+  const normalizedSentinel = trimmed.toLowerCase();
+  configuredDefaultServerUrl =
+    normalizedSentinel === CURRENT_ORIGIN_DEFAULT || normalizedSentinel === DISABLED_DEFAULT
+      ? normalizedSentinel
+      : normalizeBaseUrl(trimmed);
+}
+
+/** Saved preference wins, then deployment config (including `same-origin`). */
+export function resolveGeoLensInitialServerUrl(
+  savedUrl: string,
+  configuredUrl: string,
+  currentOrigin: string,
+): string {
+  const normalizedConfiguredUrl = configuredUrl.trim().toLowerCase();
+  if (normalizedConfiguredUrl === DISABLED_DEFAULT) return "";
+  if (savedUrl) return normalizeBaseUrl(savedUrl);
+  if (normalizedConfiguredUrl === CURRENT_ORIGIN_DEFAULT) return normalizeBaseUrl(currentOrigin);
+  return normalizeBaseUrl(configuredUrl);
 }
 
 /** Panels currently mounted, so a language change can repaint them in place. */
@@ -446,7 +505,7 @@ function originOf(baseUrl: string): string | null {
  * filtering to it would only add a pointless query parameter.
  */
 function currentViewBbox(app: GeoLibreAppAPI | null): GeoLensBbox | null {
-  const bounds = app?.getMap?.()?.getBounds();
+  const bounds = getControlMap(app)?.getBounds();
   if (!bounds) return null;
   const west = bounds.getWest();
   const east = bounds.getEast();
@@ -482,55 +541,41 @@ function clearAllRefreshTimers(): void {
   refreshTimers.clear();
 }
 
-/**
- * Raster tile URL prefixes that need an `X-Api-Key` header, mapped to the key.
- *
- * MapLibre issues raster tile requests itself, so an API-key-only private raster
- * cannot carry the key the way the fetch calls in `./geolens-api` do.
- * `transformRequest` is the supported hook: `RasterTileSource` routes every tile
- * URL through it, and supplying any header other than `accept` moves the request
- * off `HTMLImageElement` onto fetch, which sends headers. (Verified against
- * maplibre-gl 5.24: `ImageRequest.doImageRequest` only takes the
- * `HTMLImageElement` path when `requestParameters.headers` is empty or
- * `accept`-only.)
- *
- * Keyed by tile-URL prefix (everything before the `{z}` placeholder) rather than
- * by origin, so a key is only ever attached to the exact GeoLens raster endpoint
- * that issued it. A basemap, another plugin's tiles, or a second GeoLens server
- * reachable on the same origin never sees it.
- */
-const rasterApiKeys = new Map<string, string>();
-
-let installedOnMap: MapLibreMap | null = null;
-
-function geolensTransformRequest(
-  url: string,
-  resourceType?: ResourceType,
-): RequestParameters | undefined {
-  if (resourceType !== "Tile" || rasterApiKeys.size === 0) return undefined;
-  const headers = rasterTileAuthHeaders(url, rasterApiKeys);
-  return headers ? { url, headers } : undefined;
-}
+/** Prefix of this plugin's keys in the host's tile request header registry. */
+const RASTER_API_KEY_OWNER = "geolens-raster:";
 
 /**
  * Register a private raster's tile URL so its requests carry the API key.
  *
- * Installs the transform on first use only. GeoLibre sets no `transformRequest`
- * of its own, and `Map` exposes no getter for an existing one, so this
- * deliberately does not try to chain: it returns `undefined` for anything it
- * does not recognize, which is the documented "leave this request alone" answer
- * and keeps the hook cheap to hand over if the host ever wants to own it.
+ * MapLibre issues raster tile requests itself, so an API-key-only private raster
+ * cannot carry the key the way the fetch calls in `./geolens-api` do. The host's
+ * request transform adds it (see `@geolibre/map`'s `setTileRequestHeaders`). It
+ * is keyed by tile-URL prefix (everything before the `{z}` placeholder) rather
+ * than by origin, so a key is only ever attached to the exact GeoLens raster
+ * endpoint that issued it. A basemap, another plugin's tiles, or a second
+ * GeoLens server reachable on the same origin never sees it.
  */
 function registerRasterApiKey(app: GeoLibreAppAPI, tiles: string, apiKey: string): void {
-  rasterApiKeys.set(tileUrlPrefix(tiles), apiKey);
-  const map = app.getMap?.();
-  if (!map || installedOnMap === map) return;
-  map.setTransformRequest(geolensTransformRequest);
-  installedOnMap = map;
+  // Only MapLibre maps are built with the host's request transform (mapbox-gl
+  // takes one at construction and the ArcGIS and Cesium renderers have none),
+  // so a private raster cannot authenticate on Mapbox, ArcGIS or the Cesium
+  // globe. Say so rather than add a layer whose every tile 401s, and check
+  // before registering, so the key isn't left registered for nothing.
+  // engine-audit-allow: getMap-mapbox
+  if (!app.getMap?.()) {
+    const renderer = app.getMapRenderer?.();
+    // eslint-disable-next-line local/no-renderer-kind-checks -- the request transform is MapLibre's
+    if (app.getMapboxMap?.() || renderer === "arcgis" || renderer === "cesium")
+      throw new Error(labels.privateRasterNeedsMapLibre);
+  }
+  const prefix = tileUrlPrefix(tiles);
+  setTileRequestHeaders(`${RASTER_API_KEY_OWNER}${prefix}`, [prefix], {
+    [GEOLENS_API_KEY_HEADER]: apiKey,
+  });
 }
 
 /**
- * Drop every registered key and uninstall the hook (plugin deactivation).
+ * Drop every registered key (plugin deactivation).
  *
  * Raster layers the user added stay on the map, but a private one stops
  * rendering once its key is gone. That is deliberate: the credential was
@@ -539,9 +584,7 @@ function registerRasterApiKey(app: GeoLibreAppAPI, tiles: string, apiKey: string
  * layers when the user reconnects with a key.
  */
 function clearRasterApiKeys(): void {
-  rasterApiKeys.clear();
-  installedOnMap?.setTransformRequest(null);
-  installedOnMap = null;
+  clearTileRequestHeadersWhere((key) => key.startsWith(RASTER_API_KEY_OWNER));
 }
 
 // ---------------------------------------------------------------------------
@@ -657,14 +700,18 @@ function attributePropertiesInUse(layer: GeoLibreLayer): string[] {
   if (styleValue(style, "extrusionEnabled")) {
     const advanced = styleValue(style, "extrusionAdvancedStyleEnabled");
     const heightExpression = advanced ? styleValue(style, "extrusionHeightExpression") : "";
+    const baseExpression = advanced ? styleValue(style, "extrusionBaseExpression") : "";
     if (advanced) {
       addRefs(heightExpression);
+      addRefs(baseExpression);
       addRefs(styleValue(style, "extrusionColorExpression"));
     }
     // The height expression wins over the property, but only when it parses: a
     // blank or half-typed one falls back to the property (`extrusionHeightValue`),
     // so gating on the advanced flag alone would drop a column still being read.
     if (!parseJsonExpression(heightExpression)) add(styleValue(style, "extrusionHeightProperty"));
+    // Same fallback for the base (`extrusionBaseValue`).
+    if (!parseJsonExpression(baseExpression)) add(styleValue(style, "extrusionBaseProperty"));
   }
   if (styleValue(style, "diagramType") !== "none") {
     for (const field of styleValue(style, "diagramFields")) add(field?.property);
@@ -1589,9 +1636,27 @@ function buildPanel(
     sampleSelect.append(option);
   }
 
+  const browserOrigin =
+    typeof window !== "undefined" &&
+    /^https?:$/.test(window.location?.protocol ?? "") &&
+    !isTauriRuntime()
+      ? normalizeBaseUrl(window.location.origin)
+      : "";
+  if (browserOrigin && !GEOLENS_SAMPLE_SERVERS.some((server) => server.baseUrl === browserOrigin)) {
+    const option = el("option", "", labels.currentOrigin(browserOrigin));
+    option.value = browserOrigin;
+    option.title = browserOrigin;
+    sampleSelect.append(option);
+  }
+
   const baseUrlInput = el("input", CSS.input) as HTMLInputElement;
   baseUrlInput.placeholder = labels.baseUrlPlaceholder;
   baseUrlInput.autocomplete = "off";
+  baseUrlInput.value = resolveGeoLensInitialServerUrl(
+    readSavedGeoLensServerUrl(),
+    configuredDefaultServerUrl,
+    browserOrigin,
+  );
 
   const apiKeyInput = el("input", CSS.input) as HTMLInputElement;
   apiKeyInput.placeholder = labels.apiKeyPlaceholder;
@@ -2065,6 +2130,7 @@ function buildPanel(
     // Restore "flex" (not "") so the row keeps its flex layout and gap — setting
     // display to "" would wipe the inline `display:flex` and collapse to block.
     if (!connected) state.client = null;
+    else writeSavedGeoLensServerUrl(baseUrl);
     searchRow.style.display = connected ? "flex" : "none";
     // Ask the server whether it allows dataset editing at all. Public endpoint,
     // and a failure resolves to "no editing", so this never blocks connecting.
@@ -2077,7 +2143,14 @@ function buildPanel(
     if (connected && app && state.client?.apiKey) {
       const layers = useAppStore.getState().layers;
       for (const template of rasterTemplatesForServer(layers, state.client.baseUrl)) {
-        registerRasterApiKey(app, template, state.client.apiKey);
+        try {
+          registerRasterApiKey(app, template, state.client.apiKey);
+        } catch (error) {
+          // A restored private raster on Mapbox: connecting still succeeds, the
+          // layer just cannot authenticate there (see registerRasterApiKey).
+          showError(messageOf(error));
+          break;
+        }
       }
     }
   };
@@ -2138,6 +2211,12 @@ function buildPanel(
     if (state.busyLayerIds.size === 0) renderEdits();
   });
 
+  // A remembered or deployment-provided server should be ready as soon as the
+  // panel opens. The Docker runtime explicitly supplies `same-origin`, giving
+  // co-located reverse-proxy deployments zero-click behavior while plain static
+  // builds stay idle until the user chooses a server.
+  if (baseUrlInput.value) void connect();
+
   return () => {
     unsubscribe();
     state.controller?.abort();
@@ -2177,6 +2256,16 @@ function createGeoLensPlugin(config: GeoLensPluginConfig): GeoLibrePlugin {
     id: config.id,
     name: config.name,
     version: "0.1.0",
+    // Public rasters and vector data are store layers; only a keyed raster
+    // needs MapLibre's request transform (see registerRasterApiKey).
+    engines: ["maplibre", "mapbox", "arcgis", "cesium"],
+    // The publish keys are project data, so a project without them must not
+    // inherit the previous project's.
+    clearsStateOnProjectLoad: true,
+    getProjectState: snapshotGeoLensProjectState,
+    applyProjectState: (_app: GeoLibreAppAPI, value: unknown) => {
+      setGeoLensProjectState(value);
+    },
     activate: (app: GeoLibreAppAPI) => {
       appRef = app;
       mountedPanels.add(remount);

@@ -3,7 +3,7 @@ import {
   useAppStore,
   type KGNode,
 } from "@geolibre/core";
-import type { MapController } from "@geolibre/map";
+import type { MapEngine } from "@geolibre/map";
 
 /**
  * SVG overlay that draws curved lines between the knowledge graph panel
@@ -13,7 +13,7 @@ import type { MapController } from "@geolibre/map";
  * on every map move/zoom via requestAnimationFrame.
  */
 interface KnowledgeGraphMapLinksProps {
-  mapControllerRef: React.RefObject<MapController | null>;
+  mapControllerRef: React.RefObject<MapEngine | null>;
   /** Callback to get the KG panel's DOM bounding rect */
   getPanelRect: () => DOMRect | null;
   /** Callback to get a node's center position within the panel */

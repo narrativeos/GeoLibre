@@ -16,11 +16,30 @@ import {
   serializeProject,
   serializeStoryMapCsv,
   serializeStoryMapJson,
+  shouldZoomToNewLayers,
   useAppStore,
+  type SecondaryMapView,
 } from "@geolibre/core";
 import { geojsonLayer } from "./helpers/layer-fixtures";
 
+/** View a saved layer as a plain record, to probe for keys its type does not declare. */
+function asRecord(value: object): Record<string, unknown> {
+  return value as Record<string, unknown>;
+}
+
 describe("project parsing", () => {
+  it("discards session raster URLs on save and on loading older projects", () => {
+    const layer = geojsonLayer({
+      type: "cog",
+      metadata: { localBytesUrl: "blob:expired", localFilePath: "/data/image.tif" },
+    });
+    const project = { ...createEmptyProject(), layers: [layer] };
+    assert.equal(JSON.parse(serializeProject(project)).layers[0].metadata.localBytesUrl, undefined);
+    const reopened = parseProject(JSON.stringify(project)).layers[0];
+    assert.equal(reopened.metadata.localBytesUrl, undefined);
+    assert.equal(reopened.metadata.localFilePath, "/data/image.tif");
+    assert.equal(layer.metadata.localBytesUrl, "blob:expired");
+  });
   it("restores portable WMS URLs when saving a desktop-routed layer", () => {
     const tile = "https://example.com/wms?BBOX={bbox-epsg-3857}";
     const routed = `geolibre-wms://tile?url=${encodeURIComponent(tile).replaceAll(
@@ -45,7 +64,7 @@ describe("project parsing", () => {
       metadata: {},
     });
 
-    assert.equal(saved.layers[0].source.tiles?.[0], tile);
+    assert.equal((saved.layers[0].source.tiles as string[] | undefined)?.[0], tile);
     assert.equal(layer.source.tiles[0], routed);
   });
 
@@ -68,7 +87,7 @@ describe("project parsing", () => {
       metadata: {},
     });
 
-    assert.equal(saved.layers[0].source.tiles?.[0], routed);
+    assert.equal((saved.layers[0].source.tiles as string[] | undefined)?.[0], routed);
   });
 
   it("preserves layer style fields missing from a legacy top-level style", () => {
@@ -260,6 +279,37 @@ describe("project parsing", () => {
     assert.equal(parseProject(JSON.stringify(legacy)).preferences.map.terrainEnabled, false);
   });
 
+  it("round-trips zoom-to-new-layers and keeps it on for legacy projects", () => {
+    const base = createEmptyProject("Auto zoom");
+    assert.equal(base.preferences.map.zoomToNewLayers, true);
+    const disabled = {
+      ...base,
+      preferences: {
+        ...base.preferences,
+        map: { ...base.preferences.map, zoomToNewLayers: false },
+      },
+    };
+    assert.equal(parseProject(serializeProject(disabled)).preferences.map.zoomToNewLayers, false);
+
+    const legacy = structuredClone(base) as unknown as {
+      preferences: { map: Record<string, unknown> };
+    };
+    delete legacy.preferences.map.zoomToNewLayers;
+    assert.equal(parseProject(JSON.stringify(legacy)).preferences.map.zoomToNewLayers, true);
+  });
+
+  it("gates automatic fits on the zoom-to-new-layers preference", () => {
+    const store = useAppStore.getState();
+    const original = store.preferences;
+    try {
+      assert.equal(shouldZoomToNewLayers(), true);
+      store.setPreferences({ ...original, map: { ...original.map, zoomToNewLayers: false } });
+      assert.equal(shouldZoomToNewLayers(), false);
+    } finally {
+      useAppStore.getState().setPreferences(original);
+    }
+  });
+
   it("round-trips the scale unit preference and defaults unknown values to metric", () => {
     const base = createEmptyProject("Scale");
     assert.equal(base.preferences.map.scaleUnit, "metric");
@@ -363,14 +413,73 @@ describe("project parsing", () => {
       preferences: createEmptyProject().preferences,
       metadata: {},
     });
-    const saved = project.layers[0] as Record<string, unknown>;
+    const saved = asRecord(project.layers[0]);
     assert.ok(!("timeFilter" in saved), "timeFilter must not be saved");
     assert.ok(!("embedFilter" in saved), "embedFilter must not be saved");
     // Everything else about the layer survives.
     assert.equal(saved.id, "roads");
 
-    const reparsed = parseProject(serializeProject(project)).layers[0] as Record<string, unknown>;
+    const reparsed = asRecord(parseProject(serializeProject(project)).layers[0]);
     assert.ok(!("embedFilter" in reparsed));
+  });
+
+  it("strips feed-rebuilt attribute rows marked as transient", () => {
+    const layer = {
+      ...geojsonLayer({ id: "moving-feed" }),
+      type: "czml" as const,
+      source: {
+        type: "czml" as const,
+        czmlData: [{ id: "document", version: "1.0" }, { id: "satellite-1" }],
+        attribution: "Example provider",
+      },
+      metadata: {
+        transientGeojson: true,
+        transientCzml: true,
+        feed: "satellites",
+      },
+    } as unknown as Parameters<typeof projectFromStore>[0]["layers"][number];
+    const project = projectFromStore({
+      projectName: "Moving feed",
+      mapView: { center: [0, 0], zoom: 2, bearing: 0, pitch: 0 },
+      basemapStyleUrl: DEFAULT_BASEMAP,
+      basemapVisible: true,
+      basemapOpacity: 1,
+      layers: [layer],
+      preferences: createEmptyProject().preferences,
+      metadata: {},
+    });
+
+    assert.equal(project.layers[0].geojson, undefined);
+    assert.equal(project.layers[0].source.czmlData, undefined);
+    assert.equal(project.layers[0].source.attribution, "Example provider");
+    assert.equal(project.layers[0].metadata.feed, "satellites");
+  });
+
+  it("leaves session-only layers out of the saved project", () => {
+    const kept = geojsonLayer({ id: "roads" });
+    const sessionOnly = {
+      ...geojsonLayer({ id: "streamed-cloud" }),
+      metadata: { sessionOnly: true },
+    } as unknown as Parameters<typeof projectFromStore>[0]["layers"][number];
+    const project = projectFromStore({
+      projectName: "Session layers",
+      mapView: { center: [0, 0], zoom: 2, bearing: 0, pitch: 0 },
+      basemapStyleUrl: DEFAULT_BASEMAP,
+      basemapVisible: true,
+      basemapOpacity: 1,
+      layers: [kept, sessionOnly],
+      selectedLayerId: "streamed-cloud",
+      preferences: createEmptyProject().preferences,
+      metadata: {},
+    });
+
+    assert.deepEqual(
+      project.layers.map((layer) => layer.id),
+      ["roads"],
+    );
+    assert.ok(!("streamed-cloud" in project.styles), "no style for the skipped layer");
+    // A selection pointing at the skipped layer is not written either.
+    assert.equal(project.selectedLayerId, undefined);
   });
 
   it("keeps quick filters, which are project state rather than session state", () => {
@@ -398,8 +507,38 @@ describe("project parsing", () => {
       metadata: {},
     });
 
-    const reparsed = parseProject(serializeProject(project)).layers[0] as Record<string, unknown>;
+    const reparsed = asRecord(parseProject(serializeProject(project)).layers[0]);
     assert.deepEqual(reparsed.quickFilters, quickFilters);
+  });
+
+  it("keeps an expression layer filter as project state", () => {
+    const filterExpression = [">=", ["get", "population"], 100_000];
+    const project = projectFromStore({
+      projectName: "Filtered cities",
+      mapView: { center: [0, 0], zoom: 2, bearing: 0, pitch: 0 },
+      basemapStyleUrl: DEFAULT_BASEMAP,
+      basemapVisible: true,
+      basemapOpacity: 1,
+      layers: [{ ...geojsonLayer({ id: "cities" }), filterExpression }],
+      preferences: createEmptyProject().preferences,
+      metadata: {},
+    });
+
+    const reparsed = parseProject(serializeProject(project)).layers[0];
+    assert.deepEqual(reparsed?.filterExpression, filterExpression);
+  });
+
+  it("drops an invalid expression layer filter on project load", () => {
+    const project = createEmptyProject("Invalid filter");
+    project.layers = [
+      {
+        ...geojsonLayer({ id: "cities" }),
+        filterExpression: ["unknown-filter", ["get", "population"]],
+      },
+    ];
+
+    const reparsed = parseProject(JSON.stringify(project));
+    assert.equal(reparsed.layers[0]?.filterExpression, undefined);
   });
 
   it("round-trips a legend config through projectFromStore", () => {
@@ -585,6 +724,146 @@ describe("project parsing", () => {
     });
 
     assert.equal(project.layers[0].geojson, undefined);
+  });
+
+  it("saves host WFS layers by reference while retaining live and explicitly embedded data", () => {
+    const featureCollection = {
+      type: "FeatureCollection" as const,
+      features: [
+        {
+          type: "Feature" as const,
+          properties: { name: "Road" },
+          geometry: { type: "Point" as const, coordinates: [1, 2] as [number, number] },
+        },
+      ],
+    };
+    const layer = geojsonLayer({
+      id: "wfs-reference",
+      name: "WFS",
+      geojson: featureCollection,
+      source: {
+        type: "geojson",
+        url: "https://example.test/wfs?request=GetFeature&bbox=1,2,3,4&count=25000",
+      },
+      metadata: { sourceKind: "wfs-getfeature", featureCount: 1 },
+      connection: {
+        layerId: "wfs-reference",
+        interval: null,
+        lastSyncedAt: "2025-01-01T00:00:00.000Z",
+        lastError: null,
+        onFailure: "keep-last",
+      },
+    });
+    const state = {
+      projectName: "WFS",
+      mapView: { center: [0, 0] as [number, number], zoom: 2, bearing: 0, pitch: 0 },
+      basemapStyleUrl: DEFAULT_BASEMAP,
+      basemapVisible: true,
+      basemapOpacity: 1,
+      layers: [layer],
+      preferences: createEmptyProject().preferences,
+      metadata: {},
+    };
+    const project = projectFromStore(state);
+    assert.ok(layer.geojson);
+    assert.equal(project.layers[0].geojson, undefined);
+    assert.equal(project.layers[0].id, layer.id);
+    assert.equal(project.layers[0].source.url, layer.source.url);
+    assert.deepEqual(project.layers[0].style, layer.style);
+    assert.deepEqual(project.layers[0].connection, layer.connection);
+    const reopened = parseProject(serializeProject(project)).layers[0];
+    assert.equal(reopened.geojson, undefined);
+    assert.equal(new URL(String(reopened.source.url)).searchParams.get("count"), "25000");
+    const embeddedEdit = projectFromStore({
+      ...state,
+      layers: [{ ...layer, source: { type: "geojson" } }],
+    });
+    assert.ok(embeddedEdit.layers[0].geojson);
+    const ordinaryGeoJson = projectFromStore({
+      ...state,
+      layers: [{ ...layer, metadata: {}, source: { type: "geojson" } }],
+    });
+    assert.ok(ordinaryGeoJson.layers[0].geojson);
+  });
+
+  it("keeps the embedded collection across repeated saves of a sanitized WFS reference", () => {
+    const featureCollection = {
+      type: "FeatureCollection" as const,
+      features: [
+        {
+          type: "Feature" as const,
+          properties: { name: "Road" },
+          geometry: { type: "Point" as const, coordinates: [1, 2] as [number, number] },
+        },
+      ],
+    };
+    const state = {
+      projectName: "Credentialed WFS",
+      mapView: { center: [0, 0] as [number, number], zoom: 2, bearing: 0, pitch: 0 },
+      basemapStyleUrl: DEFAULT_BASEMAP,
+      basemapVisible: true,
+      basemapOpacity: 1,
+      layers: [
+        geojsonLayer({
+          id: "wfs-credentialed",
+          name: "Credentialed WFS",
+          geojson: featureCollection,
+          source: { type: "geojson", url: "https://example.test/wfs?request=GetFeature&token=abc" },
+          metadata: { sourceKind: "wfs-getfeature", featureCount: 1 },
+        }),
+      ],
+      preferences: createEmptyProject().preferences,
+      metadata: {},
+    };
+    const first = parseProject(serializeProject(projectFromStore(state))).layers[0];
+    assert.equal(first.source.url, "https://example.test/wfs?request=GetFeature");
+    assert.equal(first.metadata.wfsCredentialsRedacted, true);
+    assert.deepEqual(first.geojson, featureCollection);
+
+    // Reopening gives a credential-free reference that can no longer fetch these
+    // features, so the next save must not drop the embedded collection.
+    const second = parseProject(serializeProject(projectFromStore({ ...state, layers: [first] })))
+      .layers[0];
+    assert.equal(second.source.url, "https://example.test/wfs?request=GetFeature");
+    assert.deepEqual(second.geojson, featureCollection);
+  });
+
+  it("preserves edited host WFS geometry as authoritative embedded data", () => {
+    const editedGeojson = {
+      type: "FeatureCollection" as const,
+      features: [
+        {
+          type: "Feature" as const,
+          properties: { name: "Edited road" },
+          geometry: { type: "Point" as const, coordinates: [3, 4] as [number, number] },
+        },
+      ],
+    };
+    const layer = geojsonLayer({
+      id: "wfs-geometry-edited",
+      name: "Edited WFS",
+      geojson: editedGeojson,
+      source: { type: "geojson", url: "https://example.test/wfs?request=GetFeature" },
+      metadata: { sourceKind: "wfs-getfeature", geometryEdited: true },
+    });
+    const project = projectFromStore({
+      projectName: "Edited WFS",
+      mapView: { center: [0, 0], zoom: 2, bearing: 0, pitch: 0 },
+      basemapStyleUrl: DEFAULT_BASEMAP,
+      basemapVisible: true,
+      basemapOpacity: 1,
+      layers: [layer],
+      preferences: createEmptyProject().preferences,
+      metadata: {},
+    });
+    const saved = parseProject(serializeProject(project));
+    const savedLayer = saved.layers[0];
+
+    assert.equal(layer.source.url, "https://example.test/wfs?request=GetFeature");
+    assert.equal(savedLayer.source.url, undefined);
+    assert.deepEqual(savedLayer.geojson, editedGeojson);
+    assert.equal(savedLayer.metadata.geometryEdited, undefined);
+    assert.deepEqual(parseProject(serializeProject(saved)).layers[0].geojson, editedGeojson);
   });
 
   it("keeps geojson for external native layers without a restorable source URL", () => {
@@ -872,7 +1151,7 @@ describe("multi-map grid persistence", () => {
   });
 
   it("round-trips a 2x2 grid with per-pane layer visibility and labels", () => {
-    const secondaryMapViews = [
+    const secondaryMapViews: SecondaryMapView[] = [
       {
         id: "pane-1",
         view: { center: [10, 20], zoom: 5, bearing: 0, pitch: 0 },
@@ -913,7 +1192,7 @@ describe("multi-map grid persistence", () => {
   });
 
   it("round-trips a secondary pane's 3D-globe viewKind", () => {
-    const secondaryMapViews = [
+    const secondaryMapViews: SecondaryMapView[] = [
       {
         id: "globe",
         view: { center: [0, 0], zoom: 2, bearing: 0, pitch: 0 },
@@ -994,6 +1273,69 @@ describe("multi-map grid persistence", () => {
     assert.deepEqual(reparsed.secondaryMapViews?.[1].layerVisibility, {});
   });
 
+  it("omits primaryRenderer for a default MapLibre project", () => {
+    const project = projectFromStore({
+      projectName: "2D",
+      mapView: { center: [0, 0], zoom: 2, bearing: 0, pitch: 0 },
+      basemapStyleUrl: DEFAULT_BASEMAP,
+      basemapVisible: true,
+      basemapOpacity: 1,
+      layers: [],
+      preferences: createEmptyProject().preferences,
+      primaryRenderer: "maplibre",
+      metadata: {},
+    });
+    // The 2D map is the default, so a MapLibre project stays byte-identical to
+    // one written before the setting existed.
+    assert.equal(project.primaryRenderer, undefined);
+    assert.equal(parseProject(serializeProject(project)).primaryRenderer, undefined);
+  });
+
+  it("round-trips a Cesium primary renderer without a grid", () => {
+    const project = projectFromStore({
+      projectName: "3D",
+      mapView: { center: [-95, 40], zoom: 4, bearing: 0, pitch: 0 },
+      basemapStyleUrl: DEFAULT_BASEMAP,
+      basemapVisible: true,
+      basemapOpacity: 1,
+      layers: [],
+      preferences: createEmptyProject().preferences,
+      primaryRenderer: "cesium",
+      metadata: {},
+    });
+    assert.equal(project.primaryRenderer, "cesium");
+    // The renderer is independent of the grid: a single-pane Cesium project
+    // persists the renderer and no `mapLayout`.
+    assert.equal(project.mapLayout, undefined);
+    const reparsed = parseProject(serializeProject(project));
+    assert.equal(reparsed.primaryRenderer, "cesium");
+    assert.equal(applyProjectToStore(reparsed).primaryRenderer, "cesium");
+  });
+
+  it("falls back to the 2D map for an unknown primaryRenderer", () => {
+    const reparsed = parseProject(
+      JSON.stringify({
+        version: "0.2.0",
+        name: "Bad renderer",
+        mapView: { center: [0, 0], zoom: 2, bearing: 0, pitch: 0 },
+        primaryRenderer: "webgpu",
+      }),
+    );
+    assert.equal(reparsed.primaryRenderer, undefined);
+    assert.equal(applyProjectToStore(reparsed).primaryRenderer, "maplibre");
+  });
+
+  it("opens a project written before #2217 on the 2D map", () => {
+    const reparsed = parseProject(
+      JSON.stringify({
+        version: "0.2.0",
+        name: "Legacy",
+        mapView: { center: [0, 0], zoom: 2, bearing: 0, pitch: 0 },
+      }),
+    );
+    assert.equal(applyProjectToStore(reparsed).primaryRenderer, "maplibre");
+  });
+
   it("ignores a 1x1 grid so single-map files stay clean", () => {
     const reparsed = parseProject(
       JSON.stringify({
@@ -1019,6 +1361,44 @@ describe("app store", () => {
   beforeEach(() => {
     useAppStore.getState().newProject({ name: "Test Project" });
     useAppStore.getState().clearRecentProjects();
+  });
+
+  it("switches the primary renderer without disturbing the project", () => {
+    const store = useAppStore.getState();
+    store.setMapView({ center: [-122.4, 37.8], zoom: 9, bearing: 30, pitch: 45 });
+    const layerId = useAppStore.getState().addGeoJsonLayer("Cities", {
+      type: "FeatureCollection",
+      features: [],
+    });
+    const before = useAppStore.getState();
+    assert.equal(before.primaryRenderer, "maplibre");
+
+    useAppStore.getState().setPrimaryRenderer("cesium");
+    const after = useAppStore.getState();
+    assert.equal(after.primaryRenderer, "cesium");
+    // Switching engines changes what draws the project, never the project: the
+    // camera, layers, basemap, and grid all carry across untouched.
+    assert.deepEqual(after.mapView, before.mapView);
+    assert.deepEqual(
+      after.layers.map((layer) => layer.id),
+      [layerId],
+    );
+    assert.equal(after.basemapStyleUrl, before.basemapStyleUrl);
+    assert.deepEqual(after.mapLayout, before.mapLayout);
+    assert.deepEqual(after.secondaryMapViews, before.secondaryMapViews);
+    // The choice is project state, so it marks the project dirty.
+    assert.equal(after.isDirty, true);
+
+    useAppStore.getState().setPrimaryRenderer("maplibre");
+    assert.equal(useAppStore.getState().primaryRenderer, "maplibre");
+  });
+
+  it("ignores a no-op primary renderer change", () => {
+    const before = useAppStore.getState();
+    assert.equal(before.isDirty, false);
+    useAppStore.getState().setPrimaryRenderer("maplibre");
+    // Re-selecting the active renderer must not dirty a freshly opened project.
+    assert.equal(useAppStore.getState().isDirty, false);
   });
 
   it("adds, selects, moves, and removes layers consistently", () => {
@@ -1402,6 +1782,20 @@ describe("story map import/export", () => {
     assert.equal(restored.title, "Kept Title");
     assert.equal(restored.chapters.length, 5);
     assert.deepEqual(restored.chapters[0].location.center, sample.chapters[0].location.center);
+  });
+
+  it("writes an absent pitch or bearing as an empty CSV cell", () => {
+    const sample = createSampleStoryMap();
+    const [first] = sample.chapters;
+    const chapter = { ...first, location: { center: first.location.center, zoom: 4 } };
+    const csv = serializeStoryMapCsv({ ...sample, chapters: [chapter] });
+    assert.ok(!csv.includes("undefined"), csv);
+    const restored = parseStoryMapCsv(csv, null);
+    assert.equal(restored.chapters[0].location.zoom, 4);
+    // Import fills an empty cell with 0, the same as loading a project file
+    // whose chapter omits them (see StoryChapterLocation).
+    assert.equal(restored.chapters[0].location.pitch, 0);
+    assert.equal(restored.chapters[0].location.bearing, 0);
   });
 
   it("imports hand-authored CSV with reordered columns and missing ids", () => {

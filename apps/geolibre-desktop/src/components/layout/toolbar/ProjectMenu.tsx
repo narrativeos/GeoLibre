@@ -17,6 +17,7 @@ import {
   Copy,
   FileCode2,
   FileInput,
+  FileOutput,
   FilePen,
   FilePlus2,
   FileText,
@@ -25,9 +26,11 @@ import {
   HardDriveDownload,
   History,
   Import,
+  Layers,
   LayoutGrid,
   Link2,
   Network,
+  Palette,
   Printer,
   Save,
   Share2,
@@ -39,8 +42,9 @@ import { useDesktopSettingsStore } from "../../../hooks/useDesktopSettings";
 import { projectMenuItemCapability } from "../../../lib/deployment-gates";
 import { isMenuItemVisible } from "../../../lib/ui-profile";
 import type { ShareHostStatus } from "../../../lib/share-geolibre";
-import { CapabilityNotice, capabilityNoticeId } from "./CapabilityNotice";
+import { CapabilityNotice, capabilityNoticeId, useCapabilityReason } from "./CapabilityNotice";
 import { formatRecentProjectTime, type ToolbarChrome } from "./constants";
+import { useMapCapabilities } from "../../../hooks/useMapCapabilities";
 
 // aria-describedby targets for the "sharing server unavailable" explanation.
 const SHARE_UNAVAILABLE_ID = "project-menu-share-unavailable";
@@ -69,6 +73,7 @@ interface ProjectMenuProps {
   onOpenGallery: () => void;
   onImportQgisProject: () => void;
   onImportArcgisProject: () => void;
+  onImportLayerStyles: () => void;
   onOpenRecent: (path: string) => void;
   onOpenHistory: () => void;
   onSave: () => void;
@@ -77,6 +82,8 @@ interface ProjectMenuProps {
   onSaveAsTemplate?: () => void;
   onShare: () => void;
   onExportHtml: () => void;
+  onExportLayerStyles: () => void;
+  onExportLayers: () => void;
   onCollaborate: () => void;
   onPrintLayout: () => void;
   onOpenOfflineBasemap: () => void;
@@ -93,6 +100,7 @@ export function ProjectMenu({
   onOpenGallery,
   onImportQgisProject,
   onImportArcgisProject,
+  onImportLayerStyles,
   onOpenRecent,
   onOpenHistory,
   onSave,
@@ -101,12 +109,17 @@ export function ProjectMenu({
   onSaveAsTemplate,
   onShare,
   onExportHtml,
+  onExportLayerStyles,
+  onExportLayers,
   onCollaborate,
   onPrintLayout,
   onOpenOfflineBasemap,
 }: ProjectMenuProps) {
   const { t } = useTranslation();
   const projectPath = useAppStore((s) => s.projectPath);
+  // The offline-region export walks the basemap's style document to collect the
+  // tiles it needs, so it depends on the Style Spec rather than on the renderer.
+  const capabilities = useMapCapabilities();
   const recentProjects = useAppStore((s) => s.recentProjects);
   const forgetRecentProject = useAppStore((s) => s.forgetRecentProject);
   const clearRecentProjects = useAppStore((s) => s.clearRecentProjects);
@@ -133,6 +146,10 @@ export function ProjectMenu({
   const shareDeniedBy = capabilityNoticeId(SHARE_DENIED_ID, shareCapability);
   const exportDataDeniedBy = capabilityNoticeId(EXPORT_DATA_DENIED_ID, exportDataCapability);
   const exportImageDeniedBy = capabilityNoticeId(EXPORT_IMAGE_DENIED_ID, exportImageCapability);
+  // Everything in the Export submenu takes `export:data`, so a denial disables
+  // the trigger itself and explains it with a tooltip, as ProcessingMenu does:
+  // the foot-of-menu note is out of sight from inside the submenu.
+  const exportDataDeniedTitle = useCapabilityReason(exportDataCapability);
   // Two independent gates, and the deployment's comes first: the interface
   // profile is a decluttering preference the user can undo, while a capability
   // the deployment withheld is not on offer at all (issue #1673).
@@ -156,6 +173,13 @@ export function ProjectMenu({
         {t("toolbar.item.shareHostUnavailable")}
       </DropdownMenuLabel>
     ) : null;
+  // The Export submenu's entries, all gated on `export:data`. Each `name` is
+  // both the `project.<name>` menu id and the `toolbar.item.<name>Ellipsis` label.
+  const exportItems = [
+    { name: "exportHtml", onSelect: onExportHtml, Icon: FileCode2 },
+    { name: "exportLayerStyles", onSelect: onExportLayerStyles, Icon: Palette },
+    { name: "exportLayers", onSelect: onExportLayers, Icon: Layers },
+  ] as const;
   // Group-visibility flags so the separators between groups aren't left orphaned
   // when a whole group is hidden by the active profile.
   const showSaveGroup =
@@ -164,7 +188,7 @@ export function ProjectMenu({
     show("project.duplicate") ||
     show("project.saveAsTemplate") ||
     (!shareHidden && show("project.share")) ||
-    show("project.exportHtml") ||
+    exportItems.some((item) => show(`project.${item.name}`)) ||
     (collaborationEnabled && show("project.collaborate"));
   // Narrower than showSaveGroup, which also covers share/export/collaborate: the
   // `project:save` note must not render when only those siblings are on screen.
@@ -175,7 +199,8 @@ export function ProjectMenu({
     (show("project.saveAsTemplate") && Boolean(onSaveAsTemplate));
   // The two `export:data` entries sit in different groups, so their shared note
   // renders at the menu's foot and needs to know whether either is on screen.
-  const showExportDataActions = show("project.exportHtml") || show("project.offlineRegion");
+  const showExportMenu = exportItems.some((item) => show(`project.${item.name}`));
+  const showExportDataActions = showExportMenu || show("project.offlineRegion");
   // Same for the two `project:share` entries, which straddle Export HTML.
   const showShareActions =
     (!shareHidden && show("project.share")) ||
@@ -318,6 +343,10 @@ export function ProjectMenu({
                 <FileInput className="me-2 h-3.5 w-3.5" />
                 {t("toolbar.item.importArcgisProjectEllipsis")}
               </DropdownMenuItem>
+              <DropdownMenuItem onSelect={onImportLayerStyles}>
+                <Palette className="me-2 h-3.5 w-3.5" />
+                {t("toolbar.item.importLayerStylesEllipsis")}
+              </DropdownMenuItem>
             </DropdownMenuSubContent>
           </DropdownMenuSub>
         )}
@@ -382,15 +411,31 @@ export function ProjectMenu({
             {shareBrokenNote(SHARE_UNAVAILABLE_ID)}
           </>
         )}
-        {show("project.exportHtml") && (
-          <DropdownMenuItem
-            onSelect={onExportHtml}
-            disabled={!exportDataCapability.granted}
-            aria-describedby={exportDataDeniedBy}
-          >
-            <FileCode2 className="me-2 h-3.5 w-3.5" />
-            {t("toolbar.item.exportHtmlEllipsis")}
-          </DropdownMenuItem>
+        {showExportMenu && (
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger
+              disabled={!exportDataCapability.granted}
+              title={exportDataDeniedTitle}
+            >
+              <FileOutput className="h-3.5 w-3.5" />
+              {t("toolbar.menu.export")}
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent>
+              {exportItems.map(({ name, onSelect, Icon }) =>
+                show(`project.${name}`) ? (
+                  <DropdownMenuItem
+                    key={name}
+                    onSelect={onSelect}
+                    disabled={!exportDataCapability.granted}
+                    aria-describedby={exportDataDeniedBy}
+                  >
+                    <Icon className="me-2 h-3.5 w-3.5" />
+                    {t(`toolbar.item.${name}Ellipsis`)}
+                  </DropdownMenuItem>
+                ) : null,
+              )}
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
         )}
         {collaborationEnabled && show("project.collaborate") && (
           <DropdownMenuItem
@@ -419,7 +464,7 @@ export function ProjectMenu({
         {show("project.offlineRegion") && (
           <DropdownMenuItem
             onSelect={onOpenOfflineBasemap}
-            disabled={!exportDataCapability.granted}
+            disabled={!capabilities.styleSpec || !exportDataCapability.granted}
             aria-describedby={exportDataDeniedBy}
           >
             <HardDriveDownload className="me-2 h-3.5 w-3.5" />

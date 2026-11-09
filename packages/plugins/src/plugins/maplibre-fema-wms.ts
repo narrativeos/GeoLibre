@@ -5,8 +5,10 @@ import {
   type FemaWmsEventHandler,
 } from "maplibre-gl-fema-wms";
 import { useAppStore, type GeoLibreLayer } from "@geolibre/core";
+import { pluginDisplayTitle } from "../plugin-i18n";
 import type { GeoLibreAppAPI, GeoLibrePlugin } from "../types";
 import { mountMapControlInPanel, unmountMapControlFromPanel } from "./dockable-map-control";
+import { getControlMap } from "./style-map";
 import {
   createWebServiceStoreSync,
   layerTypeForTiles,
@@ -115,8 +117,14 @@ export const maplibreFemaWmsPlugin: GeoLibrePlugin = {
   id: "maplibre-gl-fema-wms",
   name: "FEMA NFHL",
   version: "0.1.2",
+  // Docks its panel and adds raster tile layers through the Style Spec API
+  // both 2D engines share; the engine adopts the layers under the control's
+  // own native ids on Mapbox as MapLibre's layer-sync does. On ArcGIS and the
+  // Cesium globe the control's style is only recorded and the engine draws
+  // the mirrored store layers from their tile URLs.
+  engines: ["maplibre", "mapbox", "arcgis", "cesium"],
   activate: (app: GeoLibreAppAPI) => {
-    if (!app.getMap?.() || !app.registerRightPanel || !app.openRightPanel) return false;
+    if (!getControlMap(app) || !app.registerRightPanel || !app.openRightPanel) return false;
     if (!femaWmsControl) {
       femaWmsControl = new FemaWmsControl(getFemaWmsControlOptions());
     }
@@ -124,7 +132,7 @@ export const maplibreFemaWmsPlugin: GeoLibrePlugin = {
     const activeControl = femaWmsControl;
     unregisterPanel = app.registerRightPanel({
       id: PANEL_ID,
-      title: "FEMA NFHL",
+      title: pluginDisplayTitle(app, "maplibre-gl-fema-wms", "FEMA NFHL"),
       dock: "replace-style",
       defaultWidth: 340,
       deactivatePluginOnClose: true,

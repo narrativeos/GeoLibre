@@ -10,7 +10,7 @@ import {
   type KGVisualization,
   type KnowledgeGraph,
 } from "@geolibre/core";
-import type { MapController } from "@geolibre/map";
+import type { MapEngine } from "@geolibre/map";
 import {
   Button,
   Dialog,
@@ -32,7 +32,7 @@ import { KG_EDITOR_TABS, type KgEditorTab } from "./types";
 import { saveTextFileWithFallback } from "../../lib/tauri-io";
 
 interface KnowledgeGraphEditorProps {
-  mapControllerRef: React.RefObject<MapController | null>;
+  mapControllerRef: React.RefObject<MapEngine | null>;
 }
 
 /**

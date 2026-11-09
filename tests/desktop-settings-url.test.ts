@@ -37,6 +37,7 @@ describe("desktop settings URL", () => {
           uiProfile: { enabled: true, hiddenMenus: ["help", "help"] },
           shareToken: "remote-token-must-not-load",
           cesiumIonToken: "remote-cesium-token-must-not-load",
+          mapboxAccessToken: "remote-mapbox-token-must-not-load",
           aiProfiles: [{ id: "remote", fieldValues: { API_KEY: "secret" } }],
           pluginManifestUrls: ["https://evil.example/plugin.json"],
           startup: { mode: "specific", projectPath: "/remote/path" },
@@ -55,6 +56,7 @@ describe("desktop settings URL", () => {
     assert.deepEqual(settings.uiProfile.hiddenMenus, ["help"]);
     assert.equal(settings.shareToken, "");
     assert.equal(settings.cesiumIonToken, "");
+    assert.equal(settings.mapboxAccessToken, "");
     assert.deepEqual(settings.aiProfiles, []);
     assert.deepEqual(settings.pluginManifestUrls, []);
     assert.equal(settings.startup.mode, "default");
@@ -82,7 +84,7 @@ describe("desktop settings URL", () => {
   });
 
   it("actually aborts a settings request after its timeout", async () => {
-    let signal: AbortSignal | null = null;
+    let signal = null as AbortSignal | null;
     const fetchImpl = ((_url: string, init?: RequestInit) => {
       signal = init?.signal ?? null;
       return new Promise<Response>((_resolve, reject) => {
@@ -90,10 +92,21 @@ describe("desktop settings URL", () => {
       });
     }) as typeof fetch;
 
-    await assert.rejects(
-      fetchDesktopSettings("https://example.com/stalled.json", { fetchImpl, timeoutMs: 5 }),
-      (error: Error) => error.name === "TimeoutError",
-    );
+    // AbortSignal.timeout()'s timer is unref'd, so it cannot hold the event loop
+    // open by itself, and the stalled fetch above settles only when that abort
+    // fires. With nothing else pending the loop drains first, the promise never
+    // settles, and the runner reports "Promise resolution is still pending but
+    // the event loop has already resolved" — taking the rest of the suite with
+    // it. A ref'd timer keeps the loop alive until the abort actually lands.
+    const keepAlive = setTimeout(() => {}, 1000);
+    try {
+      await assert.rejects(
+        fetchDesktopSettings("https://example.com/stalled.json", { fetchImpl, timeoutMs: 5 }),
+        (error: Error) => error.name === "TimeoutError",
+      );
+    } finally {
+      clearTimeout(keepAlive);
+    }
     assert.equal(signal?.aborted, true);
   });
 

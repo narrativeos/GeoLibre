@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page } from "./test";
 import { waitForMap } from "./helpers";
 
 // A Zarr store is a directory read key by key, so only a run through the real panel shows that the
@@ -149,8 +149,8 @@ test("a Zarr asset from a STAC item reaches the map as the chosen variable", asy
   await waitForMap(page);
 
   await page.getByRole("button", { name: "Plugins", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Web Services" }).click();
-  await page.getByRole("menuitem", { name: "STAC Catalogs" }).click();
+  await page.getByRole("menuitem", { name: "Web services" }).click();
+  await page.getByRole("menuitem", { name: "STAC catalogs" }).click();
   await page.getByPlaceholder("https://example.org/stac/").fill(API);
   await page.getByRole("button", { name: "Connect", exact: true }).click();
 

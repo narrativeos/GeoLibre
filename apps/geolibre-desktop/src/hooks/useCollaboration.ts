@@ -1,6 +1,8 @@
 import {
   applyProjectToStore,
   clearHistory,
+  DEFAULT_BASEMAP,
+  gateRegionalBasemap,
   serializeProject,
   useAppStore,
   type CollaborationMode,
@@ -10,13 +12,14 @@ import {
 } from "@geolibre/core";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { RefObject } from "react";
-import type { MapController } from "@geolibre/map";
-import type { Map as MapLibreMap, MapLibreEvent } from "maplibre-gl";
+import type { MapEngine } from "@geolibre/map";
 import i18n from "../i18n";
 import {
   buildCollaborationSnapshot,
   buildProjectEgressSnapshot,
 } from "../lib/build-project-snapshot";
+import { createBasemapEgressTracker } from "../lib/basemap-egress";
+import { notify } from "../lib/notify";
 import { projectChanged } from "../lib/project-broadcast-changed";
 import {
   CollabConnection,
@@ -65,14 +68,19 @@ export interface CollaborationApi {
 }
 
 export function useCollaboration(
-  mapControllerRef: RefObject<MapController | null>,
+  mapControllerRef: RefObject<MapEngine | null>,
+  mapReadyGeneration: number,
 ): CollaborationApi {
   const baseUrl = useMemo(() => resolveCollabBaseUrl(), []);
   const enabled = baseUrl !== null;
 
   const connRef = useRef<CollabConnection | null>(null);
   const teardownRef = useRef<(() => void) | null>(null);
+  const presenceTeardownRef = useRef<(() => void) | null>(null);
   const lastContentRef = useRef<string | null>(null);
+  // Carries a session regional basemap this deployment blocks back out
+  // unchanged, so this client's edits do not reset it for every other peer.
+  const basemapEgressRef = useRef(createBasemapEgressTracker());
   const revRef = useRef(0);
   const snapshotRequestRef = useRef(0);
   const selfIdRef = useRef<string | null>(null);
@@ -82,6 +90,8 @@ export function useCollaboration(
     resolve: () => void;
     reject: (error: Error) => void;
   } | null>(null);
+  const collaborationActive = useAppStore((state) => state.collaboration.isActive);
+  const primaryRenderer = useAppStore((state) => state.primaryRenderer);
 
   useEffect(
     () => () => {
@@ -91,6 +101,31 @@ export function useCollaboration(
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
+
+  // A welcome snapshot can swap the renderer after the socket connects. Bind
+  // presence after that commit, and rebind whenever a live session changes
+  // engines, instead of holding listeners on the destroyed initial canvas.
+  useEffect(() => {
+    if (!collaborationActive) {
+      presenceTeardownRef.current?.();
+      presenceTeardownRef.current = null;
+      return;
+    }
+    const frame = requestAnimationFrame(() => {
+      presenceTeardownRef.current?.();
+      const engine = mapControllerRef.current;
+      const conn = connRef.current;
+      presenceTeardownRef.current = engine && conn ? bindPresence(engine, conn) : null;
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      presenceTeardownRef.current?.();
+      presenceTeardownRef.current = null;
+    };
+    // bindPresence is deliberately local to this hook; renderer/session state
+    // is the lifecycle boundary for its DOM and camera listeners.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [collaborationActive, primaryRenderer, mapReadyGeneration, mapControllerRef]);
 
   const canEdit = (): boolean => {
     const c = useAppStore.getState().collaboration;
@@ -124,6 +159,7 @@ export function useCollaboration(
       return;
     }
     if (request !== snapshotRequestRef.current || !canEdit() || syncPausedRef.current) return;
+    project = basemapEgressRef.current.apply(project);
     const content = serializeProject(project);
     if (content === lastContentRef.current) return;
     lastContentRef.current = content;
@@ -135,7 +171,9 @@ export function useCollaboration(
     if (restoreTimerRef.current) clearTimeout(restoreTimerRef.current);
     restoreTimerRef.current = setTimeout(() => {
       restoreTimerRef.current = null;
-      useAppStore.setState((s) => ({ projectGeneration: s.projectGeneration + 1 }));
+      useAppStore.setState((s) => ({
+        projectGeneration: s.projectGeneration + 1,
+      }));
     }, 200);
   };
 
@@ -143,17 +181,46 @@ export function useCollaboration(
     const state = useAppStore.getState();
     const localView = mapControllerRef.current?.readView() ?? state.mapView;
     const merged = mergeInboundCollaborationProject(project, localView, state.projectPlugins);
+    // A deliberate exception to the regional-basemap prompt: the basemap is
+    // shared state of a session the user chose to join, so it applies without
+    // asking. A deployment block still applies, on the join and on every later
+    // snapshot (see docs/deployment-policy.md#regional-basemaps).
     if (initial) {
-      useAppStore
-        .getState()
-        .loadProject(merged, null, { rememberRecent: false, presenting: false });
+      useAppStore.getState().loadProject(merged, null, {
+        rememberRecent: false,
+        presenting: false,
+        trustBasemap: true,
+      });
     } else {
       const applied = applyProjectToStore(merged);
+      const gated = gateRegionalBasemap(
+        applied.basemapStyleUrl,
+        state.regionalBasemapPolicy,
+        DEFAULT_BASEMAP,
+        true,
+      );
+      applied.basemapStyleUrl = gated.styleUrl;
+      // A peer switched the session to a basemap this deployment blocks: say
+      // why this map differs, once per basemap rather than on every snapshot.
+      if (
+        gated.held === "blocked" &&
+        basemapEgressRef.current.withheldStyleUrl() !== merged.basemapStyleUrl
+      ) {
+        notify.info(i18n.t("regionalBasemap.blockedNotice"), {
+          dedupeKey: "regional-basemap-blocked",
+        });
+      }
+      // Keep the layers update and the (deferred) generation bump separate:
+      // bindNetcdfProfileSamplesToProject treats a bump that lands together
+      // with new layers as a project switch and clears the inspected samples.
       useAppStore.setState({ ...applied });
       clearHistory();
       scheduleRestore();
     }
-    lastContentRef.current = serializeProject(buildProjectEgressSnapshot(mapControllerRef));
+    basemapEgressRef.current.noteInbound(merged.basemapStyleUrl);
+    lastContentRef.current = serializeProject(
+      basemapEgressRef.current.apply(buildProjectEgressSnapshot(mapControllerRef)),
+    );
   };
 
   const handleMessage = (message: ServerMessage): void => {
@@ -256,7 +323,9 @@ export function useCollaboration(
       }
       case "invite-revoked": {
         const current = useAppStore.getState().collaboration.invites;
-        store.setCollaboration({ invites: current.filter((i) => i.token !== message.token) });
+        store.setCollaboration({
+          invites: current.filter((i) => i.token !== message.token),
+        });
         break;
       }
       case "session-config": {
@@ -272,9 +341,9 @@ export function useCollaboration(
       case "kicked": {
         disconnect();
         useAppStore.getState().resetCollaboration();
-        useAppStore
-          .getState()
-          .setCollaboration({ error: message.reason ?? "Removed from session." });
+        useAppStore.getState().setCollaboration({
+          error: message.reason ?? "Removed from session.",
+        });
         break;
       }
       case "error": {
@@ -326,40 +395,44 @@ export function useCollaboration(
       identityToken,
     });
 
-    const map = mapControllerRef.current?.getMap() ?? null;
-    const detachMap = map ? bindPresence(map, conn) : () => {};
-
     teardownRef.current = () => {
       if (debounce) clearTimeout(debounce);
       unsubscribe();
-      detachMap();
     };
   };
 
-  const bindPresence = (map: MapLibreMap, conn: CollabConnection): (() => void) => {
+  const bindPresence = (engine: MapEngine, conn: CollabConnection): (() => void) => {
+    const surface = engine.getRenderSurface();
+    if (!surface) return () => {};
+    const container = surface.getContainer();
     let lastCursor = 0;
-    const onMouseMove = (e: { lngLat: { lng: number; lat: number } }) => {
+    const onPointerMove = (event: PointerEvent) => {
       const now = Date.now();
       if (now - lastCursor < CURSOR_THROTTLE_MS) return;
       lastCursor = now;
-      conn.send({ type: "presence", cursor: { lng: e.lngLat.lng, lat: e.lngLat.lat } });
+      const bounds = container.getBoundingClientRect();
+      const lngLat = surface.unproject([event.clientX - bounds.left, event.clientY - bounds.top]);
+      if (lngLat)
+        conn.send({
+          type: "presence",
+          cursor: lngLat,
+          view: engine.readView(),
+        });
     };
-    const onMouseOut = () => conn.send({ type: "presence", cursor: null });
-    // The token rides along as `eventData` on the flight simulator's camera
-    // calls, so it is an extra field on a real `moveend` event rather than a
-    // standalone shape — v6's listener types reject the latter.
-    const onMoveEnd = (event?: MapLibreEvent & { flightCameraToken?: number }) => {
-      if (event?.flightCameraToken !== undefined) return;
-      conn.send({ type: "presence", view: mapControllerRef.current?.readView() ?? null });
+    const onPointerLeave = () =>
+      conn.send({ type: "presence", cursor: null, view: engine.readView() });
+    const onCameraIdle = (event?: { storyCamera: boolean }) => {
+      if (event?.storyCamera) return;
+      conn.send({ type: "presence", view: engine.readView() });
     };
-    map.on("mousemove", onMouseMove);
-    map.on("mouseout", onMouseOut);
-    map.on("moveend", onMoveEnd);
-    onMoveEnd();
+    container.addEventListener("pointermove", onPointerMove);
+    container.addEventListener("pointerleave", onPointerLeave);
+    const detachCameraIdle = engine.onCameraIdle(onCameraIdle);
+    onCameraIdle();
     return () => {
-      map.off("mousemove", onMouseMove);
-      map.off("mouseout", onMouseOut);
-      map.off("moveend", onMoveEnd);
+      container.removeEventListener("pointermove", onPointerMove);
+      container.removeEventListener("pointerleave", onPointerLeave);
+      detachCameraIdle();
     };
   };
 
@@ -374,6 +447,7 @@ export function useCollaboration(
     syncPausedRef.current = false;
     selfIdRef.current = crypto.randomUUID();
     lastContentRef.current = null;
+    basemapEgressRef.current.reset();
     revRef.current = 0;
 
     const normalizedCode = sessionId.trim().toUpperCase();
@@ -420,9 +494,10 @@ export function useCollaboration(
             const p = pendingConnectRef.current;
             pendingConnectRef.current = null;
             conn.close();
-            useAppStore
-              .getState()
-              .setCollaboration({ connecting: false, error: "Could not connect to the session." });
+            useAppStore.getState().setCollaboration({
+              connecting: false,
+              error: "Could not connect to the session.",
+            });
             p.reject(new Error("Could not connect to the session."));
           }
         },
@@ -434,6 +509,8 @@ export function useCollaboration(
 
   const disconnect = (): void => {
     snapshotRequestRef.current += 1;
+    presenceTeardownRef.current?.();
+    presenceTeardownRef.current = null;
     teardownRef.current?.();
     teardownRef.current = null;
     if (pendingConnectRef.current) {
@@ -488,7 +565,11 @@ export function useCollaboration(
   }, []);
 
   const setParticipantMode = useCallback((clientId: string, canEditFlag: boolean) => {
-    connRef.current?.send({ type: "set-participant-mode", clientId, canEdit: canEditFlag });
+    connRef.current?.send({
+      type: "set-participant-mode",
+      clientId,
+      canEdit: canEditFlag,
+    });
   }, []);
 
   const mintInvite = useCallback((role: CollaborationMode, maxUses?: number) => {

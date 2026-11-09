@@ -13,7 +13,7 @@ import {
   type KGEdge,
   type KGNode,
 } from "@geolibre/core";
-import type { MapController } from "@geolibre/map";
+import type { MapEngine } from "@geolibre/map";
 import { Button, ScrollArea } from "@geolibre/ui";
 import { GripHorizontal, GripVertical, Network, X, ChevronUp, ChevronDown, Link, Link2Off } from "lucide-react";
 import { Graph } from "@antv/g6";
@@ -22,7 +22,7 @@ import { clamp } from "../../lib/clamp";
 import { PANEL_RESIZE_END_EVENT, PANEL_RESIZE_START_EVENT } from "../../lib/panel-resize";
 
 interface KnowledgeGraphVizProps {
-  mapControllerRef: React.RefObject<MapController | null>;
+  mapControllerRef: React.RefObject<MapEngine | null>;
 }
 
 /** The 8 resize directions for the panel's edges and corners. */

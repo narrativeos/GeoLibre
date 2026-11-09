@@ -39,13 +39,19 @@ import {
   decodePolylineDetailed,
   earthLengthToBody,
   encodePolyline,
-  getActiveBodyRadiusRatio,
+  getActiveEllipsoid,
+  horizontalBbox,
   layerJoinKey,
   type GeoLibreLayer,
-} from "@geolibre/core";
+} from "@geolibre/core/worker-safe";
+import {
+  centralAngle,
+  geodesicDistance,
+  geodesicRadiusBounds,
+  isLonLat,
+  withinGeodesicDistance,
+} from "@geolibre/core/geodesic";
 import type { GeometryFamily, ProcessingAlgorithm, ProcessingContext } from "./types";
-import { createDggsGridTool, dggsBinPointsTool, dggsCompactTool } from "./dggs-tools";
-import { TOPOLOGY_TOOLS } from "./topology-tools";
 
 /** Upper bound on input×overlay pairs for the main-thread pairwise loops. */
 export const MAX_CLIENT_PAIRS = 250_000;
@@ -200,6 +206,157 @@ function computeStat(nums: number[], statistic: string): number | null {
   return null;
 }
 
+/** Which side of a feature's boundary {@link bufferTool} keeps. */
+type BufferSide = "outside" | "inside" | "both";
+
+const BUFFER_SIDES = new Set<BufferSide>(["outside", "inside", "both"]);
+
+/** Distance units {@link bufferTool} accepts, in turf's own vocabulary. */
+type BufferUnits = "kilometers" | "meters" | "miles";
+
+const BUFFER_UNITS = new Set<BufferUnits>(["kilometers", "meters", "miles"]);
+
+/**
+ * Values both engines read as a boolean parameter, matched case-insensitively
+ * after trimming. Plain truthiness cannot be shared: `Boolean([])` is `true`
+ * while Python's `bool([])` is `False`, and a checkbox that reached the tool as
+ * the *string* `"false"` (a query string, a CSV batch row, a replayed history
+ * entry) is truthy in both languages, which is the opposite of what the caller
+ * meant. Spelling the accepted words out keeps the two engines on one reading
+ * and turns a typo into an error instead of a silent dissolve.
+ */
+const TRUE_STRINGS = new Set(["true", "1", "yes", "on"]);
+
+const FALSE_STRINGS = new Set(["", "false", "0", "no", "off"]);
+
+/**
+ * Read a checkbox parameter the way `vector_ops._boolean_param` does.
+ *
+ * An absent or null value is the unchecked default; a JSON boolean passes
+ * through; a finite number is its zero/non-zero truthiness; a string must be
+ * one of {@link TRUE_STRINGS}/{@link FALSE_STRINGS}. Anything else (an array,
+ * an object, NaN) returns `null` so the caller can reject it rather than pick a
+ * coercion the other engine does not share.
+ *
+ * @param raw - The raw parameter value as it arrived from the caller.
+ * @returns The boolean, or `null` when the value is not a boolean at all.
+ */
+export function booleanParam(raw: unknown): boolean | null {
+  if (raw == null) return false;
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw !== 0 : null;
+  if (typeof raw === "string") {
+    const text = raw.trim().toLowerCase();
+    if (TRUE_STRINGS.has(text)) return true;
+    if (FALSE_STRINGS.has(text)) return false;
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Python's decimal-float grammar, which `Number()` does not share.
+ *
+ * `Number()` reads JavaScript's `0x`/`0b`/`0o` bases (`Number("0x10")` is 16)
+ * and whitespace-only input (`Number("  ")` is 0), where Python's `float()`
+ * raises on all of them — so a string distance that the sidecar rejects would
+ * otherwise buffer happily on the client. This is deliberately the narrower of
+ * the two grammars: it also rejects Python's digit separators (`float("1_000")`
+ * is 1000, `Number("1_000")` is `NaN`), which both engines then refuse.
+ */
+const DECIMAL_NUMBER = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
+
+/**
+ * A buffered feature, or `null` when the operation left nothing behind.
+ *
+ * An inward buffer erodes a polygon and can consume it entirely; on a point or
+ * line, which has no interior, it always does. jsts answers with an empty
+ * geometry rather than nothing at all, so an emptied feature reaches us as a
+ * polygon with zero rings — a shape no renderer can draw and every downstream
+ * tool has to special-case. Drop those here instead.
+ */
+function nonEmptyBuffer(result: Feature | undefined | null): Feature | null {
+  const geometry = result?.geometry as Polygon | MultiPolygon | undefined;
+  if (!geometry || !hasPositions(geometry.coordinates)) return null;
+  return result as Feature;
+}
+
+/**
+ * Whether a GeoJSON coordinate array holds at least one real position.
+ *
+ * Zero rings is the shape jsts usually returns for an emptied geometry, but not
+ * the only one: a `Polygon` can come back with a single *empty* ring
+ * (`[[]]`), and a `MultiPolygon` with several individually degenerate parts —
+ * both of which have a non-zero `coordinates.length` while still being
+ * undrawable. Recursing to the first number catches every arity.
+ *
+ * Exported for tests: turf rejects a degenerate geometry on the way *in*
+ * ("coordinates must contain numbers"), so this guard's job is to catch one
+ * coming back *out* and cannot be reached through the tool's own parameters.
+ */
+export function hasPositions(coordinates: unknown): boolean {
+  if (!Array.isArray(coordinates) || coordinates.length === 0) return false;
+  if (typeof coordinates[0] === "number") return true;
+  return coordinates.some(hasPositions);
+}
+
+/**
+ * Buffer one feature on the requested side of its boundary.
+ *
+ * `outside` grows the feature (the historical behavior), `inside` shrinks it by
+ * buffering with a negative radius, and `both` keeps only the band within
+ * `radius` of the boundary — the grown shape with the eroded one cut back out.
+ *
+ * For `both` on a feature with no interior left to erode (a point, a line, or a
+ * polygon thinner than twice the radius) the grown shape *is* the band, so it is
+ * returned whole rather than treated as a failure.
+ */
+function bufferOneFeature(
+  feature: Feature,
+  radius: number,
+  side: BufferSide,
+  units: BufferUnits,
+): Feature | null {
+  const options = { units };
+  if (side === "inside") return nonEmptyBuffer(buffer(feature, -radius, options));
+  const outer = nonEmptyBuffer(buffer(feature, radius, options));
+  if (side === "outside" || !outer) return outer;
+  const inner = nonEmptyBuffer(buffer(feature, -radius, options));
+  if (!inner) return outer;
+  const band = difference(
+    featureCollection([
+      outer as Feature<Polygon | MultiPolygon>,
+      inner as Feature<Polygon | MultiPolygon>,
+    ]),
+  );
+  const kept = nonEmptyBuffer(band as Feature | null);
+  // turf carries the first input's properties through, but that input is our own
+  // intermediate buffer — restore the source feature's attributes explicitly.
+  return kept ? { ...kept, properties: feature.properties ?? {} } : null;
+}
+
+/**
+ * Merge every buffered feature into one, dissolving the overlaps between them.
+ *
+ * The merged ring belongs to no single input feature, so the result carries no
+ * attributes — the same shape the GeoPandas engine's `union_all` produces. Only
+ * `null` when the union collapses to nothing; a throw from polyclip is left to
+ * the caller, which reports it the way the Python engine's raise does.
+ *
+ * @param features - The buffered polygons, at least one.
+ * @returns The single merged feature, or `null` when nothing is left.
+ */
+function dissolveBuffers(features: Feature[]): Feature | null {
+  const polys = features as Feature<Polygon | MultiPolygon>[];
+  // turf's union throws on a single geometry ("Must have at least 2
+  // geometries"), and one buffer is already its own dissolve.
+  const merged = polys.length === 1 ? polys[0] : union(featureCollection(polys));
+  const kept = nonEmptyBuffer(merged as Feature | null);
+  // The single `properties: {}` — the lone-buffer branch carries the source
+  // feature's attributes in, so clearing them has to happen here either way.
+  return kept ? { ...kept, properties: {} } : null;
+}
+
 export const bufferTool: ProcessingAlgorithm = {
   id: "buffer",
   name: "Buffer",
@@ -228,21 +385,163 @@ export const bufferTool: ProcessingAlgorithm = {
         { value: "miles", label: "Miles" },
       ],
     },
+    {
+      id: "side",
+      label: "Buffer side",
+      type: "select",
+      default: "outside",
+      description:
+        "Outside grows each feature, Inside shrinks it, and Both keeps the zone within the distance on either side of its boundary. Inside needs polygon input — a point or line has no interior to buffer into.",
+      options: [
+        { value: "outside", label: "Outside (grow)" },
+        { value: "inside", label: "Inside (shrink)" },
+        { value: "both", label: "Both sides" },
+      ],
+    },
+    {
+      id: "dissolve",
+      label: "Dissolve result",
+      type: "boolean",
+      default: false,
+      description:
+        "Merge the buffers into one feature and dissolve the overlaps between them. The merged shape belongs to no input feature, so attributes are dropped; to dissolve by an attribute, run the Dissolve tool on the result.",
+    },
   ],
   run: (ctx) => {
     const fc = requireFeatures(ctx);
     if (!fc) return;
+    // Validate in the Python engine's order (`_buffer`: units, then side, then
+    // distance finiteness, then distance sign) so a call with several bad
+    // parameters at once gets the same first error from both engines, not just
+    // the same accept/reject verdict.
+    const rawUnits = ctx.parameters.units;
+    const units = (rawUnits == null ? "kilometers" : String(rawUnits)) as BufferUnits;
+    if (!BUFFER_UNITS.has(units)) {
+      // turf throws on a unit it does not know, and the per-feature `try`/`catch`
+      // below would swallow that into the `Skipped` count — reporting a
+      // successful run that buffered nothing where the Python engine raises
+      // "Unknown unit". Reject up front so the two engines agree.
+      ctx.log(`Error: unknown unit '${units}'; expected ${[...BUFFER_UNITS].join(", ")}`);
+      return;
+    }
+    // Only a missing `side` defaults; an explicitly empty one falls through to
+    // the check below, matching the Python engine (and the way an empty `units`
+    // reaches its own lookup there). Direction is a deliberate choice, so a
+    // caller that sends a blank one gets an error rather than a silent grow.
+    const rawSide = ctx.parameters.side;
+    const side = (rawSide == null ? "outside" : String(rawSide)) as BufferSide;
+    if (!BUFFER_SIDES.has(side)) {
+      // Reject rather than fall back, so the client and Python engines answer a
+      // bad `side` the same way (see tests/fixtures/vector/SPEC.md).
+      ctx.log(`Error: unknown buffer side '${side}'; expected ${[...BUFFER_SIDES].join(", ")}`);
+      return;
+    }
+    // Checked before the distance, so a call with a bad dissolve flag and a bad
+    // distance reports the same first error from both engines.
+    const dissolveResult = booleanParam(ctx.parameters.dissolve);
+    if (dissolveResult === null) {
+      ctx.log("Error: buffer dissolve must be true or false");
+      return;
+    }
+    const rawDistance = ctx.parameters.distance;
+    // `numberParam` folds a non-finite or unparseable value into its fallback,
+    // which would hand a programmatic caller a silent 1-unit buffer where the
+    // Python engine raises. Check the raw parameter so both engines reject it.
+    // A string is held to Python's grammar rather than `Number()`'s (see
+    // DECIMAL_NUMBER), so `"0x10"` and `"  "` are rejected here the way
+    // `float()` rejects them there. An *empty* string is the one case both
+    // engines already agree on — `"" or 0` is 0 in Python — so it falls
+    // through to `numberParam`.
+    // A distance must be a number or a numeric string. Anything else is caller
+    // error, and the two languages coerce it differently enough that letting it
+    // through diverges: `Number(false)` is 0 and `Number([5])` is 5 (both of
+    // which `numberParam` then discards for the fallback 1), while Python's
+    // `raw or 0` reads `false`/`[]`/`{}` as 0 and raises on `[5]`. Rejecting the
+    // type outright is the only reading both engines share.
+    const distanceType = typeof rawDistance;
+    const badDistanceType = distanceType !== "number" && distanceType !== "string";
+    const badDistanceString =
+      typeof rawDistance === "string" && rawDistance !== "" && !DECIMAL_NUMBER.test(rawDistance);
+    if (
+      rawDistance != null &&
+      (badDistanceType || badDistanceString || !Number.isFinite(Number(rawDistance)))
+    ) {
+      ctx.log("Error: buffer distance must be a finite number");
+      return;
+    }
     const distance = numberParam(ctx, "distance", 1);
-    const units = (ctx.parameters.units as string) || "kilometers";
+    if (distance < 0) {
+      // The dialog's `min: 0` binds the form, not a programmatic caller (Model
+      // Builder, the assistant, a replayed history entry). Reject rather than
+      // erode: direction belongs to `side`, and the Python engine already
+      // answers a negative distance this way.
+      ctx.log("Error: buffer distance must be >= 0; use the buffer side to buffer inward");
+      return;
+    }
     // turf bakes in Earth's radius, so the requested distance would lay out as
     // Earth ground on a Moon/Mars project. Convert to the Earth-equivalent that
     // spans the same distance on this body (GeoLibre#1128) — a no-op on Earth.
-    const buffered = buffer(fc, bodyLengthToEarth(distance), {
-      units: units as "kilometers" | "meters" | "miles",
-    });
-    const features = ((buffered?.features ?? []) as Feature[]).filter((f) => Boolean(f?.geometry));
-    ctx.log(`Buffered ${features.length} feature(s) by ${distance} ${units}`);
-    ctx.addResultLayer?.("Buffer", featureCollection(features));
+    const radius = bodyLengthToEarth(distance);
+    const features: Feature[] = [];
+    let dropped = 0;
+    let failed = 0;
+    for (const feature of fc.features) {
+      // A null-geometry feature counts as dropped, not skipped in silence: the
+      // Python engine loads it into the GeoDataFrame and its `isna()` filter
+      // reports it, so counting it here keeps the two engines' totals equal.
+      if (!feature?.geometry) {
+        dropped += 1;
+        continue;
+      }
+      let buffered: Feature | null = null;
+      try {
+        buffered = bufferOneFeature(feature, radius, side, units);
+      } catch {
+        // jsts can throw on a degenerate or self-intersecting geometry — the
+        // erosion step in `inside`/`both` is a new way to produce one. Report
+        // it separately from an empty result (the geometry was not buffered
+        // away, it could not be buffered at all) rather than let it abort the
+        // whole batch and discard every feature already buffered.
+        failed += 1;
+        continue;
+      }
+      if (buffered) features.push(buffered);
+      else dropped += 1;
+    }
+    // Dissolve before logging anything: the Python engine returns its messages
+    // only on success, so a failed dissolve must not leave a "Buffered N" line
+    // behind on the client either.
+    let output = featureCollection(features);
+    const didDissolve = dissolveResult && features.length > 0;
+    if (didDissolve) {
+      let merged: Feature | null = null;
+      try {
+        merged = dissolveBuffers(features);
+      } catch {
+        // polyclip can throw on a self-intersecting union, the way the
+        // GeoPandas engine's `union_all` can — fail the run rather than hand
+        // back the undissolved buffers the caller did not ask for.
+        merged = null;
+      }
+      if (!merged) {
+        ctx.log("Error: unable to dissolve the buffered features");
+        return;
+      }
+      output = featureCollection([merged]);
+    }
+    ctx.log(`Buffered ${features.length} feature(s) by ${distance} ${units} (${side})`);
+    if (dropped > 0) {
+      // Deliberately not "the inward buffer": an outward buffer also drops a
+      // feature whose geometry is missing or degenerate enough to come back empty.
+      ctx.log(`Dropped ${dropped} feature(s) the buffer left empty`);
+    }
+    if (failed > 0) {
+      ctx.log(`Skipped ${failed} feature(s) the buffer could not process`);
+    }
+    if (didDissolve) {
+      ctx.log(`Dissolved ${features.length} buffer(s) into 1 feature`);
+    }
+    ctx.addResultLayer?.("Buffer", output);
   },
 };
 
@@ -2116,7 +2415,12 @@ export const gridTool: ProcessingAlgorithm = {
         ctx.log('Error: parameter "layer" has no GeoJSON features');
         return;
       }
-      bounds = bbox(layer.geojson) as [number, number, number, number];
+      const layerBounds = horizontalBbox(bbox(layer.geojson));
+      if (!layerBounds) {
+        ctx.log('Error: parameter "layer" has no usable extent');
+        return;
+      }
+      bounds = layerBounds;
       // Guard the layer path like the viewport/bbox paths: a zero-area extent
       // (e.g. a single-point layer, west === east) or an antimeridian-spanning
       // one (west > east) would otherwise make cols/rows zero or negative,
@@ -2263,13 +2567,14 @@ export const voronoiTool: ProcessingAlgorithm = {
     // Both diagrams are undefined for collinear/coincident points (a zero-area
     // bounding box). Turf's tin/voronoi would throw or return nothing; bail with
     // a clear message instead. Mirrors the backend guard.
-    const [minX, minY, maxX, maxY] = bbox(pointsFc) as [number, number, number, number];
-    if (minX === maxX || minY === maxY) {
+    const pointsBox = horizontalBbox(bbox(pointsFc));
+    if (!pointsBox || pointsBox[0] === pointsBox[2] || pointsBox[1] === pointsBox[3]) {
       ctx.log(
         "Error: the points are collinear or coincident; Voronoi / Delaunay needs points that span an area",
       );
       return;
     }
+    const [minX, minY, maxX, maxY] = pointsBox;
     if (kind === "delaunay") {
       const result = tin(pointsFc);
       // The bbox guard above catches axis-aligned collinearity; diagonally
@@ -2310,6 +2615,12 @@ export const voronoiTool: ProcessingAlgorithm = {
 /** Linear/angular units shared by the sector and proximity tools. */
 const LINEAR_UNITS = new Set(["kilometers", "meters", "miles"]);
 type LinearUnit = "kilometers" | "meters" | "miles";
+/** Metres in one of each {@link LINEAR_UNITS} unit (the international mile). */
+const METERS_PER_LINEAR_UNIT: Record<LinearUnit, number> = {
+  kilometers: 1000,
+  meters: 1,
+  miles: 1609.344,
+};
 
 /**
  * Read a feature property as a finite number, or null when it is missing or
@@ -2373,11 +2684,22 @@ function collectTimedPoints(
   fc: FeatureCollection,
   timeField: string,
   idField: string | undefined,
-): { groups: Map<string, TimedPoint[]>; skipped: number; skippedNoId: number } {
+): {
+  groups: Map<string, TimedPoint[]>;
+  skipped: number;
+  skippedNoId: number;
+  skippedPosition: number;
+} {
   const groups = new Map<string, TimedPoint[]>();
   let skipped = 0;
   let skippedNoId = 0;
+  let skippedPosition = 0;
   for (const point of collectPoints(fc)) {
+    // A latitude beyond ±90° has no geodesic distance (GeographicLib gives NaN).
+    if (!isLonLat(point.geometry.coordinates)) {
+      skippedPosition += 1;
+      continue;
+    }
     const time = parseTimestamp(point.properties?.[timeField]);
     if (time === null) {
       skipped += 1;
@@ -2406,7 +2728,7 @@ function collectTimedPoints(
     else groups.set(key, [entry]);
   }
   for (const bucket of groups.values()) bucket.sort((a, b) => a.time - b.time);
-  return { groups, skipped, skippedNoId };
+  return { groups, skipped, skippedNoId, skippedPosition };
 }
 
 export const cellSectorsTool: ProcessingAlgorithm = {
@@ -2614,17 +2936,19 @@ export const trajectorySpeedTool: ProcessingAlgorithm = {
       ctx.log(`Error: unknown speed units '${speedUnits}'`);
       return;
     }
-    const { groups, skipped, skippedNoId } = collectTimedPoints(fc, timeField, idField);
+    const { groups, skipped, skippedNoId, skippedPosition } = collectTimedPoints(
+      fc,
+      timeField,
+      idField,
+    );
     const segments: Feature<LineString>[] = [];
-    // turf measures on Earth; rescale to this body's ground distance
-    // (GeoLibre#1128) so the derived speeds are correct off Earth too. Read the
-    // ratio once rather than per segment.
-    const bodyRatio = getActiveBodyRadiusRatio();
+    const ellipsoid = getActiveEllipsoid();
     for (const [key, pts] of groups) {
       for (let i = 1; i < pts.length; i += 1) {
         const a = pts[i - 1];
         const b = pts[i];
-        const meters = distance(a.coord, b.coord, { units: "meters" }) * bodyRatio;
+        // On the active body's ellipsoid, so speeds are correct off Earth too.
+        const meters = geodesicDistance(a.coord, b.coord, ellipsoid);
         const seconds = (b.time - a.time) / 1000;
         // Equal timestamps (the only non-positive gap after sorting) give an
         // undefined speed; emit the segment with null rather than Infinity.
@@ -2646,6 +2970,7 @@ export const trajectorySpeedTool: ProcessingAlgorithm = {
     }
     if (skipped) ctx.log(`Skipped ${skipped} point(s) with no parseable time`);
     if (skippedNoId) ctx.log(`Skipped ${skippedNoId} point(s) with no '${idField}' value`);
+    if (skippedPosition) ctx.log(`Skipped ${skippedPosition} point(s) with an invalid position`);
     if (!segments.length) {
       ctx.log("Error: need at least two timed fixes in a target to build a segment");
       return;
@@ -2664,9 +2989,11 @@ export const trajectorySpeedTool: ProcessingAlgorithm = {
 
 /**
  * Point cap for the stop scan. The scan re-anchors on every non-stop advance
- * (see the loop below), so its worst case is O(n²) Haversine calls on the UI
- * thread. 5,000 points bounds that to ~12.5M calls (~1-2 s) in the degenerate
- * case; the typical case is far cheaper because a formed stop jumps the anchor.
+ * (see the loop below), so its worst case is O(n²) distance checks on the UI
+ * thread. Each check is decided from a haversine bound and reaches the geodesic
+ * (about 1 µs) only near the threshold. 5,000 points bounds that to ~12.5M
+ * checks in the degenerate case; the typical case is far cheaper because a
+ * formed stop jumps the anchor.
  * Larger inputs get a clear "split the layer" error rather than a frozen tab.
  */
 const STOPS_MAX_POINTS = 5_000;
@@ -2750,7 +3077,11 @@ export const detectStopsTool: ProcessingAlgorithm = {
       return;
     }
     const minDurationMs = numberParam(ctx, "minDuration", 60) * 1000;
-    const { groups, skipped, skippedNoId } = collectTimedPoints(fc, timeField, idField);
+    const { groups, skipped, skippedNoId, skippedPosition } = collectTimedPoints(
+      fc,
+      timeField,
+      idField,
+    );
     let totalPoints = 0;
     for (const pts of groups.values()) totalPoints += pts.length;
     if (totalPoints === 0) {
@@ -2764,10 +3095,11 @@ export const detectStopsTool: ProcessingAlgorithm = {
       return;
     }
     const stops: Feature<Point>[] = [];
-    // Convert the threshold into turf's Earth-based units once, rather than
-    // converting every measured distance inside the O(n²) scan below
-    // (GeoLibre#1128). Equivalent comparison, no per-iteration ellipsoid lookup.
-    const maxTurfDistance = bodyLengthToEarth(maxDistance);
+    // Convert the threshold to metres once, rather than converting every
+    // measured distance inside the O(n²) scan below.
+    const maxMeters = maxDistance * METERS_PER_LINEAR_UNIT[distanceUnits as LinearUnit];
+    const ellipsoid = getActiveEllipsoid();
+    const bounds = geodesicRadiusBounds(ellipsoid);
     for (const [key, pts] of groups) {
       let i = 0;
       while (i < pts.length) {
@@ -2782,9 +3114,7 @@ export const detectStopsTool: ProcessingAlgorithm = {
         // absorbed into a single stop.
         while (
           j < pts.length &&
-          distance(pts[i].coord, pts[j].coord, {
-            units: distanceUnits as LinearUnit,
-          }) <= maxTurfDistance
+          withinGeodesicDistance(pts[i].coord, pts[j].coord, maxMeters, ellipsoid, bounds)
         ) {
           j += 1;
         }
@@ -2828,6 +3158,7 @@ export const detectStopsTool: ProcessingAlgorithm = {
     }
     if (skipped) ctx.log(`Skipped ${skipped} point(s) with no parseable time`);
     if (skippedNoId) ctx.log(`Skipped ${skippedNoId} point(s) with no '${idField}' value`);
+    if (skippedPosition) ctx.log(`Skipped ${skippedPosition} point(s) with an invalid position`);
     ctx.log(`Detect stops: found ${stops.length} stop(s) across ${groups.size} target(s)`);
     ctx.addResultLayer?.("Stops", featureCollection(stops));
   },
@@ -2835,8 +3166,9 @@ export const detectStopsTool: ProcessingAlgorithm = {
 
 /**
  * Worst-case pair cap for the space-time proximity scan. Each pair within the
- * time window costs one Haversine call on the UI thread, so this bounds the
- * absolute worst case (all points inside the window) to ~2M calls (~1s). Typical
+ * time window costs one distance check on the UI thread: a haversine bound, and
+ * the geodesic (about 1 µs) only near the threshold. This bounds the absolute
+ * worst case (all points inside the window) to ~2M checks. Typical
  * runs are far cheaper because the time-sorted loop breaks out once the gap is
  * exceeded; the cap only rejects layers whose worst case would freeze the tab.
  */
@@ -2947,7 +3279,13 @@ export const spaceTimeProximityTool: ProcessingAlgorithm = {
       [];
     let skipped = 0;
     let skippedNoId = 0;
+    let skippedPosition = 0;
     for (const point of collectPoints(fc)) {
+      // A latitude beyond ±90° has no geodesic distance (GeographicLib gives NaN).
+      if (!isLonLat(point.geometry.coordinates)) {
+        skippedPosition += 1;
+        continue;
+      }
       const time = parseTimestamp(point.properties?.[timeField]);
       if (time === null) {
         skipped += 1;
@@ -2999,21 +3337,23 @@ export const spaceTimeProximityTool: ProcessingAlgorithm = {
     // Sort by time so the inner loop can stop once the time gap is exceeded.
     timed.sort((a, b) => a.time - b.time);
     const pairs: Feature<LineString>[] = [];
-    // As in stop detection: convert the threshold into turf's Earth-based units
-    // once so the O(n²) candidate scan does no per-iteration conversion
-    // (GeoLibre#1128). Only the pairs that survive the test are converted back
-    // to this body's ground distance for the reported `distance` property.
-    const maxTurfDistance = bodyLengthToEarth(maxDistance);
+    // As in stop detection: compare in metres so the O(n²) candidate scan does
+    // no per-iteration conversion. Only the pairs that survive the test are
+    // converted back to the chosen units for the reported `distance` property.
+    const metersPerUnit = METERS_PER_LINEAR_UNIT[distanceUnits as LinearUnit];
+    const maxMeters = maxDistance * metersPerUnit;
+    // Pairs whose lower bound is already past the threshold skip the geodesic.
+    const ellipsoid = getActiveEllipsoid();
+    const minRadius = geodesicRadiusBounds(ellipsoid).min;
     for (let i = 0; i < n; i += 1) {
       for (let j = i + 1; j < n; j += 1) {
         const dt = timed[j].time - timed[i].time; // >= 0 (sorted)
         if (dt > maxTimeMs) break; // later j only widens the gap
         if (idField && timed[i].id === timed[j].id) continue;
-        const turfDistance = distance(timed[i].coord, timed[j].coord, {
-          units: distanceUnits as LinearUnit,
-        });
-        if (turfDistance > maxTurfDistance) continue;
-        const dist = earthLengthToBody(turfDistance);
+        if (centralAngle(timed[i].coord, timed[j].coord) * minRadius > maxMeters) continue;
+        const meters = geodesicDistance(timed[i].coord, timed[j].coord, ellipsoid);
+        if (meters > maxMeters) continue;
+        const dist = meters / metersPerUnit;
         pairs.push({
           type: "Feature",
           properties: {
@@ -3033,6 +3373,7 @@ export const spaceTimeProximityTool: ProcessingAlgorithm = {
     }
     if (skipped) ctx.log(`Skipped ${skipped} point(s) with no parseable time`);
     if (skippedNoId) ctx.log(`Skipped ${skippedNoId} point(s) with no '${idField}' value`);
+    if (skippedPosition) ctx.log(`Skipped ${skippedPosition} point(s) with an invalid position`);
     ctx.log(
       `Space-time proximity: found ${pairs.length} pair(s) within ${maxDistance} ${distanceUnits} and ${maxTimeValue} ${timeUnits}`,
     );
@@ -3382,76 +3723,3 @@ export const encodePolylineTool: ProcessingAlgorithm = {
     ctx.addResultLayer?.("Encoded polylines", featureCollection(outFeatures));
   },
 };
-
-export const VECTOR_TOOLS: ProcessingAlgorithm[] = [
-  bufferTool,
-  centroidsTool,
-  convexHullTool,
-  dissolveTool,
-  boundingBoxTool,
-  simplifyTool,
-  clipTool,
-  intersectionTool,
-  differenceTool,
-  unionTool,
-  spatialJoinTool,
-  attributeJoinTool,
-  selectByValueTool,
-  selectByLocationTool,
-  randomExtractTool,
-  reprojectTool,
-  explodeTool,
-  aggregateTool,
-  smoothTool,
-  extractVerticesTool,
-  pointsAlongGeometryTool,
-  gridTool,
-  voronoiTool,
-  cellSectorsTool,
-  decodePolylineTool,
-  encodePolylineTool,
-  createDggsGridTool,
-  dggsBinPointsTool,
-  dggsCompactTool,
-  // Movement & time tools come after DGGS so the dialog's group order (derived
-  // from this array) matches the Processing → Vector menu order.
-  trajectorySpeedTool,
-  detectStopsTool,
-  spaceTimeProximityTool,
-  mergeLayersTool,
-  // Data-quality tools (validity + topology rules) last, matching the menu.
-  ...TOPOLOGY_TOOLS,
-];
-
-export function getVectorTool(id: string): ProcessingAlgorithm | undefined {
-  return VECTOR_TOOLS.find((tool) => tool.id === id);
-}
-
-/**
- * Old H3 processing tool IDs from history entries written before the DGGS
- * rename. Map them onto the current tools and default `dggsType` to `"h3"`.
- */
-const H3_VECTOR_TOOL_ALIASES: Readonly<Record<string, string>> = {
-  "h3-grid": "dggs-grid",
-  "h3-bin-points": "dggs-bin",
-};
-
-/**
- * Resolve a vector History re-run's tool id (and parameters) for today's
- * registry. Unknown ids pass through unchanged so the dialog can still report
- * "tool unavailable".
- */
-export function resolveVectorRerun(
-  toolId: string,
-  parameters: Record<string, unknown> = {},
-): { toolId: string; parameters: Record<string, unknown> } {
-  const mapped = H3_VECTOR_TOOL_ALIASES[toolId];
-  if (!mapped) return { toolId, parameters };
-  return {
-    toolId: mapped,
-    parameters: {
-      ...parameters,
-      dggsType: parameters.dggsType ?? "h3",
-    },
-  };
-}

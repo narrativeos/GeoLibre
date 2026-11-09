@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { parseHTML } from "linkedom";
+import {
+  loadBaseUrl,
+  normalizeBaseUrl,
+  resetBaseUrl,
+  saveBaseUrl,
+} from "../extensions/geolibre-chrome/base-url-settings.mjs";
 import { scanDocumentForDatasets } from "../extensions/geolibre-chrome/scanner.mjs";
 import {
   classifyServiceRequest,
@@ -8,7 +14,32 @@ import {
   collectServiceCandidates,
   mergeServiceCandidates,
 } from "../extensions/geolibre-chrome/service-scanner.mjs";
-import { buildGeoLibreUrl } from "../extensions/geolibre-chrome/url-builder.mjs";
+import { buildGeoLibreUrl, GEOLIBRE_WEB_URL } from "../extensions/geolibre-chrome/url-builder.mjs";
+
+/** A minimal in-memory stand-in for chrome.storage.sync, scoped to one test. */
+function withStorage(run: () => unknown) {
+  const store: Record<string, unknown> = {};
+  const chromeStub = {
+    storage: {
+      sync: {
+        async get(key: string) {
+          return Object.hasOwn(store, key) ? { [key]: store[key] } : {};
+        },
+        async set(values: Record<string, unknown>) {
+          Object.assign(store, values);
+        },
+        async remove(key: string) {
+          delete store[key];
+        },
+      },
+    },
+  };
+  const previous = (globalThis as { chrome?: unknown }).chrome;
+  Object.assign(globalThis, { chrome: chromeStub });
+  return Promise.resolve(run()).finally(() => {
+    Object.assign(globalThis, { chrome: previous });
+  });
+}
 
 function scan(html: string, url = "https://catalog.example.com/page/") {
   const { document } = parseHTML(html);
@@ -296,6 +327,45 @@ describe("GeoLibre Chrome extension scanner", () => {
     );
   });
 
+  it("finds LiDAR point clouds and hints the endpoints GeoLibre cannot classify", () => {
+    const found = scan(`
+      <a href="https://data.example.com/autzen.copc.laz">Autzen</a>
+      <a href="survey.LAS">Survey</a>
+      <a href="https://data.example.com/autzen/ept.json">Autzen EPT</a>
+      <a href="https://api.example.com/download/42?token=abc">Download COPC</a>
+      <a href="https://data.example.com/dem.tif">LiDAR DEM</a>
+      <a href="https://example.com/programs/elevation">LiDAR and point cloud programs</a>
+    `);
+    const byUrl = new Map(found.map((dataset) => [dataset.url, dataset]));
+    assert.equal(found.length, 5);
+    for (const url of [
+      "https://data.example.com/autzen.copc.laz",
+      "https://catalog.example.com/page/survey.LAS",
+      "https://data.example.com/autzen/ept.json",
+    ]) {
+      assert.equal(byUrl.get(url)?.kind, "lidar", url);
+      assert.equal(byUrl.get(url)?.format, "LiDAR", url);
+      assert.equal("dataType" in byUrl.get(url)!, false, url);
+    }
+    assert.equal(byUrl.get("https://api.example.com/download/42?token=abc")?.dataType, "lidar");
+    // Extension rules come first, and portal wording alone is not a format.
+    assert.equal(byUrl.get("https://data.example.com/dem.tif")?.kind, "raster");
+    assert.equal(byUrl.has("https://example.com/programs/elevation"), false);
+  });
+
+  it("keeps the dataType hint of an unpacked GeoLibre link", () => {
+    const target = new URL("https://web.geolibre.app/");
+    target.searchParams.append("data", "https://data.example.com/roads.geojson");
+    target.searchParams.append("data", "https://api.example.com/download/42?token=abc");
+    target.searchParams.append("dataType", "");
+    target.searchParams.append("dataType", "lidar");
+    const found = scan(`<a href="${target.href}">Open map</a>`);
+    const endpoint = found.find((dataset) => dataset.url.includes("/download/42"));
+    assert.equal(endpoint?.kind, "lidar");
+    assert.equal(endpoint?.dataType, "lidar");
+    assert.equal(found.find((dataset) => dataset.url.endsWith("roads.geojson"))?.kind, "vector");
+  });
+
   it("deduplicates repeated links", () => {
     const found = scan(`
       <a href="roads.pmtiles">Roads</a>
@@ -343,6 +413,28 @@ describe("GeoLibre Chrome extension URL builder", () => {
       "",
       "https://data.example.com/dem.style.json",
     ]);
+  });
+
+  it("pairs a dataType hint with its dataset by position", () => {
+    const result = new URL(
+      buildGeoLibreUrl([
+        { url: "https://data.example.com/autzen.copc.laz", styleUrl: null },
+        { url: "https://api.example.com/download/42?token=abc", dataType: "lidar" },
+      ]),
+    );
+    assert.deepEqual(result.searchParams.getAll("data"), [
+      "https://data.example.com/autzen.copc.laz",
+      "https://api.example.com/download/42?token=abc",
+    ]);
+    assert.deepEqual(result.searchParams.getAll("dataType"), ["", "lidar"]);
+    assert.equal(result.searchParams.has("style"), false);
+  });
+
+  it("omits dataType parameters when no selected dataset needs one", () => {
+    const result = new URL(
+      buildGeoLibreUrl([{ url: "https://data.example.com/autzen.copc.laz", styleUrl: null }]),
+    );
+    assert.equal(result.searchParams.has("dataType"), false);
   });
 
   it("omits style parameters when no selected dataset has a style", () => {
@@ -403,6 +495,56 @@ describe("GeoLibre Chrome extension URL builder", () => {
     );
     assert.equal(bare.searchParams.has("serviceLayer"), false);
     assert.equal(bare.searchParams.has("serviceStyle"), false);
+  });
+});
+
+describe("GeoLibre Chrome extension base URL settings", () => {
+  it("falls back to the default base URL when storage is empty", async () => {
+    await withStorage(async () => {
+      assert.equal(await loadBaseUrl(), GEOLIBRE_WEB_URL);
+    });
+  });
+
+  it("uses the stored base URL once one is saved", async () => {
+    await withStorage(async () => {
+      await saveBaseUrl("https://geolibre.example.com");
+      assert.equal(await loadBaseUrl(), "https://geolibre.example.com/");
+    });
+  });
+
+  it("reverts to the default after a reset", async () => {
+    await withStorage(async () => {
+      await saveBaseUrl("https://geolibre.example.com");
+      await resetBaseUrl();
+      assert.equal(await loadBaseUrl(), GEOLIBRE_WEB_URL);
+    });
+  });
+
+  it("normalizes a missing trailing slash but leaves one already there alone", () => {
+    assert.equal(normalizeBaseUrl("https://geolibre.example.com"), "https://geolibre.example.com/");
+    assert.equal(
+      normalizeBaseUrl("https://geolibre.example.com/"),
+      "https://geolibre.example.com/",
+    );
+    assert.equal(
+      normalizeBaseUrl("  https://geolibre.example.com  "),
+      "https://geolibre.example.com/",
+    );
+  });
+
+  it("stores the normalized form, including a subpath", async () => {
+    await withStorage(async () => {
+      const saved = await saveBaseUrl("https://example.com/geolibre");
+      assert.equal(saved, "https://example.com/geolibre/");
+      assert.equal(await loadBaseUrl(), "https://example.com/geolibre/");
+    });
+  });
+
+  it("rejects a non-HTTP(S) or unparsable base URL", async () => {
+    await withStorage(async () => {
+      await assert.rejects(() => saveBaseUrl("ftp://example.com"), /http/);
+      await assert.rejects(() => saveBaseUrl("not a url"), /valid URL/);
+    });
   });
 });
 

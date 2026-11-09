@@ -5,8 +5,10 @@ import {
   type MarkerShape,
   type VectorRule,
   type VectorStyleStop,
+  isStrokeDashPattern,
 } from "@geolibre/core";
 import { XMLParser } from "fast-xml-parser";
+import { QGIS_PEN_STYLE_DASH } from "./qml-export";
 import { OGC_SCALE_DENOMINATOR_AT_ZOOM_0 } from "./sld-export";
 
 const MIN_LAYER_ZOOM = DEFAULT_LAYER_STYLE.minZoom;
@@ -148,12 +150,60 @@ interface SymbolInfo {
   geometry: "fill" | "line" | "marker" | "unknown";
   /** Primary color: fill for fill/marker symbols, stroke for line symbols. */
   color?: string;
-  /** 0..1 opacity from the primary color's alpha. */
+  /** 0..1 opacity: the primary color's alpha channel times the symbol's own `alpha`. */
   opacity?: number;
   strokeColor?: string;
   strokeWidth?: number;
+  /** 0..1 opacity of the line or outline: its color's alpha times the symbol's `alpha`. */
+  strokeOpacity?: number;
+  /** Dash pattern of a line or polygon outline, in multiples of its width. */
+  strokeDash?: number[];
+  /** A custom dash was set but could not be converted, so the layer keeps its own. */
+  unreadDash?: boolean;
   markerSize?: number;
   markerName?: string;
+}
+
+/**
+ * Read a line or polygon outline's dash pattern. A QGIS pen style is already
+ * in multiples of the width; a SimpleLine's custom dash (`use_custom_dash`) is
+ * in absolute lengths, so it is divided by the width when both are in the same
+ * unit (QGIS defaults both to millimetres). `"unread"` when a custom dash is
+ * set but cannot be converted (different units, a zero width), and `undefined`
+ * for a pen style that is not one; both leave the layer's own pattern alone.
+ */
+function readDash(
+  opts: Map<string, string>,
+  styleKey: "line_style" | "outline_style",
+  widthKey: "line_width" | "outline_width",
+): number[] | "unread" | undefined {
+  if (styleKey === "line_style" && opts.get("use_custom_dash") === "1") {
+    const width = toNum(opts.get(widthKey) ?? null);
+    const dashUnit = opts.get("customdash_unit") ?? "MM";
+    const widthUnit = opts.get(`${widthKey}_unit`) ?? "MM";
+    const lengths = (opts.get("customdash") ?? "").split(";").filter(Boolean).map(Number);
+    if (width !== null && width > 0 && dashUnit === widthUnit) {
+      const dash = lengths.map((length) => length / width);
+      if (isStrokeDashPattern(dash)) return dash;
+    }
+    // QGIS writes a pen style beside a custom dash too, but it is not the
+    // pattern drawn, so falling back to it would import the wrong one.
+    return "unread";
+  }
+  const penStyle = opts.get(styleKey);
+  if (penStyle === undefined) return [];
+  // Own keys only: an attribute such as "constructor" would otherwise resolve
+  // to an inherited function and break the spread below.
+  const dash = Object.hasOwn(QGIS_PEN_STYLE_DASH, penStyle)
+    ? QGIS_PEN_STYLE_DASH[penStyle]
+    : undefined;
+  return dash ? [...dash] : undefined;
+}
+
+/** Record what {@link readDash} read on the symbol. */
+function applyDash(info: SymbolInfo, dash: ReturnType<typeof readDash>): void {
+  if (dash === "unread") info.unreadDash = true;
+  else if (dash !== undefined) info.strokeDash = dash;
 }
 
 /** Parse one `<symbol>` element into a {@link SymbolInfo}. */
@@ -166,14 +216,31 @@ function readSymbol(symbol: unknown): SymbolInfo {
   const layer = toArray(symbol.layer)[0];
   const opts = optionMap(layer);
 
+  // QGIS carries opacity in two places and multiplies them: the color's own alpha channel, and the
+  // `alpha` attribute on <symbol>, which is what the Layer Styling panel's opacity slider writes. A
+  // half-transparent color inside a half-transparent symbol draws at a quarter.
+  //
+  // GeoLibre's exporter folds the layer opacity into the color and leaves `alpha="1"`
+  // (see `qml-export.ts`), so its own files round-trip whether or not this is read — which is why
+  // a QGIS-authored QML silently importing at full opacity went unnoticed.
+  const declaredAlpha = toNum(attr(symbol, "alpha"));
+  const symbolAlpha = declaredAlpha === null ? 1 : Math.max(0, Math.min(1, declaredAlpha));
+
   if (geometry === "line") {
     const line = rgbaToHex(opts.get("line_color") ?? null);
     if (line) {
       info.color = line.hex;
-      info.opacity = line.alpha;
+      // A line's opacity is its stroke opacity, which `applySymbol` reads from `strokeOpacity`.
+      // `opacity` is kept for `symbolOverrides`, which emits it as a rule's fillOpacity, where it
+      // is inert at render.
+      info.opacity = line.alpha * symbolAlpha;
+      info.strokeOpacity = info.opacity;
     }
     const width = toNum(opts.get("line_width") ?? null);
     if (width !== null) info.strokeWidth = width;
+    applyDash(info, readDash(opts, "line_style", "line_width"));
+    // QGIS's "no" pen draws no line at all.
+    if (opts.get("line_style") === "no") info.strokeOpacity = 0;
     return info;
   }
 
@@ -181,12 +248,19 @@ function readSymbol(symbol: unknown): SymbolInfo {
   const fill = rgbaToHex(opts.get("color") ?? null);
   if (fill) {
     info.color = fill.hex;
-    info.opacity = fill.alpha;
+    info.opacity = fill.alpha * symbolAlpha;
   }
   const outline = rgbaToHex(opts.get("outline_color") ?? null);
-  if (outline) info.strokeColor = outline.hex;
+  if (outline) {
+    info.strokeColor = outline.hex;
+    info.strokeOpacity = outline.alpha * symbolAlpha;
+  }
   const outlineWidth = toNum(opts.get("outline_width") ?? null);
   if (outlineWidth !== null) info.strokeWidth = outlineWidth;
+  // A point outline cannot be dashed in GeoLibre, so only a fill's is read.
+  if (geometry === "fill") applyDash(info, readDash(opts, "outline_style", "outline_width"));
+  // QGIS's "no" pen draws no outline at all.
+  if (opts.get("outline_style") === "no") info.strokeOpacity = 0;
   if (geometry === "marker") {
     const size = toNum(opts.get("size") ?? null);
     if (size !== null) info.markerSize = size;
@@ -465,6 +539,13 @@ function applySymbol(
     patch.strokeWidth = info.strokeWidth;
     patch.strokeWidthUnit = "pixels";
   }
+  if (info.strokeOpacity !== undefined) patch.strokeOpacity = info.strokeOpacity;
+  if (info.strokeDash !== undefined) patch.strokeDash = info.strokeDash;
+  if (info.unreadDash) {
+    warnings.push(
+      "The line's custom dash is in a different unit from its width (or the width is 0), so it could not be read; the layer keeps its current dash pattern.",
+    );
+  }
   if (info.geometry === "marker") {
     const name = info.markerName;
     const shape = name && name !== "circle" ? QGIS_NAME_TO_SHAPE[name] : undefined;
@@ -556,13 +637,23 @@ export function parseQml(xml: string): QmlImportResult {
   try {
     root = parser.parse(xml);
   } catch {
-    warnings.push("The file could not be parsed as XML; nothing was imported.");
+    warnings.push("That could not be parsed as XML; nothing was imported.");
     return { style: patch, labels, warnings, matchedRuleCount: 0 };
   }
 
-  const qgis = isNode(root) ? root.qgis : undefined;
+  // A whole .qml has a <qgis> root. A fragment copied out of one does not, and `isQmlStyleXml`
+  // accepts a bare <renderer-v2> as QML, so read the root itself when the wrapper is absent.
+  // Without this a pasted fragment routes here and then reports that it is not a QML.
+  const rootNode = isNode(root) ? root : undefined;
+  const qgis = isNode(rootNode?.qgis)
+    ? rootNode.qgis
+    : rootNode && (isNode(rootNode["renderer-v2"]) || isNode(rootNode.labeling))
+      ? rootNode
+      : undefined;
   if (!isNode(qgis)) {
-    warnings.push("This file is not a QGIS QML style (no <qgis> root); nothing was imported.");
+    warnings.push(
+      "That is not a QGIS QML style (no <qgis> or <renderer-v2> root); nothing was imported.",
+    );
     return { style: patch, labels, warnings, matchedRuleCount: 0 };
   }
 

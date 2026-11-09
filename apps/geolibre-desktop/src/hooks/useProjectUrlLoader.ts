@@ -1,5 +1,8 @@
-import { useAppStore } from "@geolibre/core";
+import { mapCrsPreferencePatch, useAppStore, type GeoLibreProject } from "@geolibre/core";
+import { resolveMapCrs } from "@geolibre/map";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { coordinateTargetFromSearch } from "../lib/coordinate-url";
+import { mapCrsRequestFromSearch, type MapCrsUrlRequest } from "../lib/map-crs-url";
 import {
   fetchProjectFromUrl,
   fetchProjectFromFileUrl,
@@ -13,9 +16,33 @@ export type ProjectUrlLoadState =
   | { error: null; message: string; status: "loading" | "loaded" }
   | { error: string; message: null; status: "error" };
 
+/**
+ * Lay a link's `crs` over a project's own, as its coordinates override the saved
+ * view. A code that does not resolve leaves the project as saved (`useMapCrsUrl`
+ * reports it).
+ */
+async function withLinkedMapCrs(
+  project: GeoLibreProject,
+  request: MapCrsUrlRequest | null,
+): Promise<GeoLibreProject> {
+  const mapCrs = request?.mapCrs;
+  if (mapCrs === undefined) return project;
+  if (mapCrs !== null && !(await resolveMapCrs(mapCrs).catch(() => null))) return project;
+  return {
+    ...project,
+    preferences: {
+      ...project.preferences,
+      map: { ...project.preferences.map, ...mapCrsPreferencePatch(mapCrs) },
+    },
+  };
+}
+
 export function useProjectUrlLoader(): ProjectUrlLoadState {
   const loadProject = useAppStore((state) => state.loadProject);
   const projectUrl = useMemo(() => projectUrlFromLocation(), []);
+  // Capture before live URL synchronization can write a temporary startup view.
+  const urlView = useMemo(() => coordinateTargetFromSearch(window.location.search), []);
+  const urlCrs = useMemo(() => mapCrsRequestFromSearch(window.location.search), []);
   const clearMessageTimeoutRef = useRef<number | null>(null);
   const [state, setState] = useState<ProjectUrlLoadState>({
     error: null,
@@ -29,30 +56,31 @@ export function useProjectUrlLoader(): ProjectUrlLoadState {
     const abortController = new AbortController();
     setState({
       error: null,
-      message: "Loading project from URL...",
+      message: "Loading project from URL…",
       status: "loading",
     });
 
-    // file:// URLs are handled differently: read via Tauri instead of fetch
+    // file:// URLs are handled differently: read via Tauri instead of fetch.
+    // They have no remote xyz layers to resolve, so that step is skipped.
     const loadPromise = isFileUrl(projectUrl)
       ? fetchProjectFromFileUrl(projectUrl)
-          .catch(async (error) => {
-            // file:// loads don't have xyz layers to resolve, so skip that step
-            throw error;
-          })
-      : fetchProjectFromUrl(projectUrl, { signal: abortController.signal }).then(
-          (project) => resolveProjectXyzLayers(project, abortController.signal),
+      : fetchProjectFromUrl(projectUrl, { signal: abortController.signal }).then((project) =>
+          resolveProjectXyzLayers(project, abortController.signal),
         );
 
     void loadPromise
+      .then((project) => withLinkedMapCrs(project, urlCrs))
       .then((project) => {
         if (abortController.signal.aborted) return;
         // A `?url=` deep link is reloaded on every visit, so treat it as
         // transient rather than persisting it to the recent-projects list.
-        // However, for file:// URLs, extract the actual file path for the source
-        // so the project can be re-saved.
-        const source = isFileUrl(projectUrl) ? projectUrl : projectUrl;
-        loadProject(project, source, { rememberRecent: false });
+        // For file:// URLs the source is the file URL itself, so the project
+        // can be re-saved to the same file.
+        loadProject(
+          urlView ? { ...project, mapView: { ...project.mapView, ...urlView } } : project,
+          projectUrl,
+          { rememberRecent: false },
+        );
         setState({
           error: null,
           message: `Loaded ${project.name}`,
@@ -79,7 +107,7 @@ export function useProjectUrlLoader(): ProjectUrlLoadState {
         clearMessageTimeoutRef.current = null;
       }
     };
-  }, [loadProject, projectUrl]);
+  }, [loadProject, projectUrl, urlCrs, urlView]);
 
   return state;
 }
