@@ -76,6 +76,11 @@ function uiSetterCalls(layerId: string): Array<[string, () => void]> {
     ["setZoomToSelectedFeature", () => store().setZoomToSelectedFeature(true)],
     ["setShowEdgeLengths", () => store().setShowEdgeLengths(true)],
     ["setCollaborateDialogOpen", () => store().setCollaborateDialogOpen(true)],
+    ["setKnowledgegraphVizEnabled", () => store().setKnowledgegraphVizEnabled(true)],
+    ["setKnowledgegraphEditorOpen", () => store().setKnowledgegraphEditorOpen(true)],
+    ["setKgMapLinkEnabled", () => store().setKgMapLinkEnabled(true)],
+    ["setKgSelectedNodeId", () => store().setKgSelectedNodeId("node-1")],
+    ["setKgSelectedPoi", () => store().setKgSelectedPoi(layerId, "feature-1")],
   ];
 }
 
