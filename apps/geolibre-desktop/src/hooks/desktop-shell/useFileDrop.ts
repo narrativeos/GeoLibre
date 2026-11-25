@@ -1,6 +1,8 @@
 import { shouldZoomToNewLayers, useAppStore } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
-import { addVectorFileToMap, listFileHandlers, prepareRasterControl } from "@geolibre/plugins";
+import { addVectorFileToMap } from "@geolibre/plugins/maplibre-vector";
+import { listFileHandlers } from "@geolibre/plugins/runtime";
+import { prepareRasterControl } from "@geolibre/plugins/maplibre-raster";
 import type { TFunction } from "i18next";
 import {
   type Dispatch,
@@ -13,6 +15,7 @@ import {
   useState,
 } from "react";
 import { importGeoPackageDrops } from "../../lib/geopackage-drop";
+import { readableDropPaths } from "../../lib/sandbox-drop";
 import {
   captureDroppedDirectories,
   offerBrowserDrop,
@@ -169,7 +172,8 @@ export function useFileDrop({
           setDropMessage(t("toolbar.fileDrop.importing"));
 
           try {
-            const paths = event.payload.paths ?? [];
+            const paths = await readableDropPaths(event.payload.paths ?? [], setDropError, t);
+            if (paths.length === 0) return setDropMessage(null);
             const projectPaths = paths.filter(isGeoLibreProjectFileName);
             if (projectPaths.length > 0) {
               if (!deploymentCapabilities.has("project:edit")) {

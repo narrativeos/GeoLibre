@@ -2,6 +2,7 @@ import type {
   GeoLibreAppAPI,
   GeoLibreExternalPluginManifest,
   GeoLibrePlugin,
+  GeoLibrePluginCapability,
   PluginManager,
 } from "@geolibre/plugins";
 import { invoke } from "@tauri-apps/api/core";
@@ -28,6 +29,8 @@ import {
   resolvePluginAssetUrl,
   withPluginAssetCacheToken,
 } from "./plugin-asset-url";
+import { readBodyBytesWithCap } from "./capped-body";
+import { isSafePluginAssetRelativePath } from "./plugin-asset-path";
 import {
   computePluginBundleHash,
   pinPluginBundle,
@@ -128,7 +131,11 @@ const externallyLoadedPluginSources = new Map<string, string>();
 // version and registry hash it was asked to check.
 const inFlightUrlUpgrades = new Map<
   string,
-  { promise: Promise<GeoLibrePlugin>; expectedVersion?: string; expectedHash?: string }
+  {
+    promise: Promise<GeoLibrePlugin>;
+    expectedVersion?: string;
+    expectedHash?: string;
+  }
 >();
 
 // Manifest URLs this session has tried to load under the SHA-256 pin (bundled
@@ -221,8 +228,14 @@ export async function loadExternalPlugins(
   // Tag each bundle with its policy source at construction, where the origin is
   // unambiguous, instead of re-deriving it from the concatenation order.
   const bundles: Array<{ bundle: ExternalPluginBundle; source: PluginSource }> = [
-    ...filesystemResult.bundles.map((bundle) => ({ bundle, source: "directory" as const })),
-    ...urlBundles.map((bundle) => ({ bundle, source: urlSource(bundle.sourceUrl ?? "") })),
+    ...filesystemResult.bundles.map((bundle) => ({
+      bundle,
+      source: "directory" as const,
+    })),
+    ...urlBundles.map((bundle) => ({
+      bundle,
+      source: urlSource(bundle.sourceUrl ?? ""),
+    })),
     ...webBundles.map((bundle) => ({ bundle, source: "zip" as const })),
   ];
   for (const { bundle, source } of bundles) {
@@ -561,42 +574,11 @@ async function fetchPluginText(url: string, label: string, signal?: AbortSignal)
     throw new Error(`Could not fetch ${label}: HTTP ${response.status}`);
   }
 
-  // Fast-fail when the server declares the size; the streaming reader below
-  // is the real enforcement for responses without a content-length header.
-  const declaredLength = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_PLUGIN_ASSET_BYTES) {
-    throw new Error(`Could not fetch ${label}: exceeds the 50 MB size limit.`);
-  }
-
-  const reader = response.body?.getReader();
-  if (!reader) {
-    const text = await response.text();
-    if (new TextEncoder().encode(text).byteLength > MAX_PLUGIN_ASSET_BYTES) {
-      throw new Error(`Could not fetch ${label}: exceeds the 50 MB size limit.`);
-    }
-    return text;
-  }
-
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    totalBytes += value.byteLength;
-    if (totalBytes > MAX_PLUGIN_ASSET_BYTES) {
-      await reader.cancel();
-      throw new Error(`Could not fetch ${label}: exceeds the 50 MB size limit.`);
-    }
-    chunks.push(value);
-  }
-
-  const merged = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(merged);
+  // One bounded reader for every URL path: declared length first, then the
+  // stream (a chunked response has no content-length to trust).
+  return new TextDecoder().decode(
+    await readBodyBytesWithCap(response, MAX_PLUGIN_ASSET_BYTES, label),
+  );
 }
 
 /**
@@ -703,7 +685,10 @@ export interface InstalledWebPlugin {
   name: string;
   version: string;
   archiveName: string;
+  capabilities?: GeoLibrePluginCapability[];
 }
+
+export type InstalledArchivePlugin = InstalledWebPlugin;
 
 // Synthetic source recorded in externallyLoadedPluginSources for an
 // IndexedDB-installed plugin. It is intentionally not an http(s)/tauri URL so
@@ -824,7 +809,46 @@ export async function listInstalledWebPlugins(): Promise<InstalledWebPlugin[]> {
     name: record.manifest.name,
     version: record.manifest.version,
     archiveName: record.archiveName,
+    ...(record.manifest.capabilities?.length ? { capabilities: record.manifest.capabilities } : {}),
   }));
+}
+
+/** List `.zip` plugins installed in the desktop app-data plugins directory. */
+export async function listInstalledDesktopPlugins(): Promise<InstalledArchivePlugin[]> {
+  if (!isTauri()) return [];
+  try {
+    return await invoke<InstalledArchivePlugin[]>("list_installed_plugin_archives");
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Uninstall a desktop `.zip` plugin: delete its archive from the app-data
+ * plugins directory, unregister it, and remove its injected stylesheet.
+ */
+export async function uninstallDesktopPluginArchive(
+  manager: PluginManager,
+  pluginId: string,
+  app: GeoLibreAppAPI,
+): Promise<void> {
+  if (!isTauri()) return;
+  const result = await invoke<{
+    removedPaths: string[];
+    pluginsDir?: string | null;
+    error?: string | null;
+  }>("uninstall_external_plugin_archive", { pluginId });
+  if (result.removedPaths.length > 0) {
+    unloadFilesystemPlugin(manager, pluginId, app, result.removedPaths);
+  } else if (!result.error && result.pluginsDir) {
+    // The archive was already removed from disk; only unregister a stale
+    // instance whose recorded source lives inside the app-data plugins
+    // directory so plugins loaded from additionalPluginDirectories are untouched.
+    unloadFilesystemPlugin(manager, pluginId, app, undefined, result.pluginsDir);
+  }
+  if (result.error) {
+    throw new Error(result.error);
+  }
 }
 
 // new Date()/Date.now() are awkward to stub in tests; isolate the one timestamp
@@ -848,6 +872,66 @@ export function resolvePluginAssetUrlForLoadedPlugin(
   relativePath: string,
 ): string | null {
   return pluginAssetUrlFromSource(externallyLoadedPluginSources.get(pluginId), relativePath);
+}
+
+/** Deadline for one URL asset read, covering the body as well as the headers. */
+const PLUGIN_ASSET_TIMEOUT_MS = 30_000;
+
+/**
+ * Read one asset file from a loaded external plugin's own bundle, as raw
+ * bytes. Filesystem plugins (an installed zip or a development directory) read
+ * through the desktop command, which serves only bundles its last scan loaded;
+ * URL-installed plugins fetch the same asset URL
+ * {@link resolvePluginAssetUrlForLoadedPlugin} resolves. Resolves null when the
+ * plugin is unknown or built-in, the path is unsafe or the asset is missing,
+ * or off-desktop, where web-installed archives persist only their entry and
+ * style sources.
+ */
+export async function readPluginAssetForLoadedPlugin(
+  pluginId: string,
+  relativePath: string,
+): Promise<Uint8Array | null> {
+  const source = externallyLoadedPluginSources.get(pluginId);
+  if (source === undefined || !isSafePluginAssetRelativePath(relativePath)) {
+    return null;
+  }
+  if (isManagedUrlSource(source)) {
+    try {
+      // Revalidate like the loader does: the asset may change at the same URL
+      // between the scan and this read. The deadline covers the body read too,
+      // since the signal stays live until the body is consumed.
+      const url = pluginAssetUrlFromSource(source, relativePath);
+      if (url === null) {
+        return null;
+      }
+      const response = await fetch(url, {
+        cache: "no-cache",
+        signal: AbortSignal.timeout(PLUGIN_ASSET_TIMEOUT_MS),
+      });
+      if (!response.ok) {
+        return null;
+      }
+      // The reader throws on an oversized or failed body; this function
+      // reports both as null.
+      return await readBodyBytesWithCap(response, MAX_PLUGIN_ASSET_BYTES, "plugin asset");
+    } catch {
+      return null;
+    }
+  }
+  if (!isTauri()) {
+    // Web-installed archives persist only their entry and style sources, so
+    // arbitrary bundle assets are not available in the web build.
+    return null;
+  }
+  try {
+    const bytes = await invoke<ArrayBuffer>("read_external_plugin_asset", {
+      sourcePath: source,
+      relativePath,
+    });
+    return new Uint8Array(bytes);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -904,6 +988,26 @@ export function unloadRemovedUrlPlugins(
 }
 
 /**
+ * Return whether `pluginId` is currently loaded from a local filesystem or
+ * installed archive source (as opposed to a managed URL or built-in plugin).
+ */
+export function isFilesystemPluginLoaded(pluginId: string): boolean {
+  const source = externallyLoadedPluginSources.get(pluginId);
+  return source !== undefined && !isManagedUrlSource(source);
+}
+
+function normalizePluginSourcePath(source: string): string {
+  return source.replace(/\\/g, "/").replace(/^\/\/\?\//, "");
+}
+
+function isPluginSourceWithinDirectory(source: string, directory: string): boolean {
+  const normalizedSource = normalizePluginSourcePath(source);
+  const normalizedDir = normalizePluginSourcePath(directory).replace(/\/+$/, "");
+  if (!normalizedDir) return false;
+  return normalizedSource.startsWith(`${normalizedDir}/`);
+}
+
+/**
  * Forget a plugin previously loaded from the desktop filesystem so the next scan
  * re-registers it from its (possibly updated) archive. Used when a plugin is
  * reinstalled from a zip: the archive is overwritten in place under the same id,
@@ -917,9 +1021,24 @@ export function unloadFilesystemPlugin(
   manager: PluginManager,
   pluginId: string,
   app: GeoLibreAppAPI,
+  onlyMatchingSources?: readonly string[],
+  onlyWithinDirectory?: string,
 ): boolean {
   const source = externallyLoadedPluginSources.get(pluginId);
   if (source === undefined || isManagedUrlSource(source)) return false;
+  if (onlyMatchingSources) {
+    const normalizedSource = normalizePluginSourcePath(source);
+    const matches = onlyMatchingSources.some(
+      (candidate) => normalizePluginSourcePath(candidate) === normalizedSource,
+    );
+    if (!matches) return false;
+  }
+  if (
+    onlyWithinDirectory !== undefined &&
+    !isPluginSourceWithinDirectory(source, onlyWithinDirectory)
+  ) {
+    return false;
+  }
   manager.unregister(pluginId, app);
   removeExternalPluginStyle(pluginId);
   externallyLoadedPluginSources.delete(pluginId);
@@ -1000,7 +1119,6 @@ async function reloadExternalUrlPluginUncoalesced(
       break;
     }
   }
-  const wasActive = existingId ? manager.isActive(existingId) : false;
   if (existingId !== null) {
     enforcePluginPolicy(
       existingId,
@@ -1103,6 +1221,9 @@ async function reloadExternalUrlPluginUncoalesced(
     );
   }
 
+  // Read active state right before unregistering rather than before the
+  // network fetch so a user toggling the plugin mid-download is respected.
+  const wasActive = manager.isActive(existingId);
   manager.unregister(existingId, app);
   removeExternalPluginStyle(existingId);
   externallyLoadedPluginSources.delete(existingId);

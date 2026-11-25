@@ -49,6 +49,7 @@ import {
   cascadeJoinRefreshForRemoved,
   scrubSecondaryPaneLayerVisibility,
   scrubStorymapLayerRefs,
+  scrubAttributeTableDrafts,
 } from "./layer-removal";
 import type { SliceCreator } from "./types";
 
@@ -64,7 +65,16 @@ const RASTER_TILE_LAYER_TYPES: ReadonlySet<string> = new Set<
 export interface LayersSlice {
   layers: GeoLibreLayer[];
 
-  addLayer: (layer: GeoLibreLayer, beforeLayerId?: string | null) => void;
+  /**
+   * Add a layer, before `beforeLayerId` or on top. A name taken from the
+   * layer's local file name is numbered when another layer already has it,
+   * unless `options.keepName` says the name is the one a project saved.
+   */
+  addLayer: (
+    layer: GeoLibreLayer,
+    beforeLayerId?: string | null,
+    options?: { keepName?: boolean },
+  ) => void;
   removeLayer: (id: string) => void;
   updateLayer: (id: string, patch: Partial<GeoLibreLayer>) => void;
   setLayerVisibility: (id: string, visible: boolean) => void;
@@ -178,6 +188,20 @@ export interface LayersSlice {
   reconcileLevelLinks: (updates: { id: string; levelFilter: LayerLevelFilter }[]) => void;
   reorderLayer: (id: string, direction: "up" | "down") => void;
   moveLayer: (id: string, targetIndex: number) => void;
+  /**
+   * Rearrange layers into `ids` order (store order: bottom first) in one
+   * update. The listed layers take the positions they already occupy between
+   * them, and layers left out of `ids` are not reordered by that step; unknown
+   * and repeated ids are ignored. Group members are then pulled back into one
+   * contiguous block per group, anchored at the group's bottom-most member.
+   * Contiguity wins over `ids`: a group member listed apart from its group
+   * ends up in the group's block, and an unlisted layer between two members
+   * of one group moves out of the way. One `set()`, so it records at most one
+   * undo step; call it
+   * through `withoutHistory` when the order is not the user's own edit (an
+   * import placing the layers it added).
+   */
+  applyLayerOrder: (ids: readonly string[]) => void;
   moveLayersRelative: (
     layerIds: string[],
     targetLayerId: string,
@@ -239,7 +263,7 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
   layers: [],
   copiedLayerStyle: null,
 
-  addLayer: (inputLayer, beforeLayerId = null) =>
+  addLayer: (inputLayer, beforeLayerId = null, options) =>
     set((s) => {
       let layer = withRasterSourceDefaults(inputLayer);
       const layers = [...s.layers];
@@ -251,7 +275,7 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
       // Only filename-derived names are deduplicated; an explicit name (an
       // embedded document title, a tool output label, a user-typed name)
       // is kept as supplied.
-      if (localSource && isSourceDerivedLayerName(layer.name, sourcePath)) {
+      if (localSource && !options?.keepName && isSourceDerivedLayerName(layer.name, sourcePath)) {
         layer = {
           ...layer,
           name: uniqueImportedLayerName(
@@ -271,7 +295,7 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
         layers.push(layerWithBeforeId);
       }
       return {
-        layers,
+        layers: normalizeGroupContiguity(layers),
         selectedLayerId: layer.id,
         isDirty: true,
       };
@@ -306,6 +330,7 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
       ...identifyStateWithoutLayers(s, new Set([id])),
       ui: {
         ...s.ui,
+        attributeTableDrafts: scrubAttributeTableDrafts(s.ui.attributeTableDrafts, id),
         selectByExpressionLayerId:
           s.ui.selectByExpressionLayerId === id ? null : s.ui.selectByExpressionLayerId,
         selectByLocationLayerId:
@@ -476,12 +501,32 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
     set((s) => {
       const idx = s.layers.findIndex((l) => l.id === id);
       if (idx < 0) return s;
-      const target = direction === "up" ? idx + 1 : idx - 1;
-      if (target < 0 || target >= s.layers.length) return s;
+      const step = direction === "up" ? 1 : -1;
+      const adjIdx = idx + step;
+      if (adjIdx < 0 || adjIdx >= s.layers.length) return s;
+      const moving = s.layers[idx];
+      const adjacent = s.layers[adjIdx];
+      // When moving toward a different group, skip past the entire contiguous
+      // block of that group instead of stepping inside it (which normalization
+      // would undo). Moves within the same group remain single-step.
+      let target = adjIdx;
+      if (adjacent.groupId && adjacent.groupId !== moving.groupId) {
+        while (
+          target + step >= 0 &&
+          target + step < s.layers.length &&
+          s.layers[target + step].groupId === adjacent.groupId
+        ) {
+          target += step;
+        }
+      }
       const next = [...s.layers];
       const [item] = next.splice(idx, 1);
       next.splice(target, 0, item);
-      return { layers: next, isDirty: true };
+      const normalized = normalizeGroupContiguity(next);
+      if (normalized.every((layer, index) => layer.id === s.layers[index]?.id)) {
+        return s;
+      }
+      return { layers: normalized, isDirty: true };
     }),
 
   moveLayer: (id, targetIndex) =>
@@ -492,10 +537,35 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
       const [layer] = next.splice(currentIndex, 1);
       const nextIndex = Math.min(Math.max(targetIndex, 0), next.length);
       next.splice(nextIndex, 0, layer);
-      if (next.every((item, index) => item.id === s.layers[index]?.id)) {
+      // Moving a group member out of its block would split the group; pull its
+      // members back together as every other reorder does.
+      const normalized = normalizeGroupContiguity(next);
+      if (normalized.every((item, index) => item.id === s.layers[index]?.id)) {
         return s;
       }
-      return { layers: next, isDirty: true };
+      return { layers: normalized, isDirty: true };
+    }),
+
+  applyLayerOrder: (ids) =>
+    set((s) => {
+      const indexById = new Map(s.layers.map((layer, index) => [layer.id, index]));
+      const listed: number[] = [];
+      const seen = new Set<string>();
+      for (const id of ids) {
+        const index = indexById.get(id);
+        if (index === undefined || seen.has(id)) continue;
+        seen.add(id);
+        listed.push(index);
+      }
+      // The slots the listed layers hold now, filled bottom-up in `ids` order.
+      const slots = [...listed].sort((a, b) => a - b);
+      const next = [...s.layers];
+      slots.forEach((slot, position) => {
+        next[slot] = s.layers[listed[position]];
+      });
+      const normalized = normalizeGroupContiguity(next);
+      if (normalized.every((layer, index) => layer.id === s.layers[index]?.id)) return s;
+      return { layers: normalized, isDirty: true };
     }),
 
   moveLayersRelative: (layerIds, targetLayerId, position) =>

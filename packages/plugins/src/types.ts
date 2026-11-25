@@ -750,12 +750,17 @@ export interface GeoLibreAppAPI {
   getLayerFeatures?: (layerId: string) => Feature<Geometry | null>[];
   /**
    * Apply a style written in another format to a layer, like the Layers
-   * panel's "Import style": an OGC SLD, a QGIS QML or a Mapbox GL style JSON,
-   * detected from the content. The style is merged over the layer's current
-   * one and saved with the project. Only GeoJSON and vector-tile layers take a
-   * style, as in the Layers panel; any other layer is left untouched with
-   * `reason: "unsupported-layer"`. Accepts any such layer id, not only the
-   * plugin's own; throws for an unknown id.
+   * panel's "Import style": an OGC SLD, a QGIS QML, an ArcGIS Pro layer file
+   * (`.lyrx`) or a Mapbox GL style JSON, detected from the content. The style
+   * is merged over the layer's current one and saved with the project; a
+   * `.lyrx` symbol is a whole symbol, so it also switches off the layer's
+   * dash, blur, line decorations, fill pattern, inverted fill, icon marker,
+   * heat map or cluster renderer and proportional sizing, and resets outline
+   * transparency, widths and circle radius to GeoLibre's defaults where the
+   * file does not set them (see `docs/plugin-api.md`). Only
+   * GeoJSON and vector-tile layers take a style, as in the Layers panel; any
+   * other layer is left untouched with `reason: "unsupported-layer"`. Accepts
+   * any such layer id, not only the plugin's own; throws for an unknown id.
    *
    * Lets a plugin that adds features from a web service dress them as the
    * service does, e.g. with the SLD a GeoServer returns for WMS `GetStyles`.
@@ -858,6 +863,19 @@ export interface GeoLibreAppAPI {
    * forward-compatibility, so call it with optional chaining.
    */
   setLayerRequestHeaders?: (layerId: string, headers: Record<string, string> | null) => boolean;
+  /**
+   * Send headers with every tile and TileJSON request whose URL starts with
+   * `urlPrefix`, replacing those set for that prefix before; `null` stops
+   * sending them. For a source the plugin adds to the map itself with
+   * {@link getMap} and does not mirror into the layer store, which has no
+   * layer for {@link setLayerRequestHeaders} to name. `urlPrefix` needs a
+   * fixed host and the start of a path (a tile template is cut at its first
+   * `{`). Headers are held in memory and never saved; they stay until the
+   * plugin clears them, so clear them in `deactivate`. Only MapLibre maps send
+   * them. Throws on an unscoped prefix or an invalid header. Typed optional
+   * for forward-compatibility, so call it with optional chaining.
+   */
+  setUrlRequestHeaders?: (urlPrefix: string, headers: Record<string, string> | null) => void;
   /**
    * Add a native WMS raster layer and return its layer id. The host builds the
    * GetMap tile URL from {@link GeoLibreWmsLayerOptions.url} and
@@ -1130,7 +1148,12 @@ export interface GeoLibreAppAPI {
   /**
    * Resolve a fetchable URL for an asset shipped alongside an external
    * plugin's manifest (e.g. sample data bundled in the plugin folder). The
-   * host resolves `relativePath` against the plugin's own directory. Returns
+   * host resolves `relativePath` against the plugin's own directory.
+   * `relativePath` is a raw file path, not a URL: each segment is
+   * percent-encoded, so `#`, `?`, `%` and spaces stay part of the file name
+   * and the URL names the same file {@link readPluginAsset} reads. Do not
+   * pre-encode: pass `"data/my file.json"`, not `"data/my%20file.json"`
+   * (that names a file literally called `my%20file.json`). Returns
    * null for built-in plugins, for plugins installed from the desktop
    * filesystem (which have no URL base), or when `relativePath` escapes the
    * plugin directory. `pluginId` should be the calling plugin's own id; since
@@ -1140,6 +1163,22 @@ export interface GeoLibreAppAPI {
    * since any plugin can fetch any same-origin URL directly.
    */
   resolvePluginAssetUrl?: (pluginId: string, relativePath: string) => string | null;
+  /**
+   * Read one asset file shipped inside an external plugin's own bundle, as
+   * raw bytes. For plugins installed from the desktop filesystem (a zip
+   * archive or a development directory) the host reads the file out of that
+   * bundle; for URL-installed plugins it fetches the same asset URL
+   * {@link resolvePluginAssetUrl} resolves. Resolves null when the plugin is
+   * unknown or built-in, `relativePath` is absolute or escapes the plugin's
+   * own bundle, or the asset does not exist. `pluginId` should be the calling
+   * plugin's own id; since all plugins share one JS context the host cannot
+   * verify the caller, so this is a convention rather than an enforced
+   * boundary — passing another plugin's id does read that plugin's bundle.
+   * Web-installed plugin
+   * archives currently persist only their entry and style sources, so asset
+   * reads resolve to null there.
+   */
+  readPluginAsset?: (pluginId: string, relativePath: string) => Promise<Uint8Array | null>;
   /**
    * Activate an installed plugin and optionally apply a partial project-state
    * patch after activation. Returns false when the plugin is unavailable,
@@ -1168,7 +1207,9 @@ export interface GeoLibreAppAPI {
   queryOvertureFeatures?: (query: GeoLibreOvertureQuery) => Promise<GeoLibreOvertureQueryResult>;
   /**
    * Create a named Layers-panel group, optionally assigning existing layer ids
-   * to it, and return the new group id.
+   * to it, and return the new group id. A call that names layers reuses a
+   * same-named group holding only some of those layers (or none), such as the
+   * one a reopened project restored, and returns that group's id instead.
    */
   addLayerGroup?: (name?: string, layerIds?: string[]) => string;
   /**
@@ -1368,6 +1409,21 @@ export interface GeoLibreAppAPI {
    * GeoJSON).
    */
   exportTextFile?: (filename: string, content: string, options?: GeoLibreFileDialogOptions) => void;
+  /**
+   * Save binary content (`Blob` or `Uint8Array`) to a file chosen by the user.
+   * The host handles platform specifics (a native save dialog under Tauri, a
+   * File System Access picker or browser download on the web). Resolves to the
+   * saved file path/name, or `null` when the user cancels on desktop or in
+   * browsers with `showSaveFilePicker`. On download-fallback browsers, a
+   * cancelled `options.promptName` dialog resolves to `null`; otherwise the
+   * fallback cannot detect browser download cancellation and resolves to the
+   * file name.
+   */
+  saveBinaryFile?: (
+    filename: string,
+    data: Blob | Uint8Array,
+    options?: GeoLibreFileDialogOptions,
+  ) => Promise<string | null>;
   /**
    * Convert WGS84 GeoJSON features to GeoParquet and save them through the
    * host's native or browser file dialog. `filename` is the base name without
@@ -2061,6 +2117,12 @@ export interface GeoLibrePlugin {
   sessionScoped?: boolean;
 }
 
+/**
+ * Optional capabilities an external plugin may declare in `plugin.json` so
+ * Manage Plugins can disclose what surfaces the plugin accesses.
+ */
+export type GeoLibrePluginCapability = "network" | "filesystem" | "sidecar" | "mapWrite" | "ui";
+
 export interface GeoLibreExternalPluginManifest {
   id: string;
   name: string;
@@ -2072,6 +2134,12 @@ export interface GeoLibreExternalPluginManifest {
    * Renderers this plugin supports. Defaults to `["maplibre"]`.
    */
   engines?: MapRendererKind[];
+  /**
+   * Optional self-declared capability labels (`network`, `filesystem`,
+   * `sidecar`, `mapWrite`, `ui`). Displayed as advisory badges for installed
+   * archive plugins in Manage Plugins; not enforced at runtime.
+   */
+  capabilities?: GeoLibrePluginCapability[];
   /**
    * Activate the plugin on startup when no saved plugin state overrides it.
    * Honored only for bundled drop-ins (public/plugins/<id>/), which are baked
@@ -2093,7 +2161,7 @@ export interface GeoLibreExternalPluginManifest {
  * Defaults to `["maplibre"]` when `engines` is omitted or empty.
  */
 export function isPluginEngineSupported(
-  plugin: Pick<GeoLibrePlugin, "engines"> | null | undefined,
+  plugin: { readonly engines?: readonly MapRendererKind[] } | null | undefined,
   engine: MapRendererKind,
 ): boolean {
   const supported: readonly MapRendererKind[] =

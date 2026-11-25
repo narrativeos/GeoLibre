@@ -64,7 +64,10 @@ import { abortReason, untilAborted } from "./abortable";
 import { cogEngineDefaults } from "./cog-render-engine";
 import { appendDiagnostic } from "./diagnostics";
 import { createExternalNativeStoreLayer } from "./external-native-layer";
-import { resolvePluginAssetUrlForLoadedPlugin } from "./external-plugins";
+import {
+  readPluginAssetForLoadedPlugin,
+  resolvePluginAssetUrlForLoadedPlugin,
+} from "./external-plugins";
 import { startGeometryEditSession } from "./geometry-edit-session";
 import { setPluginUrlParameters } from "./live-url";
 import { isDesktopRuntime } from "./is-mobile";
@@ -87,6 +90,7 @@ import { addPluginPointCloudLayer } from "./plugin-point-cloud-layer";
 import {
   clearLayerRequestHeaders,
   setPluginLayerRequestHeaders,
+  setPluginUrlRequestHeaders,
 } from "./plugin-tile-request-headers";
 import { addPluginVectorTileLayer } from "./plugin-vector-tile-layer";
 import {
@@ -101,6 +105,7 @@ import {
   openLocalDataFileWithFallback,
   pickVectorFilesWithSidecars,
   readVectorFileWithSidecars,
+  saveBinaryFileWithFallback,
   saveTextFileWithFallback,
 } from "./tauri-io";
 import {
@@ -159,11 +164,12 @@ export interface AppApiHost extends Pick<
   | "getLastGeometryEditEnd"
   | "subscribeGeometryEdit"
   | "isPluginEngineSupported"
-  | "maplibreGeoEditorPlugin"
   | "startLayerGeometryEdit"
   | "addLidarLayerFromUrl"
   | "addLidarLayerFromBytes"
 > {
+  /** Metadata needed to decide whether the edit session supports the engine. */
+  maplibreGeoEditorPlugin: Parameters<PluginsModule["isPluginEngineSupported"]>[0];
   /** The shared plugin manager, for `activatePlugin`/`deactivatePlugin`. */
   plugins: Pick<
     PluginManager,
@@ -400,6 +406,8 @@ export function createAppAPI(
       addPluginVectorTileLayer(name, url, options),
     setLayerRequestHeaders: (layerId: string, headers: Record<string, string> | null) =>
       setPluginLayerRequestHeaders(layerId, headers),
+    setUrlRequestHeaders: (urlPrefix: string, headers: Record<string, string> | null) =>
+      setPluginUrlRequestHeaders(urlPrefix, headers),
     addWmsLayer: (name: string, options: GeoLibreWmsLayerOptions) => {
       const {
         beforeLayerId,
@@ -621,6 +629,7 @@ export function createAppAPI(
       options?: GeoLibrePointCloudLayerOptions,
     ) => addPluginPointCloudLayer(api, host, source, options),
     resolvePluginAssetUrl: resolvePluginAssetUrlForLoadedPlugin,
+    readPluginAsset: readPluginAssetForLoadedPlugin,
     activatePlugin: async (pluginId: string, state?: unknown) => {
       const activated = await manager.activate(pluginId, api);
       if (!activated || !manager.isActive(pluginId)) return false;
@@ -859,6 +868,35 @@ export function createAppAPI(
         });
       })().catch((error) => {
         console.error(`Could not export ${filename}.`, error);
+      });
+    },
+    saveBinaryFile: async (
+      filename: string,
+      data: Blob | Uint8Array,
+      options?: GeoLibreFileDialogOptions,
+    ) => {
+      const extensions = options?.extensions?.length ? options.extensions : ["bin"];
+      const description = options?.description ?? (extensions[0]?.toUpperCase() || "BIN");
+      const mimeType = options?.mimeType ?? "application/octet-stream";
+      const acceptMime = mimeType.split(";")[0].trim() || "application/octet-stream";
+      let defaultName = filename;
+      if (options?.promptName && browserSaveFallsBackToDownload()) {
+        const chosen = await useFileNamePrompt.getState().prompt({
+          defaultName: filename,
+        });
+        if (chosen === null) return null;
+        defaultName = ensureFileExtension(chosen, extensions);
+      }
+      return saveBinaryFileWithFallback(data, {
+        defaultName,
+        filters: [{ name: description, extensions }],
+        browserTypes: [
+          {
+            description,
+            accept: { [acceptMime]: extensions.map((ext) => `.${ext}`) },
+          },
+        ],
+        mimeType,
       });
     },
     exportGeoParquetFile: async (filename: string, data: FeatureCollection) => {

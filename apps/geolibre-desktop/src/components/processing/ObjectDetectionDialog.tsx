@@ -31,6 +31,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { clamp } from "../../lib/clamp";
+import { uniqueLayerName } from "../../lib/unique-layer-name";
 import { BUILTIN_DETECTION_MODELS, fetchDetectionModel } from "../../lib/detection-models";
 import { readPhotoLocation } from "../../lib/geotagged-photos";
 import {
@@ -407,10 +408,16 @@ export function ObjectDetectionDialog({
       }
 
       for (const [cls, features] of byClass) {
-        addGeoJsonLayer(t("objectDetection.layerName", { class: cls }), {
-          type: "FeatureCollection",
-          features,
-        });
+        addGeoJsonLayer(
+          uniqueLayerName(
+            t("objectDetection.layerName", { class: cls }),
+            useAppStore.getState().layers,
+          ),
+          {
+            type: "FeatureCollection",
+            features,
+          },
+        );
       }
       // Fit to the union of every detected box across all classes, not just the
       // first class's layer, so no class's detections end up off-screen.
@@ -474,7 +481,8 @@ export function ObjectDetectionDialog({
       className={
         pos
           ? "pointer-events-auto absolute z-20 flex max-h-[calc(100%-2rem)] w-[min(24rem,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-lg border bg-background shadow-xl"
-          : "pointer-events-auto absolute right-3 top-16 z-20 flex max-h-[calc(100%-6rem)] w-[min(24rem,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-lg border bg-background shadow-xl"
+          : // eslint-disable-next-line local/no-physical-tailwind -- default spot of a draggable panel whose drag handler writes physical left/top.
+            "pointer-events-auto absolute right-3 top-16 z-20 flex max-h-[calc(100%-6rem)] w-[min(24rem,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-lg border bg-background shadow-xl"
       }
       style={pos ? { left: pos.x, top: pos.y } : undefined}
       role="region"

@@ -1,7 +1,9 @@
+import type { GeoEditorSettings } from "./geo-editor-settings";
 import type { FeatureCollection } from "geojson";
 import type { GeoArrowBatch } from "./geoarrow";
 export type { GeoArrowBatch };
 import type { PrintLayoutConfig } from "./print-layout-config";
+import projectConstants from "./project-constants.json";
 
 export const OPENFREEMAP_BASEMAPS = [
   {
@@ -55,7 +57,10 @@ export const DEFAULT_BASEMAP = "https://tiles.openfreemap.org/styles/liberty";
 
 export const BLANK_BASEMAP = "";
 
-export const PROJECT_VERSION = "0.2.0";
+export const PROJECT_VERSION: string = projectConstants.PROJECT_VERSION;
+
+/** Built-in plugin IDs that support project-state persistence (`getProjectState` / `applyProjectState`). */
+export const PLUGIN_STATE_IDS: readonly string[] = projectConstants.PLUGIN_STATE_IDS;
 
 /**
  * Every layer type, as a runtime list so untrusted input (an imported Layer
@@ -289,6 +294,27 @@ export interface LabelStyle {
   expression: string;
   /** `"point"` labels at the feature/centroid; `"line"` places them along lines. */
   placement: "point" | "line";
+  /**
+   * With `"line"` placement, cut a gap in the line under each label and set
+   * the text in it, the way topographic maps print contour values, so the
+   * label reads without a halo. Applies to line layers drawn from inline
+   * GeoJSON in the MapLibre view; elsewhere labels follow the line as usual.
+   */
+  lineGap: boolean;
+  /** Line removed on each side of the text when {@link lineGap} is on, in pixels. */
+  lineGapPadding: number;
+  /**
+   * Distance between repeated labels along one line, in pixels (MapLibre
+   * `symbol-spacing` for line placement).
+   */
+  lineSpacing: number;
+  /**
+   * With `"point"` placement, label each polygon feature once, inside its
+   * largest part (as QGIS does), instead of once per part and again in every
+   * map tile the polygon spans. Applies to layers drawn from inline GeoJSON in
+   * the MapLibre view. Turning it off restores MapLibre's own placement.
+   */
+  onePerPolygon: boolean;
   /** Label text size in pixels. */
   size: number;
   /** CSS color string for the label text. */
@@ -698,131 +724,7 @@ export interface LayerStyle {
   blendMode?: BlendMode;
 }
 
-export const DEFAULT_LAYER_STYLE: LayerStyle = {
-  minZoom: 0,
-  maxZoom: 24,
-  fillColor: "#3b82f6",
-  strokeColor: "#1e40af",
-  strokeWidth: 2,
-  strokeWidthUnit: "pixels",
-  strokeOpacity: 1,
-  strokeDash: [],
-  strokeBlur: 0,
-  fillOpacity: 0.6,
-  circleRadius: 6,
-  textColor: "#111827",
-  textHaloColor: "#ffffff",
-  textHaloWidth: 2,
-  textSize: 16,
-  labels: {
-    enabled: false,
-    field: "",
-    expression: "",
-    placement: "point",
-    size: 13,
-    color: "#111827",
-    haloColor: "#ffffff",
-    haloWidth: 1.5,
-    minZoom: 0,
-    maxZoom: 24,
-    allowOverlap: false,
-    anchor: "center",
-    offsetX: 0,
-    offsetY: 0,
-    rotation: 0,
-    maxWidth: 10,
-    transform: "none",
-    numberFormatEnabled: false,
-    numberDecimals: 0,
-    numberLocale: "",
-    dedupe: "off",
-    sizeExpression: "",
-    colorExpression: "",
-    opacityExpression: "",
-    visibilityExpression: "",
-    priorityExpression: "",
-  },
-  extrusionEnabled: false,
-  extrusionColor: "#3b82f6",
-  extrusionOpacity: 0.8,
-  extrusionHeightProperty: "height",
-  extrusionHeightScale: 1,
-  extrusionBase: 0,
-  extrusionBaseProperty: "",
-  extrusionBaseScale: 1,
-  extrusionFloorHeight: 0,
-  extrusionAdvancedStyleEnabled: false,
-  extrusionColorExpression: "",
-  extrusionHeightExpression: "",
-  extrusionBaseExpression: "",
-  elevation3dEnabled: false,
-  elevation3dVerticalScale: 1,
-  elevation3dOffset: 0,
-  vectorStyleMode: "single",
-  vectorStyleProperty: "",
-  vectorStyleClassCount: 5,
-  vectorStyleColorRamp: "viridis",
-  vectorStyleClassificationScheme: "equal-interval",
-  vectorStyleStops: [
-    { value: 0, color: "#dbeafe" },
-    { value: 1, color: "#2563eb" },
-  ],
-  vectorStyleExpression: "",
-  vectorRules: [],
-  proportionalSizeEnabled: false,
-  proportionalSizeProperty: "",
-  proportionalSizeMinValue: 0,
-  proportionalSizeMaxValue: 100,
-  proportionalSizeMinRadius: 4,
-  proportionalSizeMaxRadius: 24,
-  fillPattern: "none",
-  fillPatternColor: "#1e40af",
-  fillPatternSvg: "",
-  markerEnabled: false,
-  markerShape: "circle",
-  markerColor: "#3b82f6",
-  markerSize: 18,
-  markerSvg: "",
-  simpleStyleEnabled: false,
-  diagramType: "none",
-  diagramFields: [],
-  diagramSizeMode: "fixed",
-  diagramSize: 30,
-  diagramSizeProperty: "",
-  diagramMinZoom: 0,
-  diagramDeclutter: false,
-  pointRenderer: "single",
-  heatmapRadius: 30,
-  heatmapIntensity: 1,
-  heatmapColorRamp: "turbo",
-  heatmapWeightProperty: "",
-  clusterRadius: 50,
-  clusterMaxZoom: 14,
-  invertedFillEnabled: false,
-  lineDecoration: "none",
-  lineDecorationColor: "",
-  lineDecorationSize: 12,
-  lineDecorationSpacing: 80,
-  geometryGenerator: "none",
-  geometryGeneratorBufferDistance: 1000,
-  geometryGeneratorBufferProperty: "",
-  geometryGeneratorFillColor: "#f59e0b",
-  geometryGeneratorStrokeColor: "#b45309",
-  geometryGeneratorStrokeWidth: 2,
-  geometryGeneratorOpacity: 0.4,
-  geometryGeneratorCircleRadius: 5,
-  geometryGeneratorSizeProperty: "",
-  geometryGeneratorSizeMinValue: 0,
-  geometryGeneratorSizeMaxValue: 100,
-  geometryGeneratorSizeMinRadius: 4,
-  geometryGeneratorSizeMaxRadius: 24,
-  rasterBrightnessMin: 0,
-  rasterBrightnessMax: 1,
-  rasterSaturation: 0,
-  rasterContrast: 0,
-  rasterHueRotate: 0,
-  blendMode: DEFAULT_BLEND_MODE,
-};
+export const DEFAULT_LAYER_STYLE: LayerStyle = projectConstants.DEFAULT_LAYER_STYLE as LayerStyle;
 
 /**
  * Read a layer style property, falling back to the shared default when the
@@ -918,7 +820,43 @@ export interface LayerJoin {
 }
 
 /** Edit-widget kinds the Attribute Form designer can assign to a field. */
-export type AttributeFormWidget = "text" | "number" | "range" | "checkbox" | "date" | "valueMap";
+export type AttributeFormWidget =
+  | "text"
+  | "number"
+  | "range"
+  | "checkbox"
+  | "date"
+  | "valueMap"
+  | "attachment";
+
+/**
+ * Where a dropdown reads its entries from when they are another layer's rows
+ * (a QGIS Value Relation or Relation Reference). Resolved against that
+ * layer's current features each time a form is shown, so a record added to
+ * the referenced layer is selectable at once.
+ */
+export interface AttributeFormValueRelation {
+  /** Id of the referenced layer in the same project. */
+  layerId: string;
+  /** Property of the referenced features that is stored on this field. */
+  keyField: string;
+  /** Property shown as the entry's label. */
+  labelField?: string;
+  /**
+   * QGIS expression evaluated per referenced feature for the label, used when
+   * there is no {@link labelField} (a Relation Reference shows the referenced
+   * layer's display expression).
+   */
+  labelExpression?: string;
+}
+
+/** A run of fields in a form: a tab or group box in QGIS, or the fields between two. */
+export interface AttributeFormSection {
+  /** Heading shown above the run; empty for none. */
+  title: string;
+  /** Field names, in the order they are shown. */
+  fields: string[];
+}
 
 /** One selectable entry of a `valueMap` widget (stored value + display label). */
 export interface AttributeFormValueMapEntry {
@@ -947,8 +885,14 @@ export interface AttributeFormFieldConfig {
    * exempt: unchecked is a valid state, not a missing value.
    */
   required?: boolean;
-  /** Dropdown entries for the `valueMap` widget. */
+  /**
+   * Dropdown entries for the `valueMap` widget. With a {@link valueRelation}
+   * these are only the fallback used while the referenced layer is missing or
+   * has not loaded.
+   */
   valueMap?: AttributeFormValueMapEntry[];
+  /** Read the dropdown's entries from another layer's features. */
+  valueRelation?: AttributeFormValueRelation;
   /**
    * Declared storage type of the field. When set, coercion follows it instead
    * of guessing from the value map (a text field whose codes are "1" and "2"
@@ -979,11 +923,26 @@ export interface AttributeFormFieldConfig {
    * Empty/invalid expressions fail open so a typo cannot hide data entry.
    */
   visibilityExpression?: string;
+  /**
+   * Expression that pre-fills the field when a new feature is captured, in
+   * the QGIS expression subset `qgis-expression.ts` evaluates: `now()`,
+   * `uuid()`, `"site" || '-' || format_date(now(), 'yyyyMMdd')`, or a GPS
+   * variable such as `@position_horizontal_accuracy`. An expression that
+   * cannot be evaluated leaves the field empty.
+   */
+  defaultValue?: string;
 }
 
 /** The Attribute Form designer's whole per-layer configuration. */
 export interface AttributeFormConfig {
   fields: AttributeFormFieldConfig[];
+  /**
+   * Runs of fields the capture form shows in order, each under its title. A
+   * run with an empty title has no heading (fields that sit between two
+   * groups). A field no section lists is shown after them. Absent means one
+   * flat list.
+   */
+  sections?: AttributeFormSection[];
 }
 
 /** Point of contact recorded in a layer's {@link LayerDescriptiveMetadata}. */
@@ -1214,6 +1173,13 @@ export interface LayerQuickFilter {
    * filter rather than emptying the map.
    */
   values?: (string | number | boolean)[];
+  /**
+   * `categorical`: also keep features whose value is blank (a missing
+   * property, `null`, or an empty string), the ones the Dashboard charts group
+   * as "(blank)". Kept apart from `values` so it can never collide with a real
+   * value that happens to read "(blank)". On its own it keeps only the blanks.
+   */
+  includeBlank?: boolean;
   /** `range`: inclusive bounds. `null`/omitted leaves that side open. */
   min?: number | null;
   max?: number | null;
@@ -1583,6 +1549,39 @@ export const SQL_QUERY_SOURCE_KIND = "sql-query";
 export const NETCDF_IMAGE_SOURCE_KIND = "netcdf-image";
 
 /**
+ * Metadata `sourceKind` marking an ArcGIS ImageServer drawn as a `raster` layer.
+ *
+ * Defined here so the plugin that adds these layers and `@geolibre/map` (whose
+ * Identify reads their pixel values through the service's `/identify`) share
+ * one value.
+ */
+export const ARCGIS_IMAGE_SERVICE_SOURCE_KIND = "arcgis-image-service";
+
+/**
+ * Metadata `sourceKind` marking a Microsoft Planetary Computer raster layer
+ * (one STAC item, or a mosaic of many) drawn by the Planetary Computer panel.
+ *
+ * Defined here so the plugin that adds these layers, the Layer Library's
+ * restore dispatch, and `@geolibre/map` (whose Identify reads their pixel
+ * values through the application's raster bridge) share one value.
+ */
+export const PLANETARY_COMPUTER_SOURCE_KIND = "planetary-computer-raster";
+
+/**
+ * Whether a layer is a Planetary Computer raster the panel's control draws.
+ *
+ * @param layer - The layer to test.
+ * @returns True for a control-drawn Planetary Computer item or mosaic layer.
+ */
+export function isPlanetaryComputerLayer(layer: GeoLibreLayer): boolean {
+  return (
+    layer.type === "raster" &&
+    layer.metadata.sourceKind === PLANETARY_COMPUTER_SOURCE_KIND &&
+    layer.metadata.externalNativeLayer === true
+  );
+}
+
+/**
  * Detect a DuckDB query layer rendered through the plugin's external deck.gl
  * overlay. Shared by `@geolibre/map`, `@geolibre/plugins`, and the desktop
  * app so the detection criteria cannot drift.
@@ -1791,6 +1790,8 @@ export type MapProjection = "globe" | "mercator";
 export type MapScaleUnit = "metric" | "imperial" | "nautical";
 
 export interface MapPreferences {
+  /** Project-specific GeoEditor form fields and automatic popup preference. */
+  geoEditor?: GeoEditorSettings;
   restrictBounds: boolean;
   bounds: [number, number, number, number];
   minZoom: number;
@@ -1824,6 +1825,24 @@ export interface MapPreferences {
    * Ignored by 2D renderers; absent means the renderer's normal global source.
    */
   terrainIonAssetId?: number;
+  /**
+   * Vertical exaggeration of the 3D terrain, as set in Terrain settings.
+   * Absent means the renderer default (1).
+   */
+  terrainExaggeration?: number;
+  /**
+   * HTTP(S) URL of the Cloud Optimized GeoTIFF DEM the 3D terrain is drawn
+   * from. Absent means the renderer's built-in global terrain. A DEM opened
+   * from a local file has no URL to save, so it is not kept.
+   */
+  terrainSource?: string;
+  /**
+   * Whether a custom terrain DEM is surrounded by the global terrain, so it
+   * does not stand as a raised block with vertical walls (#3470). Absent means
+   * the default for the source: on for a DEM read from a URL, off for a local
+   * file, which should not send requests off the device unasked.
+   */
+  terrainFillOutside?: boolean;
   /** Mapbox-only style. New projects use Streets; absent follows the shared basemap. */
   mapboxStyleUrl?: string;
   /**
@@ -1976,36 +1995,8 @@ export interface ProjectPluginState {
   settings: Record<string, unknown>;
 }
 
-export const DEFAULT_PROJECT_PREFERENCES: ProjectPreferences = {
-  map: {
-    restrictBounds: false,
-    bounds: [-180, -85, 180, 85],
-    minZoom: 0,
-    maxZoom: 24,
-    maxPitch: 85,
-    renderWorldCopies: true,
-    projection: "globe",
-    ellipsoidId: "earth",
-    scaleUnit: "metric",
-    // Off by default: turning it on can send pointer coordinates to a public
-    // elevation service, which should be an explicit choice.
-    showPointerElevation: false,
-    terrainEnabled: false,
-    coordinateFormat: "dd",
-    zoomToNewLayers: true,
-    mapboxStyleUrl: "mapbox://styles/mapbox/standard",
-    arcgisBasemap: "arcgis/streets",
-    // With an Ion token this is the globe's photographic default. The
-    // availability gate transparently falls back to the project basemap when
-    // no token is configured.
-    cesiumBasemap: "bing-aerial",
-  },
-  environmentVariables: [],
-  geocoding: {
-    providerId: "nominatim",
-    apiKeys: {},
-  },
-};
+export const DEFAULT_PROJECT_PREFERENCES: ProjectPreferences =
+  projectConstants.DEFAULT_PROJECT_PREFERENCES as unknown as ProjectPreferences;
 
 /**
  * A single user override for one legend item, keyed in {@link LegendConfig.overrides}
@@ -2200,21 +2191,7 @@ export interface StoryMap {
   chapters: StoryChapter[];
 }
 
-export const DEFAULT_STORY_MAP: StoryMap = {
-  title: "",
-  subtitle: "",
-  byline: "",
-  footer: "",
-  theme: "dark",
-  showMarkers: false,
-  markerColor: "#3fb1ce",
-  inset: false,
-  insetPosition: "bottom-left",
-  hideChapterNav: false,
-  startSlide: "none",
-  endSlide: "none",
-  chapters: [],
-};
+export const DEFAULT_STORY_MAP: StoryMap = projectConstants.DEFAULT_STORY_MAP as StoryMap;
 
 // ============================================================
 // Knowledge Graph types — NLP-derived entity-relation graph overlaid on the

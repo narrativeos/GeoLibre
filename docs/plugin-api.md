@@ -197,6 +197,10 @@ export interface GeoLibreAppAPI {
     layerId: string,
     headers: Record<string, string> | null
   ) => boolean;
+  setUrlRequestHeaders?: (
+    urlPrefix: string,
+    headers: Record<string, string> | null
+  ) => void;
   addWmsLayer?: (name: string, options: GeoLibreWmsLayerOptions) => string;
   addWfsLayer?: (name: string, options: GeoLibreWfsLayerOptions) => Promise<string>;
   // Native client-side COG (reads the GeoTIFF directly; band/rescale/colormap/
@@ -264,6 +268,17 @@ export interface GeoLibreAppAPI {
     content: string,
     options?: GeoLibreFileDialogOptions
   ) => void;
+  // Save binary plugin output (`Blob` or `Uint8Array`) through the host's
+  // native or browser file dialog. Resolves to the saved path/name, or null
+  // when the user cancels on desktop or in browsers with the File System Access
+  // picker (`showSaveFilePicker`); browsers using the download fallback cannot
+  // detect cancellation and resolve to the file name unless `promptName` is
+  // cancelled first.
+  saveBinaryFile?: (
+    filename: string,
+    data: Blob | Uint8Array,
+    options?: GeoLibreFileDialogOptions
+  ) => Promise<string | null>;
   // Convert WGS84 GeoJSON to GeoParquet with the host's established writer.
   // The filename is a base name without an extension.
   exportGeoParquetFile?: (
@@ -537,15 +552,20 @@ Built-in plugins ship with GeoLibre itself. Most plugins do **not** need to be
 built in — see [External plugins](#external-plugins) to ship one without forking
 GeoLibre. To add one to this repository:
 
-1. Create a plugin file in `packages/plugins/src/plugins/`.
+1. Add its metadata to `packages/plugins/src/builtin-plugin-metadata.ts` with
+   an id, name, version, menu category, supported engines, and declared hooks.
+   Include a default control position if the plugin exposes position hooks.
+   This catalog is available before implementations are loaded.
+
+2. Create a plugin file in `packages/plugins/src/plugins/`. Reuse the catalog
+   metadata so the implementation and lazy registration share one definition.
 
    ```typescript
    import type { GeoLibreAppAPI, GeoLibrePlugin } from "../types";
+   import { builtInPluginProperties } from "../builtin-plugin-metadata";
 
    export const myPlugin: GeoLibrePlugin = {
-     id: "my-plugin",
-     name: "My Plugin",
-     version: "0.1.0",
+     ...builtInPluginProperties("my-plugin"),
      activate: (app: GeoLibreAppAPI) => {
        app.setBasemap("https://example.com/style.json");
      },
@@ -561,26 +581,24 @@ GeoLibre. To add one to this repository:
    keeping what they last selected. Plugins that add controls, listeners, or
    layers must undo them in `deactivate()`.
 
-2. Export it from `packages/plugins/src/index.ts`.
+3. Export it from `packages/plugins/src/index.ts` for SDK consumers.
 
    ```typescript
    export { myPlugin } from "./plugins/my-plugin";
    ```
 
-3. Register it in `apps/geolibre-desktop/src/hooks/usePlugins.ts` by adding it
-   to the `BUILT_IN_PLUGINS` array, which is passed to `manager.registerAll`.
+4. Add a dynamic import to the module registry in
+   `packages/plugins/src/builtin-plugins.ts`, following its existing entries.
+   Add the plugin's export to both the load and peek selector tables. Plugins
+   exported from the same implementation file share one module loader.
+   `BUILT_IN_PLUGINS` derives registration descriptors from the catalog;
+   `usePlugins.ts` registers them through `manager.registerLazy`.
 
-   ```typescript
-   import { myPlugin } from "@geolibre/plugins";
-
-   const BUILT_IN_PLUGINS: GeoLibrePlugin[] = [
-     maplibreLayerControlPlugin,
-     maplibreGeoEditorPlugin,
-     // ...
-     myPlugin,
-   ];
-   manager.registerAll(BUILT_IN_PLUGINS);
-   ```
+5. Run `npm run plugins:docs` and the built-in contract tests. The contract
+   suite imports each implementation and checks its metadata, actual hooks,
+   and initial control position against the catalog. Host helpers that need
+   runtime state prepare the plugin through `manager.runPluginHelper` before
+   creating controls. Use specific package entrypoints for host imports.
 
 For a MapLibre control plugin, add the package dependency, then call
 `app.addMapControl(control, "top-left")` in `activate()` and
@@ -921,6 +939,8 @@ if (subBasins) app.removeLayerGroup?.(subBasins);
 
 `moveLayerGroupToGroup` is the group-of-groups counterpart of `moveLayersToGroup`: the same reparenting the Layers panel's own "Move to group" menu performs. It is a no-op when either id is unknown, when the group is already in that parent, and when the move would make a group its own ancestor — the host refuses the cycle rather than corrupting the tree, so a plugin does not have to walk the parent chain itself.
 
+A call to `addLayerGroup` that names its layers reuses a folder of the same name that holds nothing but some of those layers (or nothing at all) instead of creating a second one. That is what happens when a saved project is reopened: the folder comes back with the plugin's layers in it, and the plugin, reactivated, asks for it again. A namesake that holds anything else, another layer or a subgroup, is a different folder and is left alone, and a call without layers always creates a new group. An empty folder of that name, even one the user made, is reused.
+
 `addLayerGroup` is the only source of group ids for folders a plugin creates. To address a folder it did not create — one the user made, or one another plugin made — read the tree first:
 
 ```typescript
@@ -946,7 +966,7 @@ app.setLayerVisibility?.(rasterLayerId, false);
 
 ## Layer styles
 
-`importLayerStyle` applies a style written in another format to a layer, like the Layers panel's "Import style": an OGC SLD, a QGIS QML or a Mapbox GL style JSON, detected from the content. The style is merged over the layer's current one, so fields it does not describe keep their values, and it is saved with the project. Like the Layers panel, it styles only GeoJSON and vector-tile layers; it accepts any such layer id, not only the plugin's own, and throws for an unknown one.
+`importLayerStyle` applies a style written in another format to a layer, like the Layers panel's "Import style": an OGC SLD, a QGIS QML, an ArcGIS Pro layer file (`.lyrx`) or a Mapbox GL style JSON, detected from the content. The style is merged over the layer's current one, so fields it does not describe keep their values, and it is saved with the project. A `.lyrx` symbol is the exception: it is a whole symbol, so it also switches off the layer's dash, blur, line decorations, fill pattern, inverted fill, icon marker, heat map or cluster renderer and proportional sizing, and resets outline transparency, widths and circle radius to GeoLibre's defaults where the file does not set them. Like the Layers panel, it styles only GeoJSON and vector-tile layers; it accepts any such layer id, not only the plugin's own, and throws for an unknown one.
 
 A plugin that adds features from a web service can dress them as the service does. A GeoServer, for example, returns a layer's SLD for WMS `GetStyles`:
 
@@ -1149,6 +1169,61 @@ app.setLayerRequestHeaders?.(layerId, { Authorization: `Bearer ${newAccessToken}
 - **MapLibre only.** The Mapbox, ArcGIS and Cesium renderers request tiles without them, and so does the desktop app's native WMS route, which fetches WMS tiles outside MapLibre.
 - **CORS.** A header turns a tile request into one the browser preflights, so the service must allow the app's origin and the header (for example `Access-Control-Allow-Headers: Authorization`).
 - `setLayerRequestHeaders` returns false when there is no such layer or it has no tile URL. It throws on a header name that isn't a valid token or that the browser sets itself (`Cookie`, `Host`, `Origin`, `Sec-*`, `Proxy-*` and the rest of the Fetch standard's forbidden names), a name given twice in different cases, a value with a line break or a character above U+00FF, or an unscoped tile URL.
+
+#### A source the plugin draws itself
+
+A plugin that adds its own source with `getMap().addSource` and doesn't mirror it into the layer store (a transient preview, say, that shouldn't be saved with the project) has no layer for `setLayerRequestHeaders` to name. `setUrlRequestHeaders` attaches the headers to the URL instead:
+
+```typescript
+const map = app.getMap?.();
+app.setUrlRequestHeaders?.("https://tiles.example.org/preview/", {
+  Authorization: `Bearer ${accessToken}`,
+});
+map?.addSource("preview", {
+  type: "raster",
+  tiles: ["https://tiles.example.org/preview/{z}/{x}/{y}.png"],
+});
+
+// In deactivate(): stop sending them.
+app.setUrlRequestHeaders?.("https://tiles.example.org/preview/", null);
+```
+
+- Every tile and TileJSON request whose URL starts with the prefix carries the headers, whichever source asks, so set them before adding the source. The prefix follows a layer's rule (a fixed host and the start of a path; a template is cut at its first `{`), and an unscoped one throws.
+- They belong to the plugin, not to a layer or the project: held in memory, never saved, and sent until the plugin clears them with `null`, so clear them in `deactivate`. Calling it again for the same prefix replaces them, which is how a refreshed token is put in.
+- Where a layer's own headers also match, the longer prefix wins, and on the same prefix the layer's do. The `MapLibre only` and `CORS` notes above apply here too.
+
+## Plugin assets
+
+A plugin can ship data files (a lookup table, a model, a sample dataset) inside
+its own bundle and read them back as raw bytes:
+
+```ts
+// readPluginAsset?: (pluginId: string, relativePath: string) => Promise<Uint8Array | null>
+const bytes = await app.readPluginAsset?.("my-plugin", "data/classes.json");
+if (bytes) {
+  const classes = JSON.parse(new TextDecoder().decode(bytes));
+}
+```
+
+- For a plugin installed from the desktop filesystem (a zip archive or a
+  development directory), the host reads the file out of that bundle. For a
+  URL-installed plugin it fetches the file relative to the plugin's own
+  base URL.
+- It resolves `null` when the plugin is unknown or built-in, `relativePath` is
+  absolute or escapes the plugin's bundle, the file does not exist or is larger
+  than 50 MB, a URL read takes longer than 30 seconds, or the build cannot read
+  bundles: the Mac App Store build always, and the web build for plugins
+  installed from a zip (those keep only their entry and style sources).
+- Pass your own plugin's id. All plugins share one JS context, so the host
+  cannot verify the caller; this is a convention, not a security boundary.
+- For a URL-installed plugin, `app.resolvePluginAssetUrl?.(pluginId, relativePath)`
+  returns the URL `readPluginAsset` fetches, for code that needs a URL rather
+  than bytes (a worker, a WebAssembly module). `relativePath` is a file path,
+  not a URL: pass the raw file name and the host percent-encodes each segment,
+  so `#`, `?`, `%` and spaces name the same file in both APIs. Do not
+  pre-encode: `"data/my%20file.json"` names a file literally called
+  `my%20file.json`, not `my file.json`. It returns
+  `null` for a plugin installed from the desktop filesystem.
 
 ## Zarr layers
 
@@ -1920,6 +1995,8 @@ need them.
 
 Manifest paths must be relative zip paths with forward slashes, no leading slash, no backslashes, and no `..` segments. External plugins cannot set `activeByDefault` on the exported plugin object, and the manifest-level flag is honored only for bundled drop-ins (see "Bundled plugins" above); saved project state can still reactivate an external plugin by ID after the zip is loaded.
 
+The optional `capabilities` field accepts an array of self-declared capability labels (`"network"`, `"filesystem"`, `"sidecar"`, `"mapWrite"`, `"ui"`). Manage Plugins surfaces them as advisory badges on installed archive plugins; they are informational and are not enforced at runtime.
+
 The optional `style` CSS is injected globally into the host document, not scoped to the plugin. Plugin authors are responsible for scoping their selectors (for example with a plugin-specific class prefix) so broad rules do not restyle the rest of the app. Injected CSS can also issue network requests through `url()` references and `@import`, so a plugin stylesheet can load external fonts, images, or additional sheets; treat plugin CSS with the same trust expectations as plugin code.
 
 When using the template, update `geolibre-plugin/plugin.json` and `src/geolibre.ts` together so `id`, `name`, and `version` stay in sync. Run `npm run package:geolibre`, then either copy the generated zip into the desktop app data `plugins/` directory, add the template's `geolibre-plugin/` directory in Settings > Plugins for local development, or host the `geolibre-plugin/` directory and add its `plugin.json` URL.
@@ -2328,7 +2405,7 @@ only for the shared surface; a mapbox-gl map has none of MapLibre's extensions:
   MapLibre-only (Overture Maps instead asks `maplibre-gl-overture-maps` for
   plain `.pmtiles` URLs, which mapbox-gl 3.30+ reads through its own tile
   provider). `setTransformRequest` — Mapbox takes `transformRequest`
-  only at construction, so tile request headers (`setLayerRequestHeaders`,
+  only at construction, so tile request headers (`setLayerRequestHeaders`, `setUrlRequestHeaders`,
   GeoLens private rasters) are MapLibre-only. Custom `CustomLayerInterface` layers
   (`capabilities.customLayers` is false on Mapbox). The terrain camera helpers
   (`calculateCameraOptionsFromCameraLngLatAltRotation`,

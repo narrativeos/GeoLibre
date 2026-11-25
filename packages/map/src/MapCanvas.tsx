@@ -31,13 +31,17 @@ import {
   FEATURE_SELECTION_BEGIN_EVENT,
   type FeatureSelectionMap,
 } from "./map-feature-selection";
+import { queryIdentifyFeatures } from "./touch-identify";
 import { isGlobeControlToggleClick } from "./globe-control-toggle";
 import { createGlobalIdentifyHitDeduper } from "./identify-all";
 import {
   duckDBBridge,
-  fetchWmsIdentifyProperties,
+  fetchServiceIdentifyProperties,
   isAbortError,
+  isBridgedRasterIdentifyLayer,
   isPixelIdentifyLayer,
+  isArcGISImageServiceLayer,
+  isServiceIdentifyLayer,
   isWmsLayer,
   isWmsQueryable,
   pixelIdentifyProperties,
@@ -73,6 +77,12 @@ import { type MapDiagnosticEvent, summarizeDiagnosticTile } from "./map-diagnost
 import "maplibre-gl/dist/maplibre-gl.css";
 import "maplibre-gl-layer-control/style.css";
 import "./layer-control-overrides.css";
+
+/** Reads a pixel layer's identify rows at a clicked `[lng, lat]`; null is a miss. */
+type IdentifyPixelReader = (
+  lngLat: [number, number],
+  options: { signal: AbortSignal },
+) => Promise<Record<string, unknown> | null>;
 
 export interface MapCanvasProps {
   controllerRef?: React.MutableRefObject<MapEngine | null>;
@@ -245,6 +255,7 @@ export const MapCanvas = memo(function MapCanvas({
   const selectedFeatureIds = useAppStore((s) => s.selectedFeatureIds);
   const identifyLayerId = useAppStore((s) => s.identifyLayerId);
   const zoomToSelectedFeature = useAppStore((s) => s.ui.zoomToSelectedFeature);
+  const showEdgeLengths = useAppStore((s) => s.ui.showEdgeLengths);
   const selectFeature = useAppStore((s) => s.selectFeature);
   const selectLayer = useAppStore((s) => s.selectLayer);
   const setMapView = useAppStore((s) => s.setMapView);
@@ -488,28 +499,43 @@ export const MapCanvas = memo(function MapCanvas({
     controller.current?.waitAndSyncLayers(renderLayers);
   }, [renderLayers]);
 
+  const lastPointerTypeRef = useRef<string | null>(null);
+
   useEffect(() => {
     const map = controller.current?.getMap();
     if (!map) return;
-    return attachFeatureSelection(map as unknown as FeatureSelectionMap, {
+    const canvas = map.getCanvas();
+    const recordPointerType = (event: PointerEvent) => {
+      lastPointerTypeRef.current = event.pointerType;
+    };
+    canvas.addEventListener("pointerdown", recordPointerType, { passive: true });
+    const detachSelection = attachFeatureSelection(map as unknown as FeatureSelectionMap, {
       state: {
         active: featureSelectionActive,
         cancel: cancelFeatureSelection,
       },
       featureIdAtPoint: (layer, point) => {
         const queryIds = identifyStyleLayerIds(layer).filter((id) => map.getLayer(id));
-        const rendered = map.queryRenderedFeatures(
-          [
-            [point.x - 4, point.y - 4],
-            [point.x + 4, point.y + 4],
-          ],
-          { layers: queryIds },
+        const rendered = queryIdentifyFeatures(
+          (geometry, options) =>
+            map.queryRenderedFeatures(
+              geometry as maplibregl.PointLike | [maplibregl.PointLike, maplibregl.PointLike],
+              options,
+            ),
+          point,
+          queryIds,
+          lastPointerTypeRef.current,
+          4,
         );
         return rendered[0] ? findFeatureId(layer, rendered[0]) : null;
       },
       onDiagnostic: (event) => onMapDiagnosticEventRef.current?.(event),
       onEnd: () => setMapLibreIdentifyCursor(map, Boolean(useAppStore.getState().identifyLayerId)),
     });
+    return () => {
+      canvas.removeEventListener("pointerdown", recordPointerType);
+      detachSelection();
+    };
   }, []);
 
   // Stable key over just the geotagged-photo layer ids, so the photo-click
@@ -558,6 +584,12 @@ export const MapCanvas = memo(function MapCanvas({
       previousDuckDBSelectionLayerId.current = null;
     }
   }, [layers, selectedLayerId, selectedFeatureId, selectedFeatureIds, zoomToSelectedFeature]);
+
+  // Side lengths of the selected polygons. The controller keeps the highlighted
+  // features, so switching this on labels the current selection immediately.
+  useEffect(() => {
+    controller.current?.setEdgeLengthLabels(showEdgeLengths);
+  }, [showEdgeLengths]);
 
   useEffect(() => {
     const map = controller.current?.getMap();
@@ -615,10 +647,12 @@ export const MapCanvas = memo(function MapCanvas({
         const hits: GlobalIdentifyHit[] = [];
         const acceptHit = createGlobalIdentifyHitDeduper();
         const queryLayerIds = [...owners.keys()];
-        const rendered =
-          queryLayerIds.length === 0
-            ? []
-            : map.queryRenderedFeatures(event.point, { layers: queryLayerIds });
+        const rendered = queryIdentifyFeatures(
+          (geometry, options) => map.queryRenderedFeatures(geometry, options),
+          event.point,
+          queryLayerIds,
+          lastPointerTypeRef.current,
+        );
         for (const feature of rendered) {
           const owner = owners.get(feature.layer.id);
           if (!owner) continue;
@@ -714,8 +748,11 @@ export const MapCanvas = memo(function MapCanvas({
         const asyncLayers = eligibleLayers.filter(
           (candidate) =>
             (isWmsLayer(candidate) && isWmsQueryable(candidate)) ||
+            isArcGISImageServiceLayer(candidate) ||
             isPixelIdentifyLayer(candidate) ||
+            isBridgedRasterIdentifyLayer(candidate) ||
             candidate.type === "cog" ||
+            candidate.type === "zarr" ||
             candidate.metadata.sourceKind === NETCDF_IMAGE_SOURCE_KIND,
         );
         if (asyncLayers.length === 0) {
@@ -737,12 +774,13 @@ export const MapCanvas = memo(function MapCanvas({
         void Promise.all(
           asyncLayers.map(async (candidate): Promise<GlobalIdentifyHit | null> => {
             try {
-              if (isWmsLayer(candidate)) {
-                const result = await fetchWmsIdentifyProperties(
+              if (isServiceIdentifyLayer(candidate)) {
+                const result = await fetchServiceIdentifyProperties(
                   candidate,
                   [event.lngLat.lng, event.lngLat.lat],
                   map.getZoom(),
                   abortController.signal,
+                  { labels: identifyAllLabels },
                 );
                 if (
                   !result ||
@@ -754,6 +792,9 @@ export const MapCanvas = memo(function MapCanvas({
                   layer: candidate,
                   properties: result.properties,
                   featureId: result.featureId == null ? null : String(result.featureId),
+                  ...(isArcGISImageServiceLayer(candidate)
+                    ? { title: identifyAllLabels.pixel }
+                    : {}),
                 };
               }
 
@@ -761,7 +802,10 @@ export const MapCanvas = memo(function MapCanvas({
               // NetCDF dialog marks these layers `pixelIdentify` too, and that
               // branch reads through the Time Slider bridge, which knows
               // nothing about a retained NetCDF grid.
-              if (candidate.metadata.sourceKind === NETCDF_IMAGE_SOURCE_KIND) {
+              if (
+                candidate.metadata.sourceKind === NETCDF_IMAGE_SOURCE_KIND ||
+                candidate.type === "zarr"
+              ) {
                 const result = await identifyRasterLayerAt?.(
                   candidate,
                   [event.lngLat.lng, event.lngLat.lat],
@@ -857,6 +901,9 @@ export const MapCanvas = memo(function MapCanvas({
     // retained grid directly, and the image layer has no features to query.
     if (layer.metadata.sourceKind === NETCDF_IMAGE_SOURCE_KIND) return;
 
+    // And for a Zarr cube: useZarrIdentify reads the value through the renderer.
+    if (layer.type === "zarr") return;
+
     setMapLibreIdentifyCursor(map, true);
 
     let wmsIdentifyAbortController: AbortController | null = null;
@@ -920,9 +967,22 @@ export const MapCanvas = memo(function MapCanvas({
         popup.once("close", onClose);
       };
 
-      if (isPixelIdentifyLayer(layer)) {
-        const identifyPixelAt = timeSliderBridge()?.identifyPixelAt;
-        if (!identifyPixelAt) {
+      const bridgedRaster = isBridgedRasterIdentifyLayer(layer);
+      if (isPixelIdentifyLayer(layer) || bridgedRaster) {
+        // Two readers share this flow. The Time Slider bridge reads its own
+        // COG/mosaic sources; any other pixel layer (a Planetary Computer
+        // layer) is read by the application's raster bridge.
+        const timeSliderRead = bridgedRaster ? undefined : timeSliderBridge()?.identifyPixelAt;
+        const readProperties: IdentifyPixelReader | undefined = bridgedRaster
+          ? identifyRasterLayerAt &&
+            (async (lngLat, options) =>
+              (await identifyRasterLayerAt(layer, lngLat, options))?.properties ?? null)
+          : timeSliderRead &&
+            (async (lngLat, options) => {
+              const result = await timeSliderRead(layer.id, lngLat, options);
+              return result ? pixelIdentifyProperties(result) : null;
+            });
+        if (!readProperties) {
           clearIdentifyResult();
           return;
         }
@@ -946,18 +1006,22 @@ export const MapCanvas = memo(function MapCanvas({
         };
         loadingPopup!.once("close", onLoadingClose);
 
-        void identifyPixelAt(layer.id, [event.lngLat.lng, event.lngLat.lat], {
+        void readProperties([event.lngLat.lng, event.lngLat.lat], {
           signal: abortController.signal,
         })
-          .then((result) => {
+          .then((properties) => {
             if (userDismissed || abortController.signal.aborted) return;
             pixelIdentifyAbortController = null;
             loadingPopup?.off("close", onLoadingClose);
             // A null result means the click landed off the image grid, which is
             // an ordinary miss rather than a failure.
             showIdentifyPopup(
-              result
-                ? createIdentifyPopupElement(layer.name, pixelIdentifyProperties(result))
+              properties
+                ? createIdentifyPopupElement(layer.name, properties, undefined, {
+                    popup: layer.popup,
+                    fieldVisibility: layer.fieldVisibility,
+                    zoom: map.getZoom(),
+                  })
                 : createIdentifyMessagePopupElement(layer.name, identifyAllLabels.noData),
             );
           })
@@ -982,7 +1046,7 @@ export const MapCanvas = memo(function MapCanvas({
         return;
       }
 
-      if (isWmsLayer(layer)) {
+      if (isServiceIdentifyLayer(layer)) {
         wmsIdentifyAbortController?.abort();
         const abortController = new AbortController();
         wmsIdentifyAbortController = abortController;
@@ -1006,11 +1070,12 @@ export const MapCanvas = memo(function MapCanvas({
         // showIdentifyPopup just assigned identifyPopup.current, so it is set.
         loadingPopup!.once("close", onLoadingClose);
 
-        void fetchWmsIdentifyProperties(
+        void fetchServiceIdentifyProperties(
           layer,
           [event.lngLat.lng, event.lngLat.lat],
           map.getZoom(),
           abortController.signal,
+          { labels: identifyAllLabels },
         )
           .then((result) => {
             if (userDismissed || abortController.signal.aborted) return;
@@ -1073,9 +1138,12 @@ export const MapCanvas = memo(function MapCanvas({
         return;
       }
 
-      const [feature] = map.queryRenderedFeatures(event.point, {
-        layers: queryLayerIds,
-      });
+      const [feature] = queryIdentifyFeatures(
+        (geometry, options) => map.queryRenderedFeatures(geometry, options),
+        event.point,
+        queryLayerIds,
+        lastPointerTypeRef.current,
+      );
       if (!feature) {
         clearIdentifyResult();
         return;

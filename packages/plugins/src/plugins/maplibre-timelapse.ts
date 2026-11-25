@@ -1,3 +1,6 @@
+import { TIMELAPSE_PLUGIN_ID } from "../plugin-ids";
+export { TIMELAPSE_PLUGIN_ID } from "../plugin-ids";
+import { builtInPluginProperties } from "../builtin-plugin-metadata";
 /**
  * Timelapse mode — animate through annual satellite imagery basemaps.
  *
@@ -45,8 +48,7 @@ import {
   type TimelapseProvider,
 } from "./timelapse-providers";
 import { getStyleMap } from "./style-map";
-
-export const TIMELAPSE_PLUGIN_ID = "geolibre-timelapse";
+import { withSelectChevron } from "../panel-dom";
 
 /** Floating-panel card id (registered with the host's panel registry). */
 export const TIMELAPSE_PANEL_ID = "geolibre-timelapse-panel";
@@ -803,7 +805,7 @@ export class TimelapseControl {
     // registered (a single-provider install has nothing to switch between).
     const providers = listTimelapseProviders();
     if (providers.length > 1) {
-      const providerSelect = document.createElement("select");
+      const providerSelect = withSelectChevron(document.createElement("select"));
       styleThemedSelect(providerSelect);
       providerSelect.style.width = "100%";
       for (const item of providers) {
@@ -884,7 +886,7 @@ export class TimelapseControl {
     const speedText = document.createTextNode(labels.speed);
     speedLabel.appendChild(speedText);
     this.speedText = speedText;
-    const speedSelect = document.createElement("select");
+    const speedSelect = withSelectChevron(document.createElement("select"));
     styleThemedSelect(speedSelect);
     for (const step of TIMELAPSE_SPEED_STEPS) {
       const option = document.createElement("option");
@@ -1395,14 +1397,13 @@ function activateWithFrames(
 }
 
 export const maplibreTimelapsePlugin: GeoLibrePlugin = {
-  id: TIMELAPSE_PLUGIN_ID,
-  name: "Timelapse",
-  version: "0.2.0",
+  ...builtInPluginProperties("geolibre-timelapse"),
+
   // The frame stack is plain raster tile sources and layers, and recording
   // reads the map canvas (which the Mapbox pane keeps drawable), so the plugin
   // runs on either 2D engine; the store mirror is plugin-owned on Mapbox
   // (`isMapboxPluginLayer`), as its `providerId` source is not compilable.
-  engines: ["maplibre", "mapbox"],
+
   activate: (app: GeoLibreAppAPI) => {
     const session = ++activationSession;
     const provider = getTimelapseProvider(savedState?.providerId);

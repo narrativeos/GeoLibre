@@ -22,16 +22,41 @@ flowchart LR
 
 ## Packages
 
-| Package                | Responsibility                                                                                 |
-| ---------------------- | ---------------------------------------------------------------------------------------------- |
-| `@geolibre/core`       | Domain types, project JSON schema, global store                                                |
-| `@geolibre/map`        | Rendering-engine lifecycles and adapters, layer sync, GeoJSON, raster, tile, MBTiles, controls, and selection styling |
-| `@geolibre/ui`         | Shared UI primitives (shadcn-style)                                                            |
-| `@geolibre/processing` | Client-side algorithm registry                                                                 |
-| `@geolibre/plugins`    | Plugin interface and built-in plugins                                                          |
-| `@geolibre/embed`      | Typed, dependency-free client for the iframe embed API, published to npm                       |
+| Package                 | Responsibility                                                                                                                                              |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@geolibre/core`        | Domain types, project JSON schema, global store                                                                                                             |
+| `@geolibre/map`         | Rendering-engine lifecycles and adapters, layer sync, GeoJSON, raster, tile, MBTiles, controls, and selection styling                                       |
+| `@geolibre/ui`          | Shared UI primitives (shadcn-style)                                                                                                                         |
+| `@geolibre/processing`  | Client-side algorithm registry                                                                                                                              |
+| `@geolibre/plugins`     | Plugin interface and built-in plugins                                                                                                                       |
+| `@geolibre/embed`       | Typed, dependency-free client for the iframe embed API, published to npm                                                                                    |
 | `@geolibre/collab-core` | Transport-neutral collaboration relay core (wire protocol, permissions, payload validators) shared by the `workers/collab` and `workers/collab-node` relays |
-| `geolibre-desktop`     | Shell layout, Tauri I/O, composition                                                           |
+| `geolibre-desktop`      | Shell layout, Tauri I/O, composition                                                                                                                        |
+
+## Plugin host boundaries
+
+`@geolibre/plugins/builtin-plugin-metadata` supplies built-in names, versions,
+capabilities, menu groups, and lifecycle flags without evaluating implementations.
+Stable plugin IDs live in `plugin-ids.ts`. Implementations use the same metadata
+through `builtInPluginProperties` or `defineBuiltInPlugin`.
+
+`@geolibre/plugins/builtin-plugins` owns the dynamic imports and shared module
+cache. Configure translated labels and host I/O with separate named channels via
+`configureBuiltInPluginModule`; updating a label channel preserves file savers and
+other setup on the same module. Failed imports or setup can be retried.
+`@geolibre/plugins/runtime` exposes registries and plugin contracts. App imports
+use that entry point or a specific helper entry point; the root SDK barrel
+retains its existing exports for consumers.
+
+`PluginManager.registerLazy` registers metadata immediately. Its adapter retains
+pending project settings and control positions for synchronous snapshots until
+the implementation can apply them. Restore generations and registration identity
+reject stale completions. Host panel actions use `runPluginHelper` to prepare
+saved settings and receive an app scope owned by the current project before
+calling implementation helpers. Host helpers use the engine's control adapter
+capabilities; plugin activation still follows the metadata engine list. The import guard in
+`tests/builtin-plugin-loader.test.ts` checks that registries, metadata, and label
+hooks remain importable without implementations.
 
 ## State flow
 
@@ -43,9 +68,28 @@ flowchart LR
 6. Attribute table selections update the highlighted feature source and can zoom the map to the selected feature.
 7. Desktop save uses `projectFromStore` and writes `.geolibre` to disk. The earlier `.geolibre.json` name remains readable.
 
-Every layer action replaces the `layers` array, so `useAppStore((s) => s.layers)` re-renders a component on any edit of any layer. Only subscribers that genuinely need every field of every layer (the map canvases' sync, the Layers panel) should do that. Everything else uses the narrow hooks in `packages/core/src/layer-selectors.ts`: `useLayer(id)` for one record, `useLayerIds()` for the id list, `useLayerSummaries()` for `{ id, name, type, visible, groupId }` rows, and `useLayersWhen(open)` for always-mounted dialogs and panels that need the full array only while open.
+Every layer action replaces the `layers` array, so `useAppStore((s) => s.layers)` re-renders a component on any edit of any layer. Only subscribers that genuinely need every field of every layer (the map canvases' sync, the Layers panel) should do that. Everything else uses the narrow hooks in `packages/core/src/layer-selectors.ts`: `useLayer(id)` for one record, `useLayerIds()` for the id list, `useLayerSummaries()` for `{ id, name, type, visible, groupId }` rows, `useLayersWhen(open)` for always-mounted dialogs and panels that need the full array only while open, and `useLayerSlices(selector)` with a `createLayerSliceSelector(pick)` memoized per component mount for a list that needs a few more fields than a summary (a layer's features, its refresh cadence): each slice keeps its identity until one of its own picked fields changes. A handler that needs full layer records only when it runs reads `useAppStore.getState().layers` instead of subscribing.
 
 `useAppStore` is one Zustand store, but its code is split into slices under `packages/core/src/store/` (project, map view, layers, layer groups, project content, processing, libraries, session, collaboration, capabilities, and the `ui` dialog flags), composed in `packages/core/src/store.ts`. Add a new field or action to the slice that owns its data; an action that must also update another slice's fields (as `removeLayer` scrubs references everywhere) reads and writes the whole state through `set`/`get`. Undo history (`store/undo-history.ts`) tracks only the fields `partializeHistory` lists (layers, layer groups, basemap, story map, comments, dashboard widgets, legend). Everything else, including the whole `ui` sub-state, the selection and the camera, never records an undo step and is never reverted by undo or redo. Secondary panes and the Print Layout also reference layers but stay untracked (panes carry their own camera and must match the untracked grid layout; the composer writes back a local copy), so each undo/redo step scrubs their references to layers the step removed.
+
+### GPS session ownership
+
+`useGpsPositionSource` owns the device location watch, external NMEA receiver,
+connection generations, receiver statistics, and NTRIP correction session. The
+GPS dialog uses its state and actions once mounted on first open; closing the
+dialog body does not stop tracking. Viewer mode unmounts the owner. A source
+change, stop, or unmount invalidates pending
+receiver connections and releases late arrivals. Device callbacks from a stopped
+watch are ignored before they can recreate a position overlay or change errors.
+Connection choices are hidden while a receiver is connected. Disconnecting
+pauses an active recording; reconnecting leaves it paused until the user resumes.
+
+`GpsTrackingDialog` owns track recording, capture, and transient map overlays.
+Fixes enter the recording before map availability is checked, so recording works
+while a renderer is absent. Pause/resume creates separate segments; only saved
+tracks and captured points become project layers. The controller tests exercise
+the real geolocation and NMEA adapters through browser hardware interfaces, and
+dialog tests cover recording, capture, visibility changes, and teardown.
 
 ## Rendering-engine model
 
@@ -145,6 +189,14 @@ Caching is split to keep the first visit light:
 
 So each of these CDN engines needs the network on **first** use, then works offline. To remove even the first-use dependency, build with `GEOLIBRE_PGLITE_CDN=0` and `GEOLIBRE_CEREUS_CDN=0`, which vendor PGlite/PostGIS and the CereusDB wasm back into the build under `/assets/`, where the same-origin rule covers them (PGlite alone re-adds ~22 MB to the Tauri binary).
 
+The CDN engine cache requires CORS-readable status-200 responses, including
+requests from classic workers. Opaque entries stored by older service workers
+are bypassed and replaced on the next online fetch (issue #3607). Until that
+fetch, an affected asset cannot satisfy a console module import. If the network
+is unavailable, classic workers may still use an existing opaque response;
+CORS and module requests never receive that fallback. Readable cached engine
+assets are retained for offline use.
+
 To strip **all GeoLibre-controlled** external CDN references from the build output — for deployments that cannot load any resource from untrusted CDNs — use `GEOLIBRE_NO_EXTERNAL_CDN=1`. This implies `GEOLIBRE_PGLITE_CDN=0`, `GEOLIBRE_CEREUS_CDN=0`, `GEOLIBRE_GDAL_CDN=0`, and `GEOLIBRE_DUCKDB_WASM_CDN=0`, and additionally disables features whose code references external CDNs: storymap HTML export (which injects `<script>` tags from `unpkg.com`), built-in object detection models (YOLO ONNX weights from `cdn.jsdelivr.net`), Segment Everything, 3D Tiles Draco/KTX2 decoders, GDAL export, and the Mapbox renderer (Mapbox GL JS loads from Mapbox's CDN). Pyodide remains available when `VITE_PYODIDE_INDEX_URL` points to an approved mirror. Runtime `deployment.json` configures client policy; it does not change this build-time CDN packaging.
 
 **DuckDB-WASM goes the other way**, because it is on the critical path for opening a local vector file and so is bundled by default. `GEOLIBRE_DUCKDB_WASM_CDN=1` moves it to jsDelivr instead — or `npm run lite:build`, which sets that flag and then _asserts_ no emitted file exceeds the ceiling, so a regression fails the build rather than the upload. It is pinned to the installed version by duckdb-wasm's own `getJsDelivrBundles()`, so the fetched engine cannot drift from the loader compiled into the bundle. The flag exists for one reason: `duckdb-mvp.wasm` (~40 MB) and `duckdb-eh.wasm` (~35 MB) both exceed the **25 MiB per-asset limit on Cloudflare Pages and Workers static assets**, which rejects the upload outright, and nothing else in the build comes close (the next largest is ~22 MB). So this single flag decides whether the web build can be hosted there at all — it takes the output from ~251 MB to ~176 MB with no file over the ceiling. GitHub Pages allows 100 MB per file and needs none of this. The flag is ignored for both targets that ship no service worker: a Tauri build, which must stay offline-capable, and an embed build (`GEOLIBRE_EMBED=1`), where the engine would otherwise be refetched every notebook session with no runtime cache behind it. Neither has the size ceiling this exists for, since a binary and a wheel are not uploaded to Cloudflare. A CDN-hosted worker script cannot be passed to `new Worker` (it must be same-origin), so that variant wraps it in a same-origin blob that `importScripts` the real one; this needs `worker-src blob:` and the CDN in `script-src`, both already in `docker/nginx.conf`. The nested `importScripts` is matched against `script-src` rather than `worker-src` — verified against that policy in Chromium and Firefox, since Firefox has historically checked worker sub-resources against `worker-src`/`child-src`.
@@ -167,11 +219,11 @@ GeoLibre executes client-side geospatial analysis and Whitebox tools via WebAsse
 
 ### Three Execution Modes
 
-| Execution Mode | Requirements | Concurrent runs | Best Used For |
-|---|---|---|---|
-| `threaded-simd` | Browser SIMD128 + `crossOriginIsolated` (COOP/COEP) + `SharedArrayBuffer` + WebAssembly Shared Memory | One worker per concurrent run; bounded to 1–16 (from `hardwareConcurrency` or `maxThreads`) only when explicitly requested | Multi-tile batch processing via `runParallelWasmTools` |
-| `simd-single-thread` | Browser SIMD128 supported | One worker per concurrent run, one kept warm | Standard non-isolated environments, public web deployments without COOP/COEP |
-| `portable-single-thread` | Baseline WebAssembly support | One worker per concurrent run, one kept warm | Universal fallback for legacy embeds, constrained WebViews, and sandbox iframes |
+| Execution Mode           | Requirements                                                                                          | Concurrent runs                                                                                                            | Best Used For                                                                   |
+| ------------------------ | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `threaded-simd`          | Browser SIMD128 + `crossOriginIsolated` (COOP/COEP) + `SharedArrayBuffer` + WebAssembly Shared Memory | One worker per concurrent run; bounded to 1–16 (from `hardwareConcurrency` or `maxThreads`) only when explicitly requested | Multi-tile batch processing via `runParallelWasmTools`                          |
+| `simd-single-thread`     | Browser SIMD128 supported                                                                             | One worker per concurrent run, one kept warm                                                                               | Standard non-isolated environments, public web deployments without COOP/COEP    |
+| `portable-single-thread` | Baseline WebAssembly support                                                                          | One worker per concurrent run, one kept warm                                                                               | Universal fallback for legacy embeds, constrained WebViews, and sandbox iframes |
 
 ### Capability Detection & Mode Selection
 

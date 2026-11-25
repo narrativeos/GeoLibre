@@ -1,3 +1,4 @@
+import { updateGeoJsonSourceData } from "./geojson-source-data";
 import { arcgisOpacity, arcgisVectorStyle } from "./vector-style";
 import {
   compileLayerFilters,
@@ -9,6 +10,7 @@ import {
   labelFieldTextField,
   pluginOwnsPaint,
   proportionalRadiusExpression,
+  removeTrailingJsonCommas,
   ruleBasedVisibilityFilter,
   shouldUseTiledRendering,
   styleValue,
@@ -25,6 +27,8 @@ import {
   pmtilesControlLayerId,
   pmtilesIdNamesSourceLayer,
   pmtilesLayerKinds,
+  pmtilesLayerDrawsLineDecorations,
+  pmtilesLineDecorationLayerId,
   pmtilesVectorLayerId,
 } from "./pmtiles-layer";
 import { encodeVectorTileLayerPart } from "./vector-tile-layer-ids";
@@ -41,7 +45,7 @@ import {
   hasZoomDependentClusterFilter,
   resolveVectorRenderMode,
 } from "./cluster-input";
-import type { GeoJSON } from "geojson";
+import type { FeatureCollection, GeoJSON } from "geojson";
 import type * as maplibregl from "maplibre-gl";
 import type { DataDrivenPropertyValueSpecification, PropertyValueSpecification } from "maplibre-gl";
 import { ensurePMTilesProtocol, unregisterPMTilesArchive } from "./pmtiles-archive";
@@ -105,6 +109,7 @@ import {
   fillExtrusionPaint,
   fillPaint,
   heatmapPaint,
+  heatmapWeightMax,
   linePaint,
   rasterPaint,
   withPaintResets,
@@ -113,6 +118,13 @@ import { OwnedPaintResets } from "./owned-paint-resets";
 import { isViteDevServer, proxyWmsTileUrl, proxyWmsTiles } from "./wms-proxy";
 import { getActiveMapCrs, tileTemplatesForMapCrs } from "./active-map-crs";
 import { resolveTextFontFromStyleLayers } from "./text-font";
+import {
+  LINE_GAP_ANGLE_PROPERTY,
+  LINE_GAP_TEXT_PROPERTY,
+  getLineGapLabels,
+  type LineGapLabelResult,
+} from "./line-gap-labels";
+import { POLYGON_LABEL_AREA_PROPERTY, polygonLabelPoints } from "./polygon-label-points";
 
 // Existing importers (MapController, tests) read it from here.
 export { hasZoomDependentClusterFilter };
@@ -172,6 +184,22 @@ function unclusteredPointFilter(hasTextMarkers: boolean): maplibregl.FilterSpeci
     ["!", ["has", "point_count"]],
     nonTextMarkerPointFilter,
   ] as maplibregl.FilterSpecification;
+}
+
+/**
+ * Whether any per-feature filter {@link withFeatureFilters} combines is
+ * active. Symbology derived from the raw features cannot see these filters.
+ *
+ * @param layer - The store layer being synced.
+ * @returns True while a time, embed, authored or rule filter applies.
+ */
+function layerHasFeatureFilter(layer: GeoLibreLayer): boolean {
+  return (
+    (Array.isArray(layer.timeFilter) && layer.timeFilter.length > 0) ||
+    (Array.isArray(layer.embedFilter) && layer.embedFilter.length > 0) ||
+    compileLayerFilters(layer) !== null ||
+    ruleBasedVisibilityFilter(layer.style) !== null
+  );
 }
 
 /**
@@ -427,11 +455,18 @@ function applyExternalNativeFeatureFilters(
   }
 }
 
-// Native layer ids whose zoom range GeoLibre has taken over. A pristine external
-// layer keeps its source-declared range, but once the user sets a non-default
-// range we keep applying the style range on every sync, including a later reset
-// back to the full [0, 24] window.
-const managedZoomRangeLayerIds = new Set<string>();
+// Native layer ids whose zoom range GeoLibre has taken over, scoped per map so
+// split-pane maps and project reloads never leak or cross-contaminate ids.
+const managedZoomRangeLayerIds = new WeakMap<maplibregl.Map, Set<string>>();
+
+function managedZoomRangeLayerIdsFor(map: maplibregl.Map): Set<string> {
+  let ids = managedZoomRangeLayerIds.get(map);
+  if (!ids) {
+    ids = new Set<string>();
+    managedZoomRangeLayerIds.set(map, ids);
+  }
+  return ids;
+}
 const geoJsonSourceData = new WeakMap<maplibregl.GeoJSONSource, GeoJSON>();
 
 function rememberGeoJsonData(map: maplibregl.Map, sourceId: string, data: GeoJSON): void {
@@ -441,7 +476,7 @@ function rememberGeoJsonData(map: maplibregl.Map, sourceId: string, data: GeoJSO
 
 function setGeoJsonData(source: maplibregl.GeoJSONSource, data: GeoJSON): void {
   if (geoJsonSourceData.get(source) === data) return;
-  source.setData(data);
+  updateGeoJsonSourceData(source, data);
   geoJsonSourceData.set(source, data);
 }
 
@@ -450,7 +485,7 @@ function clampLayerZoom(value: number, fallback: number): number {
   return Math.min(MAX_LAYER_ZOOM, Math.max(MIN_LAYER_ZOOM, value));
 }
 
-function styleLayerZoomRange(style: LayerStyle): {
+export function styleLayerZoomRange(style: LayerStyle): {
   maxzoom: number;
   minzoom: number;
 } {
@@ -463,21 +498,21 @@ function styleLayerZoomRange(style: LayerStyle): {
 }
 
 // Intersect a native layer's source-declared zoom range with the user-configured
-// style range, taking the tighter bound on each end. This keeps a tile
-// service's zoom floor/ceiling intact while still letting the user narrow the
-// window from the Style panel. When the two ranges do not overlap the bounds
-// are swapped so MapLibre never receives an inverted (minzoom > maxzoom) range.
-function intersectZoomRange(
+// style range, taking the tighter bound on each end. When the two ranges do not
+// overlap (minzoom > maxzoom), collapse to an empty half-open interval
+// `[minzoom, minzoom)` rather than swapping bounds into the excluded gap.
+export function intersectZoomRange(
   nativeSpec: { minzoom?: number; maxzoom?: number },
   style: LayerStyle,
 ): { minzoom: number; maxzoom: number } {
   const styleRange = styleLayerZoomRange(style);
   const minzoom = Math.max(nativeSpec.minzoom ?? MIN_LAYER_ZOOM, styleRange.minzoom);
   const maxzoom = Math.min(nativeSpec.maxzoom ?? MAX_LAYER_ZOOM, styleRange.maxzoom);
-  return {
-    minzoom: Math.min(minzoom, maxzoom),
-    maxzoom: Math.max(minzoom, maxzoom),
-  };
+  if (minzoom > maxzoom) {
+    const emptyZoom = Math.min(MAX_LAYER_ZOOM, minzoom);
+    return { minzoom: emptyZoom, maxzoom: emptyZoom };
+  }
+  return { minzoom, maxzoom };
 }
 
 export function syncLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId?: string): void {
@@ -669,6 +704,8 @@ function syncExternalNativeLayer(
     !controlOwnsPaint(layer) &&
     syncExternalNativeExtrusion(map, layer, nativeLayerIds, beforeId)
   ) {
+    // Extruded archives carry no line decorations; drop any left from 2D.
+    syncPMTilesLineDecorations(map, layer, nativeLayerIds, beforeId);
     return;
   }
 
@@ -699,15 +736,20 @@ function syncExternalNativeLayer(
     const zoomRange = styleLayerZoomRange(layer.style);
     const isDefaultRange =
       zoomRange.minzoom === MIN_LAYER_ZOOM && zoomRange.maxzoom === MAX_LAYER_ZOOM;
+    const managedIds = managedZoomRangeLayerIdsFor(map);
     if (!isDefaultRange) {
-      managedZoomRangeLayerIds.add(nativeLayerId);
+      managedIds.add(nativeLayerId);
     }
-    if (managedZoomRangeLayerIds.has(nativeLayerId)) {
+    if (managedIds.has(nativeLayerId)) {
       setLayerZoomRange(map, nativeLayerId, zoomRange);
     }
 
     moveLayer(map, nativeLayerId, beforeId);
   }
+
+  // After the native layers have been moved, so the decorations land above
+  // the archive's own lines.
+  syncPMTilesLineDecorations(map, layer, nativeLayerIds, beforeId);
 }
 
 /**
@@ -1077,6 +1119,116 @@ function ensurePMTilesExternalLayer(
       beforeId,
     );
   }
+}
+
+// Bound cleanup to the decorations this map instance has actually created.
+const pmtilesDecorationOwners = new WeakMap<maplibregl.Map, Map<string, Set<string>>>();
+
+/**
+ * Line decorations (flow-direction arrows and other repeated symbols) for a
+ * vector PMTiles archive: one GeoLibre-owned symbol layer per rendered source
+ * layer, reading the archive's own source, mirroring
+ * {@link applyLineDecorationLayer} on the GeoJSON path. With line placement
+ * MapLibre rotates each icon to follow its line, so an arrow points along the
+ * direction the feature was digitized in. Decoration layers for source layers
+ * no longer rendered (or every one, when decorations are off, the layer is
+ * extruded, or the archive is raster) are removed.
+ *
+ * @param map - The MapLibre map to reconcile against.
+ * @param layer - The store layer.
+ * @param nativeLayerIds - Native layer ids registered for the archive.
+ * @param beforeId - The style layer the decorations are placed below.
+ */
+function syncPMTilesLineDecorations(
+  map: maplibregl.Map,
+  layer: GeoLibreLayer,
+  nativeLayerIds: string[],
+  beforeId?: string,
+): void {
+  if (!isPMTilesExternalLayer(layer)) return;
+  const sourceId = getPMTilesSourceId(layer);
+  const imageId =
+    sourceId &&
+    map.getSource(sourceId) &&
+    pmtilesLayerDrawsLineDecorations(layer) &&
+    !layer.style.extrusionEnabled
+      ? prepareLineDecoration(layer.style)
+      : null;
+  const rendered = new Set(
+    imageId && sourceId ? getPMTilesRenderableSourceLayers(layer, sourceId, nativeLayerIds) : [],
+  );
+  removeStalePMTilesLineDecorations(
+    map,
+    layer.id,
+    new Set([...rendered].map((name) => pmtilesLineDecorationLayerId(layer.id, name))),
+  );
+  if (rendered.size > 0) ensureGeneratedImageHandler(map);
+  for (const sourceLayer of new Set([...getPMTilesSourceLayers(layer), ...rendered])) {
+    const decorationId = pmtilesLineDecorationLayerId(layer.id, sourceLayer);
+    if (!imageId || !sourceId || !rendered.has(sourceLayer)) {
+      removeIfExists(map, decorationId);
+      continue;
+    }
+    ensureLayer(
+      map,
+      decorationId,
+      {
+        id: decorationId,
+        type: "symbol",
+        source: sourceId,
+        "source-layer": sourceLayer,
+        ...styleLayerZoomRange(layer.style),
+        metadata: { "geolibre:internal": true, "geolibre:line-decoration-owner": layer.id },
+        filter: withFeatureFilters(layer, [
+          "match",
+          ["geometry-type"],
+          ["LineString", "MultiLineString", "Polygon", "MultiPolygon"],
+          true,
+          false,
+        ]),
+        layout: {
+          "icon-image": imageId,
+          "icon-size": 1,
+          "symbol-placement": "line",
+          "symbol-spacing": Math.max(1, styleValue(layer.style, "lineDecorationSpacing")),
+          "icon-allow-overlap": true,
+          "icon-ignore-placement": true,
+          "icon-rotation-alignment": "map",
+          visibility: layer.visible ? "visible" : "none",
+        },
+        paint: { "icon-opacity": layer.opacity },
+      },
+      beforeId,
+    );
+    let owners = pmtilesDecorationOwners.get(map);
+    if (!owners) pmtilesDecorationOwners.set(map, (owners = new Map()));
+    let ids = owners.get(layer.id);
+    if (!ids) owners.set(layer.id, (ids = new Set()));
+    ids.add(decorationId);
+  }
+}
+
+/** Remove owned decorations absent from the desired set, including source layers no longer in metadata. */
+function removeStalePMTilesLineDecorations(
+  map: maplibregl.Map,
+  layerId: string,
+  keep: ReadonlySet<string> = new Set(),
+): void {
+  const owners = pmtilesDecorationOwners.get(map);
+  const ids = owners?.get(layerId);
+  if (!ids) return;
+  for (const id of ids) {
+    if (keep.has(id)) continue;
+    const metadata = map.getLayer(id)?.metadata as Record<string, unknown> | undefined;
+    if (
+      metadata?.["geolibre:internal"] === true &&
+      metadata["geolibre:line-decoration-owner"] === layerId
+    )
+      removeIfExists(map, id);
+    ids.delete(id);
+  }
+  if (ids.size === 0) owners?.delete(layerId);
+  if (owners?.size === 0) pmtilesDecorationOwners.delete(map);
 }
 
 function getPMTilesSourceId(layer: GeoLibreLayer): string | undefined {
@@ -1454,7 +1606,24 @@ function getStyleLayerSpec(
   map: maplibregl.Map,
   layerId: string,
 ): maplibregl.LayerSpecification | null {
-  return map.getStyle().layers?.find((layer) => layer.id === layerId) ?? null;
+  const live = map.getLayer(layerId) as
+    | (maplibregl.StyleLayer & {
+        serialize?: () => maplibregl.LayerSpecification;
+        source?: string;
+      })
+    | undefined;
+  if (live) {
+    if (typeof live.serialize === "function") {
+      return live.serialize();
+    }
+    if (
+      typeof live.type === "string" &&
+      (typeof live.source === "string" || live.type === "background")
+    ) {
+      return live as unknown as maplibregl.LayerSpecification;
+    }
+  }
+  return map.getStyle?.()?.layers?.find((layer) => layer.id === layerId) ?? null;
 }
 
 function isFillStyleLayerSpec(
@@ -1767,7 +1936,10 @@ function syncGeoJsonLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId?: 
     layer,
     profile,
   );
-  const sourceGeoJson = wantCluster ? authoredClusterInput(layer, map.getZoom()) : layer.geojson!;
+  const lineGap = wantCluster ? null : lineGapPlacement(map, layer, profile);
+  const sourceGeoJson = wantCluster
+    ? authoredClusterInput(layer, map.getZoom())
+    : (lineGap?.lines ?? layer.geojson!);
 
   // A layer can drop below the tiling threshold (e.g. a processing tool shrinks
   // it), or some other code may have left a non-geojson source under this id.
@@ -1778,7 +1950,8 @@ function syncGeoJsonLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId?: 
   if (existingSource && existingSource.type !== "geojson") {
     removeGeoJsonRenderLayers(map, layer.id);
     map.removeSource(src);
-    if (hasGeoJsonVtSource(layer.id)) unregisterGeoJsonVtSource(layer.id);
+    forgetGeoJsonSourceClusterState(map, src);
+    if (hasGeoJsonVtSource(layer.id)) unregisterGeoJsonVtSource(layer.id, map);
   }
 
   // Clustering is a source-level option, so toggling it (or changing its params)
@@ -1793,6 +1966,7 @@ function syncGeoJsonLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId?: 
   if (needsSourceRecreate) {
     removeGeoJsonRenderLayers(map, layer.id);
     map.removeSource(src);
+    forgetGeoJsonSourceClusterState(map, src);
   }
 
   if (!map.getSource(src)) {
@@ -1816,12 +1990,17 @@ function syncGeoJsonLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId?: 
             ...(attribution ? { attribution } : {}),
           },
     );
+    rememberGeoJsonSourceClusterState(map, src, {
+      cluster: wantCluster,
+      radius: wantCluster ? clusterRadius : DEFAULT_LAYER_STYLE.clusterRadius,
+      maxZoom: wantCluster ? clusterMaxZoom : DEFAULT_LAYER_STYLE.clusterMaxZoom,
+    });
     rememberGeoJsonData(map, src, sourceGeoJson);
   } else {
     setGeoJsonData(map.getSource(src) as maplibregl.GeoJSONSource, sourceGeoJson);
   }
 
-  applyVectorDataRenderLayers(map, layer, src, profile, renderer, beforeId);
+  applyVectorDataRenderLayers(map, layer, src, profile, renderer, beforeId, undefined, lineGap);
 }
 
 /**
@@ -1846,11 +2025,16 @@ function syncGeoJsonVtLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId?
   // (Re)build the tile index when the data or clustering config changed. A
   // rebuild also means cached tiles are stale, so drop the source to force
   // MapLibre to refetch them.
-  const rebuilt = registerGeoJsonVtSource(layer.id, sourceData, {
-    cluster: wantCluster,
-    clusterRadius,
-    clusterMaxZoom,
-  });
+  const rebuilt = registerGeoJsonVtSource(
+    layer.id,
+    sourceData,
+    {
+      cluster: wantCluster,
+      clusterRadius,
+      clusterMaxZoom,
+    },
+    map,
+  );
 
   const existing = map.getSource(src) as maplibregl.Source | undefined;
   // The source must be recreated when switching in from the inline geojson path
@@ -1858,6 +2042,7 @@ function syncGeoJsonVtLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId?
   if (existing && (existing.type !== "vector" || rebuilt)) {
     removeGeoJsonRenderLayers(map, layer.id);
     map.removeSource(src);
+    forgetGeoJsonSourceClusterState(map, src);
   }
 
   if (!map.getSource(src)) {
@@ -1899,6 +2084,12 @@ interface VectorRenderContext {
    * companion symbology (see {@link applyVectorDataRenderLayers}).
    */
   hasFeatureFilter: boolean;
+  /**
+   * The contour-style placement when the layer's line labels cut gaps in
+   * their lines: the source already holds its cut lines, and the label layer
+   * draws its label points (see {@link lineGapPlacement}).
+   */
+  lineGap?: LineGapLabelResult | null;
 }
 
 /**
@@ -1922,6 +2113,7 @@ function applyVectorDataRenderLayers(
   renderer: string,
   beforeId?: string,
   sourceLayer?: string,
+  lineGap: LineGapLabelResult | null = null,
 ): void {
   const sourceSpec: { source: string; "source-layer"?: string } = sourceLayer
     ? { source: src, "source-layer": sourceLayer }
@@ -1944,11 +2136,7 @@ function applyVectorDataRenderLayers(
   // it. While a Time Slider window or a rule-based visibility filter is
   // active, those derivations would disagree with the visible data — skip
   // them for the duration, mirroring the dedup-label behavior.
-  const hasFeatureFilter =
-    (Array.isArray(layer.timeFilter) && layer.timeFilter.length > 0) ||
-    (Array.isArray(layer.embedFilter) && layer.embedFilter.length > 0) ||
-    compileLayerFilters(layer) !== null ||
-    ruleBasedVisibilityFilter(layer.style) !== null;
+  const hasFeatureFilter = layerHasFeatureFilter(layer);
 
   const ctx: VectorRenderContext = {
     map,
@@ -1963,6 +2151,7 @@ function applyVectorDataRenderLayers(
     opacity,
     hasTextMarkers,
     hasFeatureFilter,
+    lineGap,
   };
 
   applyPolygonRenderLayers(ctx, fillPatternId);
@@ -2108,9 +2297,10 @@ function applyFlatPolygonFillLayers(
     removeIfExists(map, fillLayerId(layer.id));
     const maskSrc = invertedSourceId(layer.id);
     if (map.getSource(maskSrc)) {
-      (map.getSource(maskSrc) as maplibregl.GeoJSONSource).setData(invertedMask);
+      setGeoJsonData(map.getSource(maskSrc) as maplibregl.GeoJSONSource, invertedMask);
     } else {
       map.addSource(maskSrc, { type: "geojson", data: invertedMask });
+      rememberGeoJsonData(map, maskSrc, invertedMask);
     }
     ensureLayer(
       map,
@@ -2291,7 +2481,7 @@ function applyHeatmapPointLayer(ctx: VectorRenderContext): void {
         layer,
         hasTextMarkers ? nonTextMarkerPointFilter : pointGeometryFilter,
       ),
-      paint: heatmapPaint(layer.style, opacity),
+      paint: heatmapPaint(layer.style, opacity, heatmapWeightMax(layer.style, layer.geojson)),
       layout: { visibility },
     },
     beforeId,
@@ -2501,6 +2691,10 @@ function applyAttributeLabelLayer(ctx: VectorRenderContext): void {
     ...DEFAULT_LAYER_STYLE.labels,
     ...styleValue(layer.style, "labels"),
   };
+  if (ctx.lineGap) {
+    ensureLineGapLabelLayer(ctx, labels, ctx.lineGap.labels);
+    return;
+  }
   const dedupedLabelFc = dedupedAttributeLabels(ctx, labels);
   if (
     !layer.style.extrusionEnabled &&
@@ -2557,6 +2751,94 @@ function dedupedAttributeLabels(
 }
 
 /**
+ * The one-label-per-polygon points for a point-placed label on a layer with
+ * polygons, or null when MapLibre's own placement applies: the option is off,
+ * the labels follow lines, or the features are not inline GeoJSON (a
+ * GeoArrow-only layer has no feature collection to derive points from).
+ * Attribute filters need no gating here (unlike dedup) because each point
+ * keeps its feature's properties, so the label layer's filter still evaluates
+ * on it. Past MAX_POLYGON_LABEL_FEATURES polygons it is null too (the search
+ * would stall the first draw). Geometry-dependent filters and expressions
+ * keep MapLibre's placement: a derived Point can have a different geometry
+ * type, containment, or distance result than the original polygon.
+ */
+function onePerPolygonLabelPoints(
+  ctx: VectorRenderContext,
+  labels: LabelStyle,
+): FeatureCollection | null {
+  const { layer, profile } = ctx;
+  if (
+    labels.onePerPolygon === false ||
+    labels.placement !== "point" ||
+    !profile.hasPolygon ||
+    !layer.geojson
+  ) {
+    return null;
+  }
+  return readsFeatureGeometry(layer, labels) ? null : polygonLabelPoints(layer.geojson);
+}
+
+/**
+ * Whether the label layer's filter or any label expression reads the feature's
+ * geometry type, containment, or distance. These must evaluate on the original
+ * geometry rather than on a derived label anchor.
+ */
+function readsFeatureGeometry(layer: GeoLibreLayer, labels: LabelStyle): boolean {
+  const sources = [
+    JSON.stringify(withFeatureFilters(layer, ["all"] as unknown as maplibregl.FilterSpecification)),
+    labels.expression,
+    labels.sizeExpression,
+    labels.colorExpression,
+    labels.opacityExpression,
+    labels.visibilityExpression,
+    labels.priorityExpression,
+  ];
+  return sources.some((text) => {
+    // Escaped operator names must still be parsed (for example \u0064istance).
+    if (!text || !/geometry-type|\$type|within|distance|\\/.test(text)) return false;
+    let expression: unknown;
+    try {
+      expression = JSON.parse(removeTrailingJsonCommas(text));
+    } catch {
+      return false;
+    }
+    const pending = [expression];
+    while (pending.length) {
+      const current = pending.pop();
+      if (!Array.isArray(current) || current[0] === "literal") continue;
+      const operator = current[0];
+      if (operator === "geometry-type" || operator === "within" || operator === "distance")
+        return true;
+      if (operator === "semiliteral" && Array.isArray(current[1])) {
+        for (const item of current[1]) pending.push(item);
+        continue;
+      }
+      if (
+        current[1] === "$type" &&
+        ["==", "!=", ">", ">=", "<", "<=", "in", "!in", "has", "!has"].includes(operator)
+      )
+        return true;
+      for (let i = 1; i < current.length; i++) {
+        // Match labels are literal arrays, unlike its input and outputs.
+        if (operator === "match" && i >= 2 && i < current.length - 1 && i % 2 === 0) continue;
+        if (
+          operator === "format" &&
+          current[i] &&
+          !Array.isArray(current[i]) &&
+          typeof current[i] === "object"
+        ) {
+          for (const key of ["font-scale", "text-font", "text-color", "vertical-align"]) {
+            if (Array.isArray(current[i][key])) pending.push(current[i][key]);
+          }
+        }
+        if (Array.isArray(current[i])) pending.push(current[i]);
+      }
+    }
+    return false;
+  });
+}
+
+/**
  * The label layer's `text-field`: the aggregated label on the dedup source,
  * else the parsed label expression, else the field. An empty string means
  * there is nothing to label.
@@ -2592,6 +2874,202 @@ function attributeLabelTextField(
   return textField;
 }
 
+// Canvas used to measure label widths for line-gap placement.
+let measureContext: CanvasRenderingContext2D | null | undefined;
+
+/**
+ * Width of a label in pixels at `size`. MapLibre draws with the style's glyph
+ * font, which is not available to the canvas, so a sans-serif stand-in is
+ * measured; without a DOM (tests, workers) a per-character estimate is used.
+ */
+function measureLabelText(text: string, size: number): number {
+  if (measureContext === undefined) {
+    try {
+      measureContext =
+        typeof document === "undefined" ? null : document.createElement("canvas").getContext("2d");
+    } catch {
+      measureContext = null;
+    }
+  }
+  if (!measureContext) return text.length * size * 0.6;
+  measureContext.font = `${size}px "Open Sans", "Noto Sans", Arial, sans-serif`;
+  return measureContext.measureText(text).width;
+}
+
+/** A layer's effective label settings. */
+function layerLabelStyle(layer: GeoLibreLayer): LabelStyle {
+  return { ...DEFAULT_LAYER_STYLE.labels, ...styleValue(layer.style, "labels") };
+}
+
+/**
+ * The label zoom range, as the label layers apply it: the label's own range
+ * intersected with the layer's style range.
+ */
+function labelZoomRange(
+  labels: LabelStyle,
+  style: LayerStyle,
+): { minzoom: number; maxzoom: number } {
+  return intersectZoomRange(
+    {
+      minzoom: clampLayerZoom(labels.minZoom, MIN_LAYER_ZOOM),
+      maxzoom: clampLayerZoom(labels.maxZoom, MAX_LAYER_ZOOM),
+    },
+    style,
+  );
+}
+
+function lineGapWanted(labels: LabelStyle): boolean {
+  return (
+    labels.enabled &&
+    labels.placement === "line" &&
+    labels.lineGap === true &&
+    Boolean(labels.expression.trim() || labels.field) &&
+    // The gap is cut at one size per label, so a size expression (which can
+    // vary per feature) keeps the ordinary line labels.
+    !parseLabelOverride(labels.sizeExpression, "number") &&
+    // Placement gives space to features in source order, so a priority
+    // expression (lower value placed first) keeps the ordinary labels too.
+    !parseLabelOverride(labels.priorityExpression, "number") &&
+    // Duplicate-label collapsing builds its own label points, which gap
+    // placement would bypass.
+    labels.dedupe === "off" &&
+    // Placement evaluates visibility at its half-zoom bucket, while the label
+    // filter reads the live zoom; a zoom-dependent visibility could hide a
+    // label whose gap is already cut.
+    !/"zoom"/.test(labels.visibilityExpression)
+  );
+}
+
+/**
+ * Whether a layer's labels cut gaps in its lines, given its geometry. Only
+ * line-only layers on the inline GeoJSON path take it: the cut lines replace
+ * the source's features, which a point or polygon in the same source must not
+ * see, and the tiled path cuts its tiles once, not per zoom. Layers with an
+ * active feature filter keep ordinary labels too: MapLibre applies filters
+ * after collision, so a hidden line could take the spot of a visible line's
+ * label (the derived-symbology rule). Shared by the placement and the
+ * zoom-resync predicate so the two cannot drift.
+ */
+function lineGapApplies(
+  layer: GeoLibreLayer,
+  profile: ReturnType<typeof detectGeometryProfile>,
+): boolean {
+  const { renderer, wantCluster } = resolveVectorRenderMode(layer, profile);
+  return (
+    !wantCluster &&
+    renderer !== "heatmap" &&
+    !layer.style.extrusionEnabled &&
+    profile.hasLine &&
+    !profile.hasPoint &&
+    !profile.hasPolygon &&
+    !layerHasFeatureFilter(layer)
+  );
+}
+
+/**
+ * The contour-style placement for a layer whose line labels cut gaps in
+ * their lines ({@link LabelStyle.lineGap}), or null when it does not apply.
+ * The placement is computed for the map's zoom bucket; the controller resyncs
+ * on `zoomend` while such a layer exists ({@link hasLineGapLabels}). Outside
+ * the label's zoom range nothing is cut, so the line shows whole.
+ */
+function lineGapPlacement(
+  map: maplibregl.Map,
+  layer: GeoLibreLayer,
+  profile: ReturnType<typeof detectGeometryProfile>,
+): LineGapLabelResult | null {
+  const labels = layerLabelStyle(layer);
+  if (!layer.geojson || !lineGapWanted(labels) || !lineGapApplies(layer, profile)) {
+    return null;
+  }
+  // The live zoom, not the placement bucket, decides whether the labels show.
+  const zoom = map.getZoom();
+  const range = labelZoomRange(labels, layer.style);
+  if (zoom < range.minzoom || zoom >= range.maxzoom) return null;
+  const textField = attributeLabelTextField(labels, null);
+  if (textField === "") return null;
+  const size = Math.max(1, labels.size);
+  return getLineGapLabels(layer.geojson, labels, textField, zoom, (text) =>
+    measureLabelText(text, size),
+  );
+}
+
+/**
+ * Whether any layer draws contour-style gap labels, whose placement depends
+ * on the zoom and so needs a resync when the zoom changes.
+ */
+export function hasLineGapLabels(layers: readonly GeoLibreLayer[]): boolean {
+  return layers.some((layer) => {
+    if (layer.type !== "geojson" || !layer.visible || !layer.geojson) return false;
+    const labels = layerLabelStyle(layer);
+    // Check the cheap label settings first; the profile walks every feature.
+    return lineGapWanted(labels) && lineGapApplies(layer, detectGeometryProfile(layer.geojson));
+  });
+}
+
+/**
+ * The label layer for contour-style gap labels: one point per gap, its text
+ * and rotation precomputed, always drawn (the gap is already cut, so a label
+ * hidden by collision would leave an empty hole; placement already avoided
+ * overlaps).
+ */
+function ensureLineGapLabelLayer(
+  ctx: VectorRenderContext,
+  labels: LabelStyle,
+  points: GeoJSON,
+): void {
+  const { map, layer, beforeId, visibility, opacity } = ctx;
+  const pointSourceId = labelSourceId(layer.id);
+  const existingSource = map.getSource(pointSourceId) as maplibregl.GeoJSONSource | undefined;
+  if (existingSource) {
+    setGeoJsonData(existingSource, points);
+  } else {
+    map.addSource(pointSourceId, { type: "geojson", data: points });
+    rememberGeoJsonData(map, pointSourceId, points);
+  }
+  const existingLabel = map.getLayer(labelLayerId(layer.id)) as { source?: string } | undefined;
+  if (existingLabel && existingLabel.source !== pointSourceId) {
+    removeIfExists(map, labelLayerId(layer.id));
+  }
+  const labelZoom = labelZoomRange(labels, layer.style);
+  // Label points copy their line's attributes, so the visibility override and
+  // the layer's feature filters apply to them as to the lines.
+  const { labelBaseFilter, colorOverride, opacityOverride } = attributeLabelOverrides(labels, null);
+  ensureLayer(
+    map,
+    labelLayerId(layer.id),
+    {
+      id: labelLayerId(layer.id),
+      type: "symbol",
+      source: pointSourceId,
+      ...labelZoom,
+      filter: withFeatureFilters(layer, labelBaseFilter),
+      layout: {
+        "text-field": ["get", LINE_GAP_TEXT_PROPERTY],
+        "text-font": textFontForMapStyle(map),
+        "text-size": Math.max(1, labels.size),
+        "symbol-placement": "point",
+        "text-allow-overlap": true,
+        "text-ignore-placement": true,
+        "text-anchor": "center",
+        "text-offset": [0, 0],
+        "text-rotate": ["get", LINE_GAP_ANGLE_PROPERTY],
+        "text-rotation-alignment": "map",
+        "text-max-width": 1000,
+        "text-transform": labels.transform,
+        visibility,
+      },
+      paint: {
+        "text-color": colorOverride ?? labels.color,
+        "text-halo-color": labels.haloColor,
+        "text-halo-width": Math.max(0, labels.haloWidth),
+        "text-opacity": opacityOverride ?? opacity,
+      },
+    },
+    beforeId,
+  );
+}
+
 /**
  * Create/update the attribute label layer (and, for deduped labels, its
  * aggregated source), then drop the dedup source once nothing references it.
@@ -2611,29 +3089,35 @@ function ensureAttributeLabelLayer(
     layer.style,
   );
   const dedupSourceId = labelSourceId(layer.id);
-  // The aggregated label features live in their own GeoJSON source so the
-  // symbol layer can read one-per-point labels without altering the data the
-  // other render layers draw.
-  if (dedupedLabelFc) {
+  // One label point per polygon feature (GH discussion #3554). Unlike the
+  // dedup source, these points keep every feature's id and properties, so the
+  // layer filters and data-defined overrides below still apply to them.
+  const polygonLabelFc = dedupedLabelFc ? null : onePerPolygonLabelPoints(ctx, labels);
+  // The aggregated (or one-per-polygon) label features live in their own
+  // GeoJSON source so the symbol layer can read them without altering the
+  // data the other render layers draw.
+  const ownLabelFc = dedupedLabelFc ?? polygonLabelFc;
+  if (ownLabelFc) {
     if (map.getSource(dedupSourceId)) {
-      (map.getSource(dedupSourceId) as maplibregl.GeoJSONSource).setData(dedupedLabelFc);
+      setGeoJsonData(map.getSource(dedupSourceId) as maplibregl.GeoJSONSource, ownLabelFc);
     } else {
       map.addSource(dedupSourceId, {
         type: "geojson",
-        data: dedupedLabelFc,
+        data: ownLabelFc,
       });
+      rememberGeoJsonData(map, dedupSourceId, ownLabelFc);
     }
   }
   // A layer's source is immutable, so when the label source switches between
-  // the shared source and the dedup source the layer must be recreated.
-  const targetSource = dedupedLabelFc ? dedupSourceId : src;
+  // the shared source and the label source the layer must be recreated.
+  const targetSource = ownLabelFc ? dedupSourceId : src;
   const existingLabel = map.getLayer(labelLayerId(layer.id)) as { source?: string } | undefined;
   if (existingLabel && existingLabel.source !== targetSource) {
     removeIfExists(map, labelLayerId(layer.id));
   }
   const { labelBaseFilter, sizeOverride, colorOverride, opacityOverride, priorityOverride } =
     attributeLabelOverrides(labels, dedupedLabelFc);
-  const sourceRef = dedupedLabelFc ? { source: dedupSourceId } : sourceSpec;
+  const sourceRef = ownLabelFc ? { source: dedupSourceId } : sourceSpec;
   ensureLayer(
     map,
     labelLayerId(layer.id),
@@ -2649,6 +3133,15 @@ function ensureAttributeLabelLayer(
         "text-size": sizeOverride ?? Math.max(1, labels.size),
         // The dedup source is points, so it cannot use line placement.
         "symbol-placement": !dedupedLabelFc && labels.placement === "line" ? "line" : "point",
+        // Only line placement repeats labels; point labels leave it unset.
+        ...(!dedupedLabelFc && labels.placement === "line"
+          ? {
+              "symbol-spacing": Math.max(
+                1,
+                labels.lineSpacing ?? DEFAULT_LAYER_STYLE.labels.lineSpacing,
+              ),
+            }
+          : {}),
         "text-allow-overlap": labels.allowOverlap,
         "text-ignore-placement": labels.allowOverlap,
         "text-anchor": labels.anchor,
@@ -2657,9 +3150,17 @@ function ensureAttributeLabelLayer(
         "text-max-width": Math.max(1, labels.maxWidth),
         "text-transform": labels.transform,
         // Lower sort keys place first, so they win when space is tight.
+        // Without an explicit priority, one-per-polygon labels place the
+        // largest polygons first, so a country is not crowded out by its
+        // smaller neighbours now that it has a single label candidate. Only
+        // on polygon-only layers: in a mixed layer the polygon labels would
+        // otherwise all jump ahead of the point and line labels.
         // `null` resets a previously applied priority (stripped on first
         // add by ensureLayer).
-        "symbol-sort-key": priorityOverride as unknown as PropertyValueSpecification<number>,
+        "symbol-sort-key": (priorityOverride ??
+          (polygonLabelFc && !ctx.profile.hasPoint && !ctx.profile.hasLine
+            ? ["-", ["coalesce", ["get", POLYGON_LABEL_AREA_PROPERTY], 0]]
+            : null)) as unknown as PropertyValueSpecification<number>,
         visibility,
       },
       paint: {
@@ -2674,9 +3175,9 @@ function ensureAttributeLabelLayer(
     },
     beforeId,
   );
-  // Drop the dedup source once the label layer no longer references it (it is
+  // Drop the label source once the label layer no longer references it (it is
   // recreated on the shared source above before this runs).
-  if (!dedupedLabelFc) {
+  if (!ownLabelFc) {
     removeSourceIfExists(map, dedupSourceId);
   }
 }
@@ -2765,9 +3266,10 @@ function applyGeometryGeneratorLayers(
 
   const genSrc = generatorSourceId(layer.id);
   if (map.getSource(genSrc)) {
-    (map.getSource(genSrc) as maplibregl.GeoJSONSource).setData(generated);
+    setGeoJsonData(map.getSource(genSrc) as maplibregl.GeoJSONSource, generated);
   } else {
     map.addSource(genSrc, { type: "geojson", data: generated });
+    rememberGeoJsonData(map, genSrc, generated);
   }
 
   const kinds = generatedGeometryKinds(generated);
@@ -2848,7 +3350,10 @@ function applyGeometryGeneratorLayers(
 }
 
 function removeSourceIfExists(map: maplibregl.Map, id: string): void {
-  if (map.getSource(id)) map.removeSource(id);
+  if (map.getSource(id)) {
+    map.removeSource(id);
+    forgetGeoJsonSourceClusterState(map, id);
+  }
 }
 
 // getStyle() deep-clones the whole style, and syncs can fire rapidly (e.g.
@@ -2856,7 +3361,13 @@ function removeSourceIfExists(map: maplibregl.Map, id: string): void {
 // invalidate when a new basemap style loads.
 const textFontCache = new WeakMap<maplibregl.Map, string[]>();
 
-function textFontForMapStyle(map: maplibregl.Map): string[] {
+/** Invalidate before restoring labels in a persistent style-load listener. */
+export function invalidateTextFontForMapStyle(map: maplibregl.Map): void {
+  textFontCache.delete(map);
+}
+
+/** A label font stack the map's current style serves glyphs for (cached per style). */
+export function textFontForMapStyle(map: maplibregl.Map): string[] {
   const cached = textFontCache.get(map);
   if (cached) return cached;
   const fonts = resolveTextFontFromStyle(map);
@@ -2902,6 +3413,23 @@ function syncRasterTileLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId
       ...(addressed.scheme === "tms" ? { scheme: "tms" as const } : {}),
       ...(attribution ? { attribution } : {}),
     });
+  } else if (
+    typeof layer.metadata.stacRendering === "string" ||
+    typeof layer.metadata.arcgisRenderingRule === "string"
+  ) {
+    // A STAC rendering's recipe, or an ArcGIS ImageServer's raster function, is
+    // in its tile URL, and the Style panel, the Earthdata GIS browser (and an
+    // undo) change it. A raster source is otherwise added once and left, so its
+    // tiles are handed over here.
+    const source = map.getSource(src) as
+      | { tiles?: string[]; setTiles?: (tiles: string[]) => void }
+      | undefined;
+    const current = source?.tiles;
+    const same =
+      current !== undefined &&
+      current.length === addressed.tiles.length &&
+      current.every((tile, index) => tile === addressed.tiles[index]);
+    if (source?.setTiles && !same) source.setTiles(addressed.tiles);
   }
   ensureLayer(
     map,
@@ -3625,23 +4153,58 @@ function removeIfExists(map: maplibregl.Map, id: string): void {
   if (map.getLayer(id)) map.removeLayer(id);
 }
 
-/**
- * Read a GeoJSON source's clustering config from the current style, or null if
- * the source doesn't exist yet (or isn't a GeoJSON source). Used to decide
- * whether a cluster toggle requires recreating the source.
- */
-function geojsonSourceClusterState(
+type GeoJsonClusterState = { cluster: boolean; radius: number; maxZoom: number };
+
+const geojsonSourceClusterStates = new WeakMap<maplibregl.Map, Map<string, GeoJsonClusterState>>();
+
+function rememberGeoJsonSourceClusterState(
   map: maplibregl.Map,
   src: string,
-): { cluster: boolean; radius: number; maxZoom: number } | null {
-  const spec = map.getStyle()?.sources?.[src];
+  state: GeoJsonClusterState,
+): void {
+  let bySource = geojsonSourceClusterStates.get(map);
+  if (!bySource) {
+    bySource = new Map();
+    geojsonSourceClusterStates.set(map, bySource);
+  }
+  bySource.set(src, state);
+}
+
+function forgetGeoJsonSourceClusterState(map: maplibregl.Map, src: string): void {
+  geojsonSourceClusterStates.get(map)?.delete(src);
+}
+
+/**
+ * Read a GeoJSON source's clustering config without cloning the whole style on
+ * every sync. Uses the tracked per-map cluster state (falling back to
+ * `source.serialize()` or `map.getStyle()` only on cache miss).
+ */
+function geojsonSourceClusterState(map: maplibregl.Map, src: string): GeoJsonClusterState | null {
+  const liveSource = map.getSource(src) as
+    | (maplibregl.Source & { serialize?: () => maplibregl.SourceSpecification })
+    | undefined;
+  if (!liveSource) {
+    forgetGeoJsonSourceClusterState(map, src);
+    return null;
+  }
+  if (liveSource.type !== "geojson") {
+    forgetGeoJsonSourceClusterState(map, src);
+    return null;
+  }
+  const cached = geojsonSourceClusterStates.get(map)?.get(src);
+  if (cached) return cached;
+
+  const spec =
+    typeof liveSource.serialize === "function"
+      ? liveSource.serialize()
+      : map.getStyle?.()?.sources?.[src];
   if (!spec || spec.type !== "geojson") return null;
   const clusterSpec = spec as {
     cluster?: boolean;
     clusterRadius?: number;
     clusterMaxZoom?: number;
   };
-  return {
+  const state: GeoJsonClusterState = {
     cluster: Boolean(clusterSpec.cluster),
     radius:
       typeof clusterSpec.clusterRadius === "number"
@@ -3652,6 +4215,8 @@ function geojsonSourceClusterState(
         ? clusterSpec.clusterMaxZoom
         : DEFAULT_LAYER_STYLE.clusterMaxZoom,
   };
+  rememberGeoJsonSourceClusterState(map, src, state);
+  return state;
 }
 
 /** Remove every style layer a GeoJSON layer can own (all renderer variants). */
@@ -3660,6 +4225,7 @@ function removeGeoJsonRenderLayers(map: maplibregl.Map, layerId: string): void {
     fillLayerId(layerId),
     fillExtrusionLayerId(layerId),
     lineLayerId(layerId),
+    lineDecorationLayerId(layerId),
     circleLayerId(layerId),
     heatmapLayerId(layerId),
     clusterLayerId(layerId),
@@ -3700,10 +4266,17 @@ export function removeLayerFromMap(
   // Drop cached paint-bridge state so a later layer reusing this id never
   // skips a fresh opacity/visibility apply against a new bridge.
   appliedBridgeState.delete(layerId);
+  // Ownership is recorded per map, so this is safe (and needed) even when the caller has no layer.
+  removeStalePMTilesLineDecorations(map, layerId);
   for (const id of [
     ...getExternalNativeLayerIds(layer),
     ...getExternalNativeLayerIds(layer).map(externalExtrusionLayerId),
     ...(layer ? mbtilesAllStyleLayerIds(layer) : []),
+    ...(layer?.type === "pmtiles"
+      ? getPMTilesSourceLayers(layer).map((sourceLayer) =>
+          pmtilesLineDecorationLayerId(layerId, sourceLayer),
+        )
+      : []),
     fillLayerId(layerId),
     fillExtrusionLayerId(layerId),
     lineLayerId(layerId),
@@ -3759,6 +4332,7 @@ export function removeLayerFromMap(
     if (!src || stillInUse.has(src) || !map.getSource(src)) continue;
     if (shareable.has(src) && stillDrawn(src)) continue;
     map.removeSource(src);
+    forgetGeoJsonSourceClusterState(map, src);
   }
   // Drop radius-override tracking for the removed layer's native ids so a
   // later layer reusing an id never inherits a stale restore.
@@ -3768,8 +4342,14 @@ export function removeLayerFromMap(
       overriddenRadiusIds.delete(id);
     }
   }
+  const managedIds = managedZoomRangeLayerIds.get(map);
+  if (managedIds) {
+    for (const id of getExternalNativeLayerIds(layer)) {
+      managedIds.delete(id);
+    }
+  }
   // Free any client-side tile index built for this layer's tiled render path.
-  unregisterGeoJsonVtSource(layerId);
+  unregisterGeoJsonVtSource(layerId, map);
   // Free an in-memory PMTiles archive (an offline basemap extract) this layer
   // referenced; a no-op for remote pmtiles:// URLs.
   //

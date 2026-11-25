@@ -11,8 +11,10 @@ import { Button, Label, ScrollArea, Separator } from "@geolibre/ui";
 import {
   arcgisUnsupportedStyleSettings,
   mapboxUnsupportedStyleSettings,
+  rendererCapabilities,
   type MapEngine,
 } from "@geolibre/map";
+import { pmtilesLayerDrawsLineDecorations } from "@geolibre/map/pmtiles-layer";
 import { ClipboardType, Palette, PanelRightClose } from "lucide-react";
 import type { ReactNode, RefObject } from "react";
 import { useTranslation } from "react-i18next";
@@ -25,7 +27,7 @@ import { PopupSection } from "../PopupSection";
 import { FloorPickerSection } from "../../floor-picker/FloorPickerSection";
 import { QuickFiltersSection } from "../QuickFiltersSection";
 import { VirtualFieldsSection } from "../VirtualFieldsSection";
-import { STYLE_PANEL_ASIDE_CLASS } from "./constants";
+import { STYLE_PANEL_ASIDE_CLASS, STYLE_PANEL_SCROLL_CLASS } from "./constants";
 import { DiagramSection } from "./DiagramSection";
 import { Elevation3dControls } from "./Elevation3dControls";
 import { ExtrusionControls } from "./ExtrusionControls";
@@ -140,6 +142,7 @@ export function VectorStylePanel({
   mapReadyGeneration,
 }: VectorStylePanelProps) {
   const { t } = useTranslation();
+  const primaryRenderer = useAppStore((state) => state.primaryRenderer);
   const setLayerStyle = useAppStore((s) => s.setLayerStyle);
   const setStyleManagerOpen = useAppStore((s) => s.setStyleManagerOpen);
   const updateLayer = useAppStore((s) => s.updateLayer);
@@ -179,23 +182,25 @@ export function VectorStylePanel({
     hasVectorPaintControls && !extrusionEnabled && !controlPainted && geometryFlags.hasPolygon;
   const showMarkerControls =
     hasVectorPaintControls && supportsPointRenderer && pointRenderer === "single";
-  // The symbology-pack renders (inverted mask, line decorations, geometry
-  // generator) are drawn by the core GeoJSON render path
-  // (applyVectorDataRenderLayers), so they don't apply to vector tiles,
-  // external deck layers, or control-painted (external native) layers — hide
-  // the controls there rather than offer a silent no-op.
+  // Inverted masks and geometry generators use the core GeoJSON render path
+  // (applyVectorDataRenderLayers). Their controls require store-owned GeoJSON.
+  // Line decorations additionally support vector PMTiles on style-spec engines.
   const supportsDerivedGeometry =
     layer.type === "geojson" &&
     !!layer.geojson &&
     !hasExternalDeckLayer(layer) &&
     !hasExternalNativeLayers(layer);
+  // Vector PMTiles archives get the same decorations from their own sync path
+  // (syncPMTilesLineDecorations in @geolibre/map).
   const showLineDecorationControls =
     hasVectorPaintControls &&
     !extrusionEnabled &&
-    layer.type === "geojson" &&
-    !!layer.geojson &&
-    !hasExternalDeckLayer(layer) &&
-    !hasExternalNativeLayers(layer) &&
+    ((layer.type === "geojson" &&
+      !!layer.geojson &&
+      !hasExternalDeckLayer(layer) &&
+      !hasExternalNativeLayers(layer)) ||
+      (pmtilesLayerDrawsLineDecorations(layer) &&
+        rendererCapabilities(primaryRenderer).styleSpec)) &&
     (geometryFlags.hasLine || geometryFlags.hasPolygon);
   const showGeneratorControls =
     hasVectorPaintControls && !extrusionEnabled && supportsDerivedGeometry;
@@ -266,6 +271,11 @@ export function VectorStylePanel({
       layer={layer}
       labels={labels}
       updateLabels={updateLabels}
+      hasPolygons={geometryFlags.hasPolygon}
+      supportsPolygonAnchors={
+        (mapControllerRef.current?.capabilities ?? rendererCapabilities(primaryRenderer))
+          .nativeMapInstance
+      }
       vectorStylePropertyOptions={vectorStylePropertyOptions}
       setExpressionBuilderTarget={setExpressionBuilderTarget}
     />
@@ -362,7 +372,7 @@ export function VectorStylePanel({
           </ul>
         </div>
       )}
-      <ScrollArea className="flex-1">
+      <ScrollArea className={STYLE_PANEL_SCROLL_CLASS}>
         {/* Padding lives on the inner content (not the ScrollArea root) with
             extra right clearance so the overlay scrollbar never covers the
             right edge of a control (e.g. the "Transparent" label). */}

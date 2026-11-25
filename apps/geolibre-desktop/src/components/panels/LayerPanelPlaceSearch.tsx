@@ -35,6 +35,7 @@ import {
   type OwnedSelection,
   searchLayerFeatures,
 } from "../../lib/feature-search";
+import { flyToGeocodeMatch, selectFeatureMatch } from "../../lib/search-actions";
 
 interface LayerPanelPlaceSearchProps {
   mapControllerRef: RefObject<MapEngine | null>;
@@ -408,23 +409,14 @@ export function LayerPanelPlaceSearch({
       }
 
       if (row.kind === "feature") {
-        // Reuse the attribute table's path: make the feature the live selection
-        // on its layer, then let the shared highlight overlay frame it. The
-        // explicit fit is what the row promises ("fly to it"), regardless of the
-        // "zoom to selected feature" preference the map effect honors.
-        const store = useAppStore.getState();
-        // The row comes from a debounced scan, so the layer can have been
-        // removed since. Bail rather than point `selectedLayerId` at an id that
-        // no longer resolves — `removeLayer` is careful to null that out.
-        const layer = store.layers.find((item) => item.id === row.match.layerId);
-        if (layer) {
-          store.selectLayer(row.match.layerId);
-          store.selectFeature(row.match.featureId);
+        // Reuse the attribute table's path (`selectFeatureMatch`). The row comes
+        // from a debounced scan, so its layer can have been removed since; then
+        // nothing is selected and the box owns no selection.
+        if (selectFeatureMatch(mapControllerRef.current, row.match)) {
           ownedSelection.current = {
             layerId: row.match.layerId,
             featureId: row.match.featureId,
           };
-          mapControllerRef.current?.highlightFeature(layer, row.match.featureId, { fit: true });
         }
         settle(row.match.value);
         return;
@@ -450,16 +442,10 @@ export function LayerPanelPlaceSearch({
             type: "Point",
             coordinates: center,
           });
-          // Preserve the globe's existing instant placement. Its animated
-          // camera path differs in flat scene modes; search previously used
-          // the store's applyView path rather than a flight there.
-          // eslint-disable-next-line local/no-renderer-kind-checks -- the Cesium camera's flight path, not a capability, is why the globe jumps instead
-          if (engine.kind === "cesium") {
-            const store = useAppStore.getState();
-            store.setMapView({ center, zoom: Math.max(store.mapView.zoom, 12) });
-          } else {
-            engine.flyTo({ center, zoom: Math.max(engine.readView().zoom, 12) });
-          }
+          // Frame the place's own extent when the geocoder reports one, so a
+          // state or a country is seen whole and an address lands at street
+          // level; only a result without one flies to a fixed zoom.
+          flyToGeocodeMatch(engine, row.match);
         }
       }
       settle(row.match.displayName);

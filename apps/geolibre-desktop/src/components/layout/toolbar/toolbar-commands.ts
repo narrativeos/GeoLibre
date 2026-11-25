@@ -3,6 +3,7 @@ import type { MapEngine } from "@geolibre/map";
 import type { GeoLibrePlugin } from "@geolibre/plugins";
 import type { TFunction } from "i18next";
 import {
+  Archive,
   ArrowLeft,
   ArrowRight,
   Bug,
@@ -32,6 +33,7 @@ import {
   Printer,
   RefreshCw,
   Save,
+  SaveAll,
   Shapes,
   Share2,
   Signpost,
@@ -54,6 +56,7 @@ import type { Command } from "../../../lib/commands";
 import { resolveProjectStorage } from "../../../lib/project-storage";
 import { CVD_MODE_LABEL_KEYS, useCvdPreviewStore } from "../../../lib/cvd-preview-store";
 import { CVD_MODES } from "../../../lib/cvd-simulation";
+import { useCogoTool } from "../../../lib/cogo-store";
 import { useLineOfSightTool } from "../../../lib/line-of-sight-store";
 import { useNavigationTool } from "../../../lib/navigation/store";
 import { masHidesDataSource } from "../../../lib/mas-build";
@@ -115,7 +118,12 @@ export interface ToolbarCommandContext {
   mapControllerRef: RefObject<MapEngine | null>;
   projectFiles: Pick<
     ProjectFileActions,
-    "handleOpenFromFile" | "setProjectUrlDialogOpen" | "handleSave" | "handleSaveAs"
+    | "handleOpenFromFile"
+    | "setProjectUrlDialogOpen"
+    | "handleSave"
+    | "handleSaveAs"
+    | "setSaveLayerEditsDialogOpen"
+    | "handleExportGeojsonZip"
   >;
   addLayer: AddLayerHandlers;
   openAddDataKind: (kind: AddDataKind) => void;
@@ -299,6 +307,22 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       icon: FilePen,
       shortcut: { key: "s", mod: true, shift: true },
       run: () => void projectFiles.handleSaveAs(),
+    },
+    {
+      id: "project.save-layer-edits",
+      title: t("toolbar.command.projectSaveLayerEdits"),
+      group: t("toolbar.commandGroup.project"),
+      keywords: "save edits source files layers overwrite batch all",
+      icon: SaveAll,
+      run: () => projectFiles.setSaveLayerEditsDialogOpen(true),
+    },
+    {
+      id: "project.export-geojson-zip",
+      title: t("toolbar.command.projectExportGeojsonZip"),
+      group: t("toolbar.commandGroup.project"),
+      keywords: "export layers geojson zip archive batch all",
+      icon: Archive,
+      run: () => void projectFiles.handleExportGeojsonZip(),
     },
     // Only when the deployment has a usable share host; a command that always
     // failed would be worse than an absent one.
@@ -562,6 +586,16 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
             icon: Eye,
             run: () => useLineOfSightTool.getState().openLineOfSight(),
           },
+          // Draws a transient MapLibre preview, so it shares the same gate.
+          {
+            id: "proc.cogoTrace",
+            title: t("toolbar.command.cogoTrace"),
+            group: t("toolbar.commandGroup.processing"),
+            keywords:
+              "cogo bearing distance azimuth traverse survey trace digitize snapping vertex coordinate geometry",
+            icon: Compass,
+            run: () => useCogoTool.getState().openCogo(),
+          },
         ]),
     ...CONVERSION_COMMANDS.map(({ kind, titleKey }) => ({
       id: `proc.conversion.${kind}`,
@@ -597,6 +631,8 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       id: "proc.planetary-computer",
       title: t("toolbar.command.planetaryComputer"),
       group: t("toolbar.commandGroup.processing"),
+      // The panel's control draws its layers through the MapLibre style API.
+      disabledReason: capabilities.nativeMapInstance ? undefined : t("renderer.pluginUnsupported"),
       run: handleOpenPlanetaryComputer,
     },
     // Earth Engine sign-in needs the Rust loopback OAuth listener, which the

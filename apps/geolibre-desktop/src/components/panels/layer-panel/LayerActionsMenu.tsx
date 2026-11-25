@@ -1,4 +1,5 @@
 import type { RefObject } from "react";
+import { isImportedDocumentCopyPath } from "../../../lib/file-io/paths";
 import { useTranslation } from "react-i18next";
 import {
   activeLayerFilterExpression,
@@ -19,16 +20,13 @@ import type {
   GeoLibreLayer,
   LayerGroup,
 } from "@geolibre/core";
-import {
-  canEditLayerGeometry,
-  getLayerTimeBinding,
-  getTemporalLayerAdapter,
-  isArcGISWritableLayer,
-  isEmbeddableLocalVectorLayer,
-  isTileVectorLayer,
-  RASTER_SOURCE_KIND,
-  SKETCHES_SOURCE_KIND,
-} from "@geolibre/plugins";
+import { canEditLayerGeometry, SKETCHES_SOURCE_KIND } from "@geolibre/plugins/geo-editor-state";
+import { getLayerTimeBinding } from "@geolibre/plugins/time-slider-state";
+import { getTemporalLayerAdapter } from "@geolibre/plugins/temporal-layers";
+import { isArcGISWritableLayer } from "@geolibre/plugins/arcgis-layer";
+import { isEmbeddableLocalVectorLayer } from "@geolibre/plugins/vector-layer-sync";
+import { isTileVectorLayer } from "@geolibre/plugins/time-slider-tile-sample";
+import { RASTER_SOURCE_KIND } from "@geolibre/plugins/raster-symbology-texture";
 import { startFeatureSelection, type MapEngine } from "@geolibre/map";
 import {
   DropdownMenuCheckboxItem,
@@ -82,9 +80,11 @@ import { openAlongTrackProfile } from "../../../lib/along-track-profile-store";
 import { canOpenLayerAttributeTable } from "../../../lib/attribute-table-source";
 import type { CollaborationApi } from "../../../hooks/useCollaboration";
 import {
+  activateLayerPreservingSelection,
   clearFeatureSelection,
   exportSelectionAsLayer,
   invertLayerSelection,
+  openLayerAttributeTable,
   zoomToSelection,
 } from "../../../lib/selection-actions";
 import {
@@ -234,13 +234,11 @@ export function LayerActionsMenuItems({
   } = actions;
   const addLayerGroup = useAppStore((s) => s.addLayerGroup);
   const moveLayersToGroup = useAppStore((s) => s.moveLayersToGroup);
-  const selectLayer = useAppStore((s) => s.selectLayer);
   const updateLayer = useAppStore((s) => s.updateLayer);
   const setIdentifyLayer = useAppStore((s) => s.setIdentifyLayer);
   const setSelectByExpressionOpen = useAppStore((s) => s.setSelectByExpressionOpen);
   const setSelectByLocationOpen = useAppStore((s) => s.setSelectByLocationOpen);
   const setStyleManagerOpen = useAppStore((s) => s.setStyleManagerOpen);
-  const setAttributeTableOpen = useAppStore((s) => s.setAttributeTableOpen);
   const setRasterAttributeTableOpen = useAppStore((s) => s.setRasterAttributeTableOpen);
   const setLoadEditorFeaturesOpen = useAppStore((s) => s.setLoadEditorFeaturesOpen);
   const setSqlWorkspaceOpen = useAppStore((s) => s.setSqlWorkspaceOpen);
@@ -351,7 +349,12 @@ export function LayerActionsMenuItems({
   // Rasters added through the floating Add Raster Layer panel are
   // styled there; offer a shortcut to reopen that panel since it is
   // dismissed (and its on-map icon removed) when closed.
-  const canEditRasterStyle = layer.metadata.sourceKind === RASTER_SOURCE_KIND;
+  // A STAC band combination or index has no raster control behind it, so there is no floating
+  // panel to reopen; its raster style lives in the Style panel, and the same entry opens that.
+  const isStacRendering = typeof layer.metadata.stacRendering === "string";
+  const canEditRasterStyle =
+    layer.metadata.sourceKind === RASTER_SOURCE_KIND ||
+    (isStacRendering && onOpenStylePanel !== undefined);
   const canRefresh = isRefreshableLayer(layer);
   // Iceberg layers refresh only on demand: scanning a table that
   // large on a timer is never what the user meant, so the interval
@@ -422,7 +425,7 @@ export function LayerActionsMenuItems({
       {onOpenStylePanel && (
         <DropdownMenuItem
           onSelect={() => {
-            selectLayer(layer.id);
+            activateLayerPreservingSelection(layer.id);
             onOpenStylePanel();
           }}
         >
@@ -545,7 +548,7 @@ export function LayerActionsMenuItems({
           disabled={geometryEditElsewhere || !layerEditable}
           onSelect={() => {
             if (!layerEditable) return;
-            selectLayer(layer.id);
+            activateLayerPreservingSelection(layer.id);
             if (identifyOwnsClicks) setIdentifyLayer(null);
             onToggleGeometryEdit(layer.id);
           }}
@@ -559,7 +562,7 @@ export function LayerActionsMenuItems({
           disabled={!layerEditable}
           onSelect={() => {
             if (!layerEditable) return;
-            selectLayer(layer.id);
+            activateLayerPreservingSelection(layer.id);
             setLoadEditorFeaturesOpen(true, layer.id);
           }}
         >
@@ -568,12 +571,7 @@ export function LayerActionsMenuItems({
         </DropdownMenuItem>
       )}
       {canOpenAttributeTable && (
-        <DropdownMenuItem
-          onSelect={() => {
-            selectLayer(layer.id);
-            setAttributeTableOpen(true);
-          }}
-        >
+        <DropdownMenuItem onSelect={() => openLayerAttributeTable(layer.id)}>
           <TableProperties className="me-2 h-3.5 w-3.5" />
           {t("layers.openAttributeTable")}
         </DropdownMenuItem>
@@ -660,7 +658,7 @@ export function LayerActionsMenuItems({
             <DropdownMenuSeparator />
             <DropdownMenuItem
               onSelect={() => {
-                selectLayer(layer.id);
+                activateLayerPreservingSelection(layer.id);
                 setVectorToolOpen("buffer");
               }}
             >
@@ -960,7 +958,7 @@ export function LayerActionsMenuItems({
                 so select this one before opening it. */}
                 <DropdownMenuItem
                   onSelect={() => {
-                    selectLayer(layer.id);
+                    activateLayerPreservingSelection(layer.id);
                     setStyleManagerOpen(true);
                   }}
                 >
@@ -1049,14 +1047,19 @@ export function LayerActionsMenuItems({
               ? t("layers.saveEditsToMssql")
               : isPostgisEditableLayer(layer)
                 ? t("layers.saveEditsToPostgis")
-                : t("layers.saveEditsToSource")}
+                : t(
+                    isImportedDocumentCopyPath(layer.sourcePath)
+                      ? "layers.saveEditsToImportedCopy"
+                      : "layers.saveEditsToSource",
+                  )}
         </DropdownMenuItem>
       )}
       {canEditRasterStyle && (
         <DropdownMenuItem
           onSelect={() => {
-            selectLayer(layer.id);
-            onOpenRasterStylePanel();
+            activateLayerPreservingSelection(layer.id);
+            if (isStacRendering) onOpenStylePanel?.();
+            else onOpenRasterStylePanel();
           }}
         >
           <Palette className="me-2 h-3.5 w-3.5" />
@@ -1066,7 +1069,7 @@ export function LayerActionsMenuItems({
       {canExportRaster && (
         <DropdownMenuItem
           onSelect={() => {
-            selectLayer(layer.id);
+            activateLayerPreservingSelection(layer.id);
             setRasterAttributeTableOpen(true);
           }}
         >
@@ -1093,7 +1096,7 @@ export function LayerActionsMenuItems({
             {canExtractSubset && (
               <DropdownMenuItem
                 onSelect={() => {
-                  selectLayer(layer.id);
+                  activateLayerPreservingSelection(layer.id);
                   onOpenRasterSubset(layer);
                 }}
               >

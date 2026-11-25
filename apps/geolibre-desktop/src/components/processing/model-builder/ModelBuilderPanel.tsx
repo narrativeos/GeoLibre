@@ -1,6 +1,5 @@
 import {
   DEFAULT_LAYER_STYLE,
-  normalizeModelGraph,
   useAppStore,
   type GeoLibreLayer,
   type ModelGraphNode,
@@ -10,6 +9,7 @@ import {
   useLayersWhen,
 } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
+import type { FeatureCollection } from "geojson";
 import {
   VECTOR_TOOLS,
   fetchRemoteWhiteboxCatalogSnapshot,
@@ -30,11 +30,25 @@ import {
   type WhiteboxLayerInput,
   type WhiteboxTool,
 } from "@geolibre/processing";
-import { Button, Input, Label, ScrollArea, Select, cn } from "@geolibre/ui";
+import {
+  Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+  Input,
+  Label,
+  ScrollArea,
+  Select,
+  cn,
+} from "@geolibre/ui";
 import {
   ChevronDown,
   ChevronUp,
   Copy,
+  CopyPlus,
+  BookOpen,
   Download,
   GripVertical,
   LayoutGrid,
@@ -45,10 +59,14 @@ import {
   Loader2,
   Play,
   Plus,
+  Redo2,
   Save,
   Trash2,
+  Undo2,
   Upload,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import {
   Fragment,
@@ -91,30 +109,50 @@ import {
   addOutputForPort,
   addToolNode,
   autoLayout,
+  clampCanvasZoom,
   connectNodes,
+  createModelHistory,
+  duplicateNodes,
   emptyModelGraph,
   graphsEqual,
   layoutGraph,
   moveNode,
+  moveNodes,
   parseMaxIterations,
   portFeedsOutput,
+  pushModelHistory,
+  redoModelHistory,
   removeEdge,
   removeNode,
+  removeNodes,
   setNodeField,
   setNodeParameter,
   settleNode,
+  undoModelHistory,
+  type ModelHistoryState,
 } from "../../../lib/model-graph-edit";
+import { ModelBuilderMinimap } from "./ModelBuilderMinimap";
 import { fetchLayerBytes } from "../../../lib/whitebox-layer-inputs";
 import { fieldNamesByLayer } from "../../../lib/layer-field-names";
 import { modelFieldOptions } from "../../../lib/model-field-options";
+import {
+  MAX_IMPORT_BYTES,
+  parseModelFile,
+  readTextCapped,
+  serializeModelFile,
+  type ModelFileError,
+} from "../../../lib/model-file";
+import {
+  SAMPLE_MODELS,
+  bindSampleModelInputs,
+  findSampleDataLayer,
+  type SampleModel,
+} from "../../../lib/sample-models";
 import { ParameterField } from "../ParameterField";
 
 /** MIME type carrying a palette tool key through an HTML5 drag. */
 const TOOL_DRAG_TYPE = "application/x-geolibre-model-tool";
 
-/** Identifies an exported Model Builder file, so a stray JSON is rejected. */
-const MODEL_SCHEMA = "https://geolibre.app/schemas/model-graph-v1.json";
-const MODEL_VERSION = "1.0.0";
 const NULL_CHECK_OPERATORS = new Set(["is_null", "not_null", "is_empty", "not_empty"]);
 // Catalog key for each control-flow node's card title.
 const CONTROL_FLOW_TITLE_KEYS: Partial<Record<ModelGraphNodeKind, ParseKeys>> = {
@@ -143,18 +181,6 @@ const MAX_LOG_FRACTION = 0.6;
  * left to grab a node and drag the column back.
  */
 const MAX_SIDE_FRACTION = 0.4;
-
-/** Sanity bounds on an imported file; a hand-built model is nowhere near these. */
-const MAX_IMPORT_NODES = 2000;
-const MAX_IMPORT_EDGES = 4000;
-/**
- * Byte cap checked before the file is read, mirroring how the other importers
- * in this app bound size (`MAX_CIM_BYTES` in `arcgis-project-import.ts`). The
- * node/edge caps above can only fire once the whole file has been decoded and
- * parsed, so a pathological file would be fully loaded before anything could
- * reject it. A model at the node/edge caps serializes well under this.
- */
-const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
 
 /**
  * Preferred floors. They are *preferences*, not hard limits: a container
@@ -262,7 +288,10 @@ function portPosition(
 ): { x: number; y: number } {
   const x = side === "in" ? node.x : node.x + NODE_WIDTH;
   if (labelled) {
-    return { x, y: node.y + band.top + PORT_ROW_HEIGHT * index + PORT_ROW_HEIGHT / 2 };
+    return {
+      x,
+      y: node.y + band.top + PORT_ROW_HEIGHT * index + PORT_ROW_HEIGHT / 2,
+    };
   }
   const spacing = band.height / (count + 1);
   return { x, y: node.y + band.top + spacing * (index + 1) };
@@ -272,7 +301,40 @@ interface ModelBuilderPanelProps {
   mapControllerRef: React.RefObject<MapEngine | null>;
   /** Adds a raster result (COG bytes) to the map, when the host supports it. */
   onAddRaster?: (bytes: Uint8Array, name: string, fileName: string) => Promise<void> | void;
+  /**
+   * Adds a remote COG to the map and resolves to its layer id, when the host
+   * supports it. Loading a sample workflow uses it for the sample's DEM.
+   */
+  onAddRasterUrl?: (url: string, name: string) => Promise<string>;
 }
+
+/** How long a sample's model or data fetch may take before it is abandoned. */
+const SAMPLE_FETCH_TIMEOUT_MS = 30_000;
+/** Size cap on a sample's GeoJSON data; the bundled samples are a few KB. */
+const MAX_SAMPLE_DATA_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Settle with `promise`, or reject once `ms` pass. The underlying work is not
+ * cancelled; this only stops a caller waiting on a host that has stalled.
+ *
+ * @param promise The work to wait for.
+ * @param ms How long to wait, in milliseconds.
+ * @returns The promise's value, if it settles in time.
+ */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timed out after ${ms / 1000} s`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** Catalog key for each reason a model file is rejected. */
+const MODEL_FILE_ERROR_KEYS: Record<ModelFileError, ParseKeys> = {
+  tooLarge: "processing.modelBuilder.importTooLarge",
+  unsupported: "processing.modelBuilder.importUnsupported",
+  invalid: "processing.modelBuilder.importInvalid",
+};
 
 /**
  * ArcGIS-ModelBuilder-style canvas: drag tools from the palette onto the canvas,
@@ -282,6 +344,7 @@ interface ModelBuilderPanelProps {
 export function ModelBuilderPanel({
   mapControllerRef,
   onAddRaster,
+  onAddRasterUrl,
 }: ModelBuilderPanelProps): ReactElement | null {
   const { t } = useTranslation();
   const open = useAppStore((s) => s.ui.modelBuilderOpen);
@@ -319,8 +382,136 @@ export function ModelBuilderPanel({
   const [compactPane, setCompactPane] = useState<"palette" | "inspector" | null>(null);
   const [modelId, setModelId] = useState<string>(() => createId());
   const [modelName, setModelName] = useState("");
+  /** The sample workflow being fetched, so the menu can show progress and ignore repeats. */
+  const [loadingSampleId, setLoadingSampleId] = useState<string | null>(null);
   const [graph, setGraph] = useState<ProcessingModelGraph>(emptyModelGraph);
+  const [history, setHistory] = useState<ModelHistoryState>(createModelHistory);
+  const [canvasZoom, setCanvasZoom] = useState(1);
+  const graphRef = useRef(graph);
+  const historyRef = useRef(history);
+  const dragGenerationRef = useRef(0);
+  useLayoutEffect(() => {
+    graphRef.current = graph;
+  }, [graph]);
+  useLayoutEffect(() => {
+    historyRef.current = history;
+  }, [history]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedNodeIds, setSelectedNodeIds] = useState<Set<string>>(() => new Set());
+  const selectedNodeIdsRef = useRef(selectedNodeIds);
+  const canvasZoomRef = useRef(canvasZoom);
+  useLayoutEffect(() => {
+    selectedNodeIdsRef.current = selectedNodeIds;
+  }, [selectedNodeIds]);
+  useLayoutEffect(() => {
+    canvasZoomRef.current = canvasZoom;
+  }, [canvasZoom]);
+
+  const pruneSelectionToGraph = useCallback((targetGraph: ProcessingModelGraph) => {
+    const validIds = new Set(targetGraph.nodes.map((node) => node.id));
+    setSelectedNodeIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    setSelectedNodeId((prev) => (prev && validIds.has(prev) ? prev : null));
+  }, []);
+
+  const selectSingleNode = useCallback((id: string | null) => {
+    setSelectedNodeId(id);
+    setSelectedNodeIds(id ? new Set([id]) : new Set());
+  }, []);
+
+  const lastCoalesceEditRef = useRef<{
+    key: string;
+    at: number;
+    graph: ProcessingModelGraph;
+  } | null>(null);
+
+  const commitGraph = useCallback(
+    (
+      updater: ProcessingModelGraph | ((current: ProcessingModelGraph) => ProcessingModelGraph),
+      coalesceKey?: string,
+    ) => {
+      const current = graphRef.current;
+      const next = typeof updater === "function" ? updater(current) : updater;
+      if (next === current) return;
+      const now = Date.now();
+      const lastEdit = lastCoalesceEditRef.current;
+      const shouldCoalesce =
+        Boolean(coalesceKey) &&
+        lastEdit !== null &&
+        lastEdit.key === coalesceKey &&
+        lastEdit.graph === current &&
+        now - lastEdit.at < 800 &&
+        historyRef.current.past.length > 0;
+      const nextHistory = shouldCoalesce
+        ? historyRef.current
+        : pushModelHistory(historyRef.current, current);
+      lastCoalesceEditRef.current = coalesceKey ? { key: coalesceKey, at: now, graph: next } : null;
+      graphRef.current = next;
+      historyRef.current = nextHistory;
+      setGraph(next);
+      if (!shouldCoalesce) setHistory(nextHistory);
+    },
+    [],
+  );
+
+  const handleUndo = useCallback(() => {
+    const result = undoModelHistory(historyRef.current, graphRef.current);
+    if (!result) return;
+    lastCoalesceEditRef.current = null;
+    dragGenerationRef.current += 1;
+    graphRef.current = result.graph;
+    historyRef.current = result.history;
+    setGraph(result.graph);
+    setHistory(result.history);
+    pruneSelectionToGraph(result.graph);
+  }, [pruneSelectionToGraph]);
+
+  const handleRedo = useCallback(() => {
+    const result = redoModelHistory(historyRef.current, graphRef.current);
+    if (!result) return;
+    lastCoalesceEditRef.current = null;
+    dragGenerationRef.current += 1;
+    graphRef.current = result.graph;
+    historyRef.current = result.history;
+    setGraph(result.graph);
+    setHistory(result.history);
+    pruneSelectionToGraph(result.graph);
+  }, [pruneSelectionToGraph]);
+
+  const handleDuplicateSelected = useCallback(() => {
+    const ids =
+      selectedNodeIds.size > 0
+        ? Array.from(selectedNodeIds)
+        : selectedNodeId
+          ? [selectedNodeId]
+          : [];
+    if (ids.length === 0) return;
+    const result = duplicateNodes(graphRef.current, ids, createId);
+    if (result.nodeIds.length === 0) return;
+    commitGraph(result.graph);
+    setSelectedNodeIds(new Set(result.nodeIds));
+    setSelectedNodeId(result.nodeIds[result.nodeIds.length - 1] ?? null);
+  }, [commitGraph, selectedNodeId, selectedNodeIds]);
+
+  const handleDeleteSelected = useCallback(() => {
+    const ids =
+      selectedNodeIds.size > 0
+        ? Array.from(selectedNodeIds)
+        : selectedNodeId
+          ? [selectedNodeId]
+          : [];
+    if (ids.length === 0) return;
+    commitGraph((current) => removeNodes(current, ids));
+    setArmedPort((current) => (current && ids.includes(current.nodeId) ? null : current));
+    selectSingleNode(null);
+  }, [commitGraph, selectSingleNode, selectedNodeId, selectedNodeIds]);
   const [catalog, setCatalog] = useState<ModelToolDescriptor[]>([]);
   const [catalogFailed, setCatalogFailed] = useState(false);
   const [catalogLoaded, setCatalogLoaded] = useState(false);
@@ -339,10 +530,26 @@ export function ModelBuilderPanel({
    * to complete the connection. Null during pointer drags, which carry their
    * own in-flight state in {@link linking}.
    */
-  const [armedPort, setArmedPort] = useState<{ nodeId: string; portId: string } | null>(null);
+  const [armedPort, setArmedPort] = useState<{
+    nodeId: string;
+    portId: string;
+  } | null>(null);
+  const armedPortRef = useRef(armedPort);
+  useLayoutEffect(() => {
+    armedPortRef.current = armedPort;
+  }, [armedPort]);
   const abortRef = useRef<AbortController | null>(null);
   const sectionRef = useRef<HTMLElement | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
+  /**
+   * The canvas and run state as of the latest render, so a sample that is
+   * still fetching can tell whether the user edited the model or started a
+   * run in the meantime.
+   */
+  const latestRef = useRef({ graph, modelName, running });
+  useEffect(() => {
+    latestRef.current = { graph, modelName, running };
+  }, [graph, modelName, running]);
   const importRef = useRef<HTMLInputElement | null>(null);
   const restoredGeometryRef = useRef<{
     position: { x: number; y: number };
@@ -360,6 +567,9 @@ export function ModelBuilderPanel({
    * shrinks to fit instead of hanging off the edge with its buttons out of
    * reach.
    */
+  const sizeRef = useRef(size);
+  sizeRef.current = size;
+
   const fitToContainer = useCallback(() => {
     const bounds = sectionRef.current?.parentElement?.getBoundingClientRect();
     if (!bounds) return;
@@ -368,16 +578,17 @@ export function ModelBuilderPanel({
       setSize({ width: bounds.width, height: bounds.height });
       return;
     }
+    const currentSize = sizeRef.current;
     const maxWidth = Math.max(FLOOR_WIDTH, bounds.width - EDGE_MARGIN * 2);
     const maxHeight = Math.max(FLOOR_HEIGHT, bounds.height - EDGE_MARGIN * 2);
-    const width = clamp(size.width, Math.min(MIN_WIDTH, maxWidth), maxWidth);
-    const height = clamp(size.height, Math.min(MIN_HEIGHT, maxHeight), maxHeight);
-    if (width !== size.width || height !== size.height) setSize({ width, height });
+    const width = clamp(currentSize.width, Math.min(MIN_WIDTH, maxWidth), maxWidth);
+    const height = clamp(currentSize.height, Math.min(MIN_HEIGHT, maxHeight), maxHeight);
+    if (width !== currentSize.width || height !== currentSize.height) setSize({ width, height });
     setPosition((current) => ({
       x: clamp(current.x, 0, Math.max(0, bounds.width - width - EDGE_MARGIN)),
       y: clamp(current.y, 0, Math.max(0, bounds.height - height - EDGE_MARGIN)),
     }));
-  }, [maximized, size.width, size.height]);
+  }, [maximized]);
 
   // Re-fit whenever the map area changes, not just when the panel opens: a
   // resized window or a side panel opening would otherwise leave the panel
@@ -563,9 +774,10 @@ export function ModelBuilderPanel({
     setModelId(createId());
     setModelName("");
     setGraph(emptyModelGraph());
-    setSelectedNodeId(null);
+    setHistory(createModelHistory());
+    selectSingleNode(null);
     resetRunState();
-  }, [confirmDiscard, resetRunState]);
+  }, [confirmDiscard, resetRunState, selectSingleNode]);
 
   /** @returns False when the user declined to discard what was on the canvas. */
   const handleLoadModel = useCallback(
@@ -574,20 +786,21 @@ export function ModelBuilderPanel({
       setModelId(model.id);
       setModelName(model.name);
       setGraph(autoLayout(model.graph ?? stepsToGraph(model), layoutOptions()));
-      setSelectedNodeId(null);
+      setHistory(createModelHistory());
+      selectSingleNode(null);
       resetRunState();
       return true;
     },
-    [confirmDiscard, layoutOptions, resetRunState],
+    [confirmDiscard, layoutOptions, resetRunState, selectSingleNode],
   );
 
   /** Re-run the depth-based layout over the nodes the user has moved around. */
   const handleArrange = useCallback(() => {
-    setGraph((current) => layoutGraph(current, layoutOptions()));
+    commitGraph((current) => layoutGraph(current, layoutOptions()));
     // The layout starts at the origin, so a canvas left scrolled somewhere
     // else would open on empty space right after tidying it up.
     canvasRef.current?.scrollTo({ left: 0, top: 0 });
-  }, [layoutOptions]);
+  }, [commitGraph, layoutOptions]);
 
   // Programmatic entry points (notably the AI Assistant) save a normal project
   // model and request that it be shown. Reuse the regular load path so an
@@ -624,12 +837,15 @@ export function ModelBuilderPanel({
    * The port can still feed the next tool as well, so keeping an intermediate
    * step costs nothing downstream.
    */
-  const handleKeepResult = useCallback((nodeId: string, portId: string, name: string) => {
-    setGraph((current) => {
-      const next = addOutputForPort(current, nodeId, portId, createId, name);
-      return next ? next.graph : current;
-    });
-  }, []);
+  const handleKeepResult = useCallback(
+    (nodeId: string, portId: string, name: string) => {
+      commitGraph((current) => {
+        const next = addOutputForPort(current, nodeId, portId, createId, name);
+        return next ? next.graph : current;
+      });
+    },
+    [commitGraph],
+  );
 
   const handleSave = useCallback(() => {
     // Also write the legacy linear projection when the graph happens to be a
@@ -644,11 +860,7 @@ export function ModelBuilderPanel({
   }, [saveModel, modelId, modelName, graph, appendLog, t]);
 
   const handleExport = useCallback(() => {
-    const json = JSON.stringify(
-      { $schema: MODEL_SCHEMA, version: MODEL_VERSION, name: modelName, graph },
-      null,
-      2,
-    );
+    const json = serializeModelFile(modelName, graph);
     const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
     const anchor = document.createElement("a");
     const slug = modelName
@@ -676,51 +888,248 @@ export function ModelBuilderPanel({
         if (file.size > MAX_IMPORT_BYTES) {
           throw new Error(t("processing.modelBuilder.importTooLarge"));
         }
-        const parsed = JSON.parse(await file.text()) as {
-          $schema?: unknown;
-          version?: unknown;
-          name?: unknown;
-          graph?: unknown;
-        };
-        if (parsed.$schema !== undefined && parsed.$schema !== MODEL_SCHEMA) {
-          throw new Error(t("processing.modelBuilder.importUnsupported"));
-        }
-        // normalizeModelGraph is the same coercion the project loader applies:
-        // it drops nodes without a usable id or kind and edges that do not
-        // connect two surviving nodes, so a hand-edited file cannot reach the
-        // canvas with (say) a missing `edges` array that would then throw out
-        // of render, past this try/catch, into the panel's error boundary.
-        const graph = normalizeModelGraph(parsed.graph);
-        if (!graph) throw new Error(t("processing.modelBuilder.importInvalid"));
-        // A canvas is hand-built; anything this large is a corrupt or crafted
-        // file, and laying it out would stall the panel before the user could
-        // even see what went wrong.
-        if (graph.nodes.length > MAX_IMPORT_NODES || graph.edges.length > MAX_IMPORT_EDGES) {
-          throw new Error(t("processing.modelBuilder.importTooLarge"));
-        }
-        setModelName(typeof parsed.name === "string" ? parsed.name : "");
+        const parsed = parseModelFile(await file.text());
+        if (!parsed.ok) throw new Error(t(MODEL_FILE_ERROR_KEYS[parsed.error]));
+        const { graph } = parsed;
+        setModelId(createId());
+        setModelName(parsed.name);
         setGraph(autoLayout(graph, layoutOptions()));
-        setSelectedNodeId(null);
+        setHistory(createModelHistory());
+        selectSingleNode(null);
         resetRunState();
-        appendLog(t("processing.modelBuilder.importedLog", { nodes: graph.nodes.length }));
+        appendLog(
+          t("processing.modelBuilder.importedLog", {
+            nodes: graph.nodes.length,
+          }),
+        );
       } catch (err) {
         appendLog(`${t("processing.modelBuilder.importFailed")}: ${(err as Error).message}`);
       }
     },
-    [appendLog, confirmDiscard, layoutOptions, resetRunState, t],
+    [appendLog, confirmDiscard, layoutOptions, resetRunState, selectSingleNode, t],
+  );
+
+  /**
+   * Load one of the bundled sample workflows: fetch its `.model.json`, add (or
+   * reuse) the sample datasets its input nodes read, and bind each input to
+   * the matching layer so the model is ready to run as soon as it lands.
+   *
+   * The sample gets a fresh model id, so saving it never overwrites a model
+   * the project already holds.
+   */
+  const handleLoadSample = useCallback(
+    async (sample: SampleModel) => {
+      if (loadingSampleId || !confirmDiscard()) return;
+      const before = latestRef.current;
+      setLoadingSampleId(sample.id);
+      appendLog(t("processing.modelBuilder.samples.loadingLog", { name: sample.title }));
+      try {
+        // A timeout, so a stalled host cannot leave the Samples menu disabled.
+        const response = await fetch(sample.modelUrl, {
+          signal: AbortSignal.timeout(SAMPLE_FETCH_TIMEOUT_MS),
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        // Streamed with a byte cap, so an oversized file is never buffered
+        // in full just to be rejected (the same bound Import puts on file.size).
+        const text = await readTextCapped(response, MAX_IMPORT_BYTES);
+        if (text === null) throw new Error(t("processing.modelBuilder.importTooLarge"));
+        const parsed = parseModelFile(text);
+        if (!parsed.ok) throw new Error(t(MODEL_FILE_ERROR_KEYS[parsed.error]));
+
+        // Bind the sample datasets. Read the store directly: a dataset added
+        // for an earlier entry must be visible to the reuse check of the next.
+        // Log lines are collected and written after resetRunState(), which
+        // clears the log; otherwise a failed dataset would leave the input
+        // unbound with nothing saying why.
+        const bindings = new Map<string, string>();
+        const notes: string[] = [];
+        for (const data of sample.data) {
+          const existing = findSampleDataLayer(useAppStore.getState().layers, data.url);
+          if (existing) {
+            bindings.set(data.layerId, existing);
+            continue;
+          }
+          try {
+            let layerId: string | undefined;
+            if (data.kind === "raster") {
+              if (!onAddRasterUrl) {
+                notes.push(
+                  t("processing.modelBuilder.samples.rasterUnsupported", {
+                    name: data.name,
+                  }),
+                );
+                continue;
+              }
+              // Same bound as the fetches: addRasterToMap takes no signal, so
+              // a stalled COG host is raced rather than cancelled.
+              layerId = await withTimeout(
+                onAddRasterUrl(data.url, data.name),
+                SAMPLE_FETCH_TIMEOUT_MS,
+              );
+            } else {
+              const res = await fetch(data.url, {
+                signal: AbortSignal.timeout(SAMPLE_FETCH_TIMEOUT_MS),
+              });
+              if (!res.ok) throw new Error(`HTTP ${res.status}`);
+              const text = await readTextCapped(res, MAX_SAMPLE_DATA_BYTES);
+              if (text === null) {
+                throw new Error(
+                  t("processing.modelBuilder.samples.dataTooLarge", {
+                    size: MAX_SAMPLE_DATA_BYTES / (1024 * 1024),
+                  }),
+                );
+              }
+              let geojson: FeatureCollection | null = null;
+              try {
+                geojson = JSON.parse(text) as FeatureCollection;
+              } catch {
+                // Malformed JSON gets the same message as a non-collection,
+                // not the parser's raw (and untranslated) error.
+              }
+              if (geojson?.type !== "FeatureCollection" || !Array.isArray(geojson.features)) {
+                throw new Error(t("processing.modelBuilder.samples.dataUnusable"));
+              }
+              layerId = addGeoJsonLayer(data.name, geojson, data.url);
+            }
+            if (layerId) {
+              bindings.set(data.layerId, layerId);
+              notes.push(
+                t("processing.modelBuilder.samples.dataAddedLog", {
+                  name: data.name,
+                }),
+              );
+            }
+          } catch (err) {
+            // The model still loads; its input is left for the user to pick.
+            notes.push(
+              `${t("processing.modelBuilder.samples.dataFailed", {
+                name: data.name,
+              })}: ${(err as Error).message}`,
+            );
+          }
+        }
+        // The fetches above can take seconds while the canvas stays editable.
+        // The discard prompt covered the model as it was then; ask again if
+        // it changed or a run started since, rather than overwriting it.
+        // Declining keeps the current canvas, but the data added above stays
+        // on the map, so the log still says what was added.
+        const now = latestRef.current;
+        const declined =
+          // Only a run that started during the load: one already running at
+          // the click was covered by the first prompt.
+          (now.running &&
+            !before.running &&
+            !window.confirm(t("processing.modelBuilder.discardRunning"))) ||
+          ((now.graph !== before.graph || now.modelName !== before.modelName) &&
+            !window.confirm(t("processing.modelBuilder.discardChanges")));
+        if (declined) {
+          notes.forEach(appendLog);
+          return;
+        }
+        const graph = bindSampleModelInputs(
+          parsed.graph,
+          bindings,
+          new Set(sample.data.map((data) => data.layerId)),
+        );
+        setModelId(createId());
+        setModelName(parsed.name || sample.title);
+        setGraph(autoLayout(graph, layoutOptions()));
+        setHistory(createModelHistory());
+        selectSingleNode(null);
+        resetRunState();
+        canvasRef.current?.scrollTo({ left: 0, top: 0 });
+        notes.forEach(appendLog);
+        appendLog(t("processing.modelBuilder.samples.loadedLog", { name: sample.title }));
+      } catch (err) {
+        appendLog(`${t("processing.modelBuilder.samples.loadFailed")}: ${(err as Error).message}`);
+      } finally {
+        setLoadingSampleId(null);
+      }
+    },
+    [
+      addGeoJsonLayer,
+      appendLog,
+      confirmDiscard,
+      layoutOptions,
+      loadingSampleId,
+      onAddRasterUrl,
+      resetRunState,
+      selectSingleNode,
+      t,
+    ],
   );
 
   // --- Canvas interaction -------------------------------------------------
 
-  const canvasPoint = useCallback((clientX: number, clientY: number) => {
-    const rect = canvasRef.current?.getBoundingClientRect();
-    const scrollLeft = canvasRef.current?.scrollLeft ?? 0;
-    const scrollTop = canvasRef.current?.scrollTop ?? 0;
-    return {
-      x: clientX - (rect?.left ?? 0) + scrollLeft,
-      y: clientY - (rect?.top ?? 0) + scrollTop,
+  const canvasPoint = useCallback(
+    (clientX: number, clientY: number) => {
+      const rect = canvasRef.current?.getBoundingClientRect();
+      const scrollLeft = canvasRef.current?.scrollLeft ?? 0;
+      const scrollTop = canvasRef.current?.scrollTop ?? 0;
+      const zoom = canvasZoom || 1;
+      return {
+        x: (clientX - (rect?.left ?? 0) + scrollLeft) / zoom,
+        y: (clientY - (rect?.top ?? 0) + scrollTop) / zoom,
+      };
+    },
+    [canvasZoom],
+  );
+
+  // Sync keyboard shortcuts (Undo/Redo/Duplicate/Delete) while Model Builder is open.
+  useEffect(() => {
+    if (!open || minimized) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const boundary = sectionRef.current;
+      if (event.defaultPrevented) return;
+      if (
+        !boundary ||
+        !target ||
+        (!boundary.contains(target) && !boundary.contains(document.activeElement))
+      ) {
+        return;
+      }
+      if (
+        target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.tagName === "SELECT" ||
+        target.isContentEditable
+      ) {
+        return;
+      }
+      const mod = event.metaKey || event.ctrlKey;
+      if (mod && event.key.toLowerCase() === "z") {
+        event.preventDefault();
+        if (event.shiftKey) handleRedo();
+        else handleUndo();
+      } else if (mod && event.key.toLowerCase() === "y") {
+        event.preventDefault();
+        handleRedo();
+      } else if (mod && event.key.toLowerCase() === "d") {
+        if (selectedNodeIds.size > 0 || selectedNodeId) {
+          event.preventDefault();
+          handleDuplicateSelected();
+        }
+      } else if (event.key === "Delete" || event.key === "Backspace") {
+        const inCanvas = canvasRef.current?.contains(target) || target === boundary;
+        if (inCanvas && (selectedNodeIds.size > 0 || selectedNodeId)) {
+          event.preventDefault();
+          handleDeleteSelected();
+        }
+      }
     };
-  }, []);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    open,
+    minimized,
+    handleUndo,
+    handleRedo,
+    handleDuplicateSelected,
+    handleDeleteSelected,
+    selectedNodeId,
+    selectedNodeIds.size,
+  ]);
 
   const handleCanvasDrop = useCallback(
     (event: ReactDragEvent<HTMLDivElement>) => {
@@ -732,42 +1141,40 @@ export function ModelBuilderPanel({
       const next = addToolNode(
         graph,
         descriptor,
-        { x: Math.max(0, point.x - NODE_WIDTH / 2), y: Math.max(0, point.y - NODE_HEIGHT / 2) },
+        {
+          x: Math.max(0, point.x - NODE_WIDTH / 2),
+          y: Math.max(0, point.y - NODE_HEIGHT / 2),
+        },
         createId,
       );
-      setGraph(next.graph);
-      setSelectedNodeId(next.nodeId);
+      commitGraph(next.graph);
+      selectSingleNode(next.nodeId);
     },
-    [descriptorByKey, graph, canvasPoint],
+    [descriptorByKey, graph, canvasPoint, commitGraph, selectSingleNode],
   );
 
   /** Drop a palette tool onto the canvas without a pointer drag. */
   const addToolAtDefault = useCallback(
     (descriptor: ModelToolDescriptor) => {
       const next = addToolNode(graph, descriptor, { x: 24 + NODE_WIDTH + 72, y: 24 }, createId);
-      setGraph(next.graph);
-      setSelectedNodeId(next.nodeId);
+      commitGraph(next.graph);
+      selectSingleNode(next.nodeId);
     },
-    [graph],
+    [graph, commitGraph, selectSingleNode],
   );
 
   const addNode = useCallback(
     (kind: "input" | "output") => {
-      // Inputs go in the first column and outputs in the second; the placement
-      // helper pushes a new card down until it has a clear footprint. Both stay
-      // near the origin so they land in view even in a narrow panel, rather
-      // than off the right edge where the user would have to scroll to find
-      // them.
       const next = addDataNode(
         graph,
         kind,
         { x: kind === "input" ? 24 : 24 + NODE_WIDTH + 72, y: 24 },
         createId,
       );
-      setGraph(next.graph);
-      setSelectedNodeId(next.nodeId);
+      commitGraph(next.graph);
+      selectSingleNode(next.nodeId);
     },
-    [graph],
+    [graph, commitGraph, selectSingleNode],
   );
 
   const addControlFlowNode = useCallback(
@@ -780,39 +1187,111 @@ export function ModelBuilderPanel({
         | "conditional-merge",
     ) => {
       const next = addControlNode(graph, kind, { x: 24 + NODE_WIDTH + 36, y: 48 }, createId);
-      setGraph(next.graph);
-      setSelectedNodeId(next.nodeId);
+      commitGraph(next.graph);
+      selectSingleNode(next.nodeId);
     },
-    [graph],
+    [graph, commitGraph, selectSingleNode],
   );
 
-  // Node dragging.
+  // Non-passive native wheel listener so Ctrl/Cmd+wheel zooms the model canvas
+  // without triggering browser page zoom.
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!open || minimized || !el) return;
+    const onWheel = (event: WheelEvent) => {
+      if (event.ctrlKey || event.metaKey) {
+        event.preventDefault();
+        setCanvasZoom((z) => clampCanvasZoom(z + (event.deltaY < 0 ? 0.1 : -0.1)));
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [open, minimized]);
+
+  // Node dragging (supports Shift/Ctrl multi-selection and group drag).
   const handleNodePointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>, node: ModelGraphNode) => {
+      // Leave middle-button and Alt+left pan gestures to the canvas pan handler.
+      if (event.button !== 0 || event.altKey) return;
       if ((event.target as HTMLElement).closest("[data-port]")) return;
       event.preventDefault();
-      setSelectedNodeId(node.id);
+      const additive = event.shiftKey || event.ctrlKey || event.metaKey;
+      const currentSelection = selectedNodeIdsRef.current;
+      let activeSelection: Set<string>;
+      if (additive) {
+        const nextSet = new Set(currentSelection);
+        if (nextSet.has(node.id)) {
+          nextSet.delete(node.id);
+          setSelectedNodeIds(nextSet);
+          setSelectedNodeId(nextSet.size > 0 ? Array.from(nextSet)[nextSet.size - 1] : null);
+          return;
+        }
+        nextSet.add(node.id);
+        setSelectedNodeIds(nextSet);
+        setSelectedNodeId(node.id);
+        activeSelection = nextSet;
+      } else if (currentSelection.has(node.id) && currentSelection.size > 1) {
+        setSelectedNodeId(node.id);
+        activeSelection = currentSelection;
+      } else {
+        selectSingleNode(node.id);
+        activeSelection = new Set([node.id]);
+      }
+
       const handle = event.currentTarget;
       handle.setPointerCapture(event.pointerId);
       const startX = event.clientX;
       const startY = event.clientY;
-      const origin = { x: node.x, y: node.y };
-      // A pointer can report several moves per frame, and each setGraph here
-      // re-runs validateModelGraph over the whole graph and repaints the edge
-      // layer. Coalescing to one commit per animation frame keeps that work at
-      // display rate no matter how fast the device samples.
+      const zoom = canvasZoomRef.current || 1;
+      const dragGen = dragGenerationRef.current;
+      const snapshotBeforeDrag = graphRef.current;
+      const origins = new Map<string, { x: number; y: number }>();
+      let minOriginX = Infinity;
+      let minOriginY = Infinity;
+      for (const item of snapshotBeforeDrag.nodes) {
+        if (activeSelection.has(item.id)) {
+          origins.set(item.id, { x: item.x, y: item.y });
+          if (item.x < minOriginX) minOriginX = item.x;
+          if (item.y < minOriginY) minOriginY = item.y;
+        }
+      }
+      if (!Number.isFinite(minOriginX)) minOriginX = 0;
+      if (!Number.isFinite(minOriginY)) minOriginY = 0;
+      let moved = false;
       let frame = 0;
-      let pending: { x: number; y: number } | null = null;
+      let pendingDelta: { dx: number; dy: number } | null = null;
       const commit = () => {
         frame = 0;
-        const next = pending;
-        pending = null;
-        if (next) setGraph((current) => moveNode(current, node.id, next));
+        const delta = pendingDelta;
+        pendingDelta = null;
+        if (!delta || dragGen !== dragGenerationRef.current) return;
+        moved = true;
+        const clampedDx = Math.max(-minOriginX, delta.dx);
+        const clampedDy = Math.max(-minOriginY, delta.dy);
+        if (origins.size === 1) {
+          const origin = origins.get(node.id)!;
+          setGraph((current) =>
+            moveNode(current, node.id, {
+              x: origin.x + clampedDx,
+              y: origin.y + clampedDy,
+            }),
+          );
+        } else {
+          const positions = new Map<string, { x: number; y: number }>();
+          for (const [id, origin] of origins) {
+            positions.set(id, {
+              x: origin.x + clampedDx,
+              y: origin.y + clampedDy,
+            });
+          }
+          setGraph((current) => moveNodes(current, positions));
+        }
       };
       const handleMove = (move: PointerEvent) => {
-        pending = {
-          x: Math.max(0, origin.x + (move.clientX - startX)),
-          y: Math.max(0, origin.y + (move.clientY - startY)),
+        if (dragGen !== dragGenerationRef.current) return;
+        pendingDelta = {
+          dx: (move.clientX - startX) / zoom,
+          dy: (move.clientY - startY) / zoom,
         };
         if (!frame) frame = requestAnimationFrame(commit);
       };
@@ -822,19 +1301,27 @@ export function ModelBuilderPanel({
         handle.removeEventListener("pointermove", handleMove);
         handle.removeEventListener("pointerup", handleEnd);
         handle.removeEventListener("pointercancel", handleEnd);
-        // Land the last sampled position before settling, or a move that was
-        // still waiting on its frame would be dropped on release.
         if (frame) cancelAnimationFrame(frame);
+        if (dragGen !== dragGenerationRef.current) return;
         commit();
-        // Settle on drop so a card never comes to rest covering another's
-        // ports, which would make those ports unclickable with no way back.
-        setGraph((current) => settleNode(current, node.id));
+        if (moved) {
+          const nextHistory = pushModelHistory(historyRef.current, snapshotBeforeDrag);
+          historyRef.current = nextHistory;
+          setHistory(nextHistory);
+          setGraph((current) => {
+            let settled = current;
+            for (const movedId of origins.keys()) {
+              settled = settleNode(settled, movedId);
+            }
+            return settled;
+          });
+        }
       };
       handle.addEventListener("pointermove", handleMove);
       handle.addEventListener("pointerup", handleEnd);
       handle.addEventListener("pointercancel", handleEnd);
     },
-    [],
+    [selectSingleNode],
   );
 
   // Port-to-port wiring.
@@ -852,26 +1339,23 @@ export function ModelBuilderPanel({
    */
   const connectPorts = useCallback(
     (from: { nodeId: string; portId: string }, to: { nodeId: string; portId: string }) => {
-      setGraph((current) => {
-        // connectNodes does not check that both endpoints still exist, and an
-        // edge onto a deleted node renders nowhere — GraphEdges resolves no
-        // anchor for it, so neither the curve nor its click-to-remove hit area
-        // is drawn, leaving a dangling-edge issue with no way to clear it.
-        if (!current.nodes.some((node) => node.id === from.nodeId)) return current;
-        if (!current.nodes.some((node) => node.id === to.nodeId)) return current;
-        const result = connectNodes(current, from, to, createId);
-        if ("rejected" in result) {
-          appendLog(
-            result.rejected === "cycle"
-              ? t("processing.modelBuilder.connectCycle")
-              : t("processing.modelBuilder.connectSameNode"),
-          );
-          return current;
-        }
-        return result.graph;
-      });
+      const current = graphRef.current;
+      // connectNodes does not check that both endpoints still exist, and an
+      // edge onto a deleted node renders nowhere.
+      if (!current.nodes.some((node) => node.id === from.nodeId)) return;
+      if (!current.nodes.some((node) => node.id === to.nodeId)) return;
+      const result = connectNodes(current, from, to, createId);
+      if ("rejected" in result) {
+        appendLog(
+          result.rejected === "cycle"
+            ? t("processing.modelBuilder.connectCycle")
+            : t("processing.modelBuilder.connectSameNode"),
+        );
+        return;
+      }
+      commitGraph(result.graph);
     },
-    [appendLog, t],
+    [appendLog, commitGraph, t],
   );
 
   /**
@@ -895,19 +1379,17 @@ export function ModelBuilderPanel({
         );
         return;
       }
-      setArmedPort((current) => {
-        if (current) {
-          connectPorts(current, { nodeId, portId });
-        } else {
-          setGraph((graphNow) => {
-            const wired = graphNow.edges.find(
-              (edge) => edge.to === nodeId && edge.toPort === portId,
-            );
-            return wired ? removeEdge(graphNow, wired.id) : graphNow;
-          });
-        }
-        return null;
-      });
+      const current = armedPortRef.current;
+      armedPortRef.current = null;
+      setArmedPort(null);
+      if (current) {
+        connectPorts(current, { nodeId, portId });
+      } else {
+        setGraph((graphNow) => {
+          const wired = graphNow.edges.find((edge) => edge.to === nodeId && edge.toPort === portId);
+          return wired ? removeEdge(graphNow, wired.id) : graphNow;
+        });
+      }
     },
     [connectPorts],
   );
@@ -996,9 +1478,9 @@ export function ModelBuilderPanel({
                   // reports success for an output that never reached the map.
                   failedOutputs.push(name);
                   appendLog(
-                    `${t("processing.modelBuilder.outputAddFailed", { name })}: ${
-                      err instanceof Error ? err.message : String(err)
-                    }`,
+                    `${t("processing.modelBuilder.outputAddFailed", {
+                      name,
+                    })}: ${err instanceof Error ? err.message : String(err)}`,
                   );
                 }),
               );
@@ -1009,7 +1491,12 @@ export function ModelBuilderPanel({
             // runModelGraph already splits a raster collection into one call
             // per raster; anything else (a count, a string) has no map form.
             failedOutputs.push(name);
-            appendLog(t("processing.modelBuilder.outputUnsupported", { name, kind: value.kind }));
+            appendLog(
+              t("processing.modelBuilder.outputUnsupported", {
+                name,
+                kind: value.kind,
+              }),
+            );
           }
         },
         log: (message) => {
@@ -1074,8 +1561,13 @@ export function ModelBuilderPanel({
   const handleDragStart = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (maximized) return;
     if ((event.target as HTMLElement).closest("button, input")) return;
-    event.preventDefault();
     const handle = event.currentTarget;
+    // React bubbles events from portaled content (the Samples menu) through
+    // the component tree, so a click on a menu item reaches this handler
+    // although the item is not inside the title bar. Capturing the pointer
+    // here would steal the item's click.
+    if (!handle.contains(event.target as Node)) return;
+    event.preventDefault();
     handle.setPointerCapture(event.pointerId);
     const card = handle.closest("section") as HTMLElement;
     const startX = event.clientX;
@@ -1255,22 +1747,40 @@ export function ModelBuilderPanel({
     event.stopPropagation();
     const handle = event.currentTarget;
     handle.setPointerCapture(event.pointerId);
+    const isRtl = getComputedStyle(handle).direction === "rtl";
     const startX = event.clientX;
     const startY = event.clientY;
     const start = size;
+    const startLeft = position.x;
+    const startRight = startLeft + start.width;
     const handleMove = (move: PointerEvent) => {
       const bounds = (
         handle.closest("section") as HTMLElement
       )?.parentElement?.getBoundingClientRect();
-      const maxWidth = bounds ? bounds.width - position.x - EDGE_MARGIN : Infinity;
       const maxHeight = bounds ? bounds.height - position.y - EDGE_MARGIN : Infinity;
+      const nextHeight = clamp(
+        start.height + (move.clientY - startY),
+        minHeight,
+        Math.max(minHeight, maxHeight),
+      );
+      if (isRtl) {
+        // In RTL the `end-0` grip sits on the left edge while the panel is
+        // positioned with `left: position.x`: keep the right edge anchored and
+        // shift `position.x` as the clamped width changes.
+        const maxWidth = bounds ? startRight - EDGE_MARGIN : Infinity;
+        const nextWidth = clamp(
+          start.width - (move.clientX - startX),
+          minWidth,
+          Math.max(minWidth, maxWidth),
+        );
+        setSize({ width: nextWidth, height: nextHeight });
+        setPosition((current) => ({ ...current, x: startRight - nextWidth }));
+        return;
+      }
+      const maxWidth = bounds ? bounds.width - startLeft - EDGE_MARGIN : Infinity;
       setSize({
         width: clamp(start.width + (move.clientX - startX), minWidth, Math.max(minWidth, maxWidth)),
-        height: clamp(
-          start.height + (move.clientY - startY),
-          minHeight,
-          Math.max(minHeight, maxHeight),
-        ),
+        height: nextHeight,
       });
     };
     const handleEnd = () => {
@@ -1413,6 +1923,69 @@ export function ModelBuilderPanel({
           <Button
             size="sm"
             variant="ghost"
+            className="h-7 w-7 shrink-0 p-0"
+            onClick={handleUndo}
+            disabled={history.past.length === 0}
+            aria-label={t("processing.modelBuilder.undo")}
+            title={t("processing.modelBuilder.undo")}
+          >
+            <Undo2 className="h-3.5 w-3.5" />
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 w-7 shrink-0 p-0"
+            onClick={handleRedo}
+            disabled={history.future.length === 0}
+            aria-label={t("processing.modelBuilder.redo")}
+            title={t("processing.modelBuilder.redo")}
+          >
+            <Redo2 className="h-3.5 w-3.5" />
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 w-7 shrink-0 p-0"
+            onClick={handleDuplicateSelected}
+            disabled={selectedNodeIds.size === 0 && !selectedNodeId}
+            aria-label={t("processing.modelBuilder.duplicateSelected")}
+            title={t("processing.modelBuilder.duplicateSelected")}
+          >
+            <CopyPlus className="h-3.5 w-3.5" />
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 w-7 shrink-0 p-0"
+            onClick={() => setCanvasZoom((z) => clampCanvasZoom(z - 0.15))}
+            aria-label={t("processing.modelBuilder.zoomOut")}
+            title={t("processing.modelBuilder.zoomOut")}
+          >
+            <ZoomOut className="h-3.5 w-3.5" />
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 shrink-0 px-1.5 text-[11px] tabular-nums"
+            onClick={() => setCanvasZoom(1)}
+            aria-label={t("processing.modelBuilder.resetZoom")}
+            title={t("processing.modelBuilder.resetZoom")}
+          >
+            {Math.round(canvasZoom * 100)}%
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 w-7 shrink-0 p-0"
+            onClick={() => setCanvasZoom((z) => clampCanvasZoom(z + 0.15))}
+            aria-label={t("processing.modelBuilder.zoomIn")}
+            title={t("processing.modelBuilder.zoomIn")}
+          >
+            <ZoomIn className="h-3.5 w-3.5" />
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
             className="h-7 shrink-0 gap-1 px-2"
             onClick={handleArrange}
             disabled={graph.nodes.length === 0}
@@ -1422,6 +1995,38 @@ export function ModelBuilderPanel({
             <LayoutGrid className="h-3.5 w-3.5" />{" "}
             {!compact && t("processing.modelBuilder.arrange")}
           </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 shrink-0 gap-1 px-2"
+                disabled={loadingSampleId !== null}
+                aria-label={t("processing.modelBuilder.samples.menu")}
+                title={t("processing.modelBuilder.samples.menuHint")}
+              >
+                {loadingSampleId ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <BookOpen className="h-3.5 w-3.5" />
+                )}{" "}
+                {!compact && t("processing.modelBuilder.samples.menu")}
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-80">
+              <DropdownMenuLabel>{t("processing.modelBuilder.samples.heading")}</DropdownMenuLabel>
+              {SAMPLE_MODELS.map((sample) => (
+                <DropdownMenuItem
+                  key={sample.id}
+                  className="flex-col items-start gap-0.5"
+                  onSelect={() => void handleLoadSample(sample)}
+                >
+                  <span className="text-sm font-medium">{sample.title}</span>
+                  <span className="text-xs text-muted-foreground">{sample.description}</span>
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
           <Button
             size="sm"
             variant="ghost"
@@ -1724,6 +2329,27 @@ export function ModelBuilderPanel({
           <div
             ref={canvasRef}
             className="relative min-w-0 flex-1 overflow-auto bg-muted/20"
+            onPointerDown={(event) => {
+              // Middle-button or Alt+drag pans the scrollable canvas smoothly.
+              if (event.button !== 1 && !(event.button === 0 && event.altKey)) return;
+              const container = canvasRef.current;
+              if (!container) return;
+              event.preventDefault();
+              const startX = event.clientX;
+              const startY = event.clientY;
+              const startLeft = container.scrollLeft;
+              const startTop = container.scrollTop;
+              const onMove = (move: PointerEvent) => {
+                container.scrollLeft = startLeft - (move.clientX - startX);
+                container.scrollTop = startTop - (move.clientY - startY);
+              };
+              const onUp = () => {
+                window.removeEventListener("pointermove", onMove);
+                window.removeEventListener("pointerup", onUp);
+              };
+              window.addEventListener("pointermove", onMove);
+              window.addEventListener("pointerup", onUp);
+            }}
             onDragOver={(event) => {
               if (event.dataTransfer.types.includes(TOOL_DRAG_TYPE)) {
                 event.preventDefault();
@@ -1732,36 +2358,65 @@ export function ModelBuilderPanel({
             }}
             onDrop={handleCanvasDrop}
             onClick={(event) => {
-              if (event.target === event.currentTarget) setSelectedNodeId(null);
+              if (event.target === event.currentTarget) selectSingleNode(null);
             }}
           >
             <div
               className="relative"
-              style={{ width: canvasExtent.width, height: canvasExtent.height }}
+              style={{
+                width: canvasExtent.width * canvasZoom,
+                height: canvasExtent.height * canvasZoom,
+              }}
             >
-              <GraphEdges
-                graph={graph}
-                resolveDescriptor={resolveDescriptor}
-                linking={linking}
-                onRemoveEdge={(edgeId) => setGraph((current) => removeEdge(current, edgeId))}
-              />
-              {graph.nodes.map((node) => (
-                <GraphNodeCard
-                  key={node.id}
-                  node={node}
-                  descriptor={resolveDescriptor(node.provider, node.toolId)}
-                  layers={layers}
-                  selected={node.id === selectedNodeId}
-                  status={nodeStatus[node.id]}
-                  hasIssue={issuesByNode.has(node.id)}
-                  armedPortId={armedPort?.nodeId === node.id ? armedPort.portId : undefined}
-                  onSelect={setSelectedNodeId}
-                  onPointerDown={handleNodePointerDown}
-                  onPortPointerDown={handlePortPointerDown}
-                  onPortActivate={handlePortActivate}
+              <div
+                className="relative origin-top-left"
+                style={{
+                  width: canvasExtent.width,
+                  height: canvasExtent.height,
+                  transform: `scale(${canvasZoom})`,
+                }}
+              >
+                <GraphEdges
+                  graph={graph}
+                  resolveDescriptor={resolveDescriptor}
+                  linking={linking}
+                  onRemoveEdge={(edgeId) => commitGraph((current) => removeEdge(current, edgeId))}
                 />
-              ))}
+                {graph.nodes.map((node) => (
+                  <GraphNodeCard
+                    key={node.id}
+                    node={node}
+                    descriptor={resolveDescriptor(node.provider, node.toolId)}
+                    layers={layers}
+                    selected={selectedNodeIds.has(node.id) || node.id === selectedNodeId}
+                    status={nodeStatus[node.id]}
+                    hasIssue={issuesByNode.has(node.id)}
+                    armedPortId={armedPort?.nodeId === node.id ? armedPort.portId : undefined}
+                    onSelect={selectSingleNode}
+                    onPointerDown={handleNodePointerDown}
+                    onPortPointerDown={handlePortPointerDown}
+                    onPortActivate={handlePortActivate}
+                  />
+                ))}
+              </div>
             </div>
+            <ModelBuilderMinimap
+              graph={graph}
+              selectedIds={selectedNodeIds}
+              extentWidth={canvasExtent.width}
+              extentHeight={canvasExtent.height}
+              zoom={canvasZoom}
+              canvasRef={canvasRef}
+              onNavigate={(worldX, worldY) => {
+                const container = canvasRef.current;
+                if (!container) return;
+                container.scrollTo({
+                  left: Math.max(0, worldX * canvasZoom - container.clientWidth / 2),
+                  top: Math.max(0, worldY * canvasZoom - container.clientHeight / 2),
+                  behavior: "smooth",
+                });
+              }}
+            />
             {/* Centred on the visible canvas rather than the scroll extent, which
               is wider than the viewport and would push the hint out of sight. */}
             {graph.nodes.length === 0 && (
@@ -1825,23 +2480,27 @@ export function ModelBuilderPanel({
                   }
                   onFieldChange={(field, value) =>
                     selectedNode &&
-                    setGraph((current) => setNodeField(current, selectedNode.id, field, value))
+                    commitGraph(
+                      (current) => setNodeField(current, selectedNode.id, field, value),
+                      `field:${selectedNode.id}:${field}`,
+                    )
                   }
                   onParamChange={(paramId, value) =>
                     selectedNode &&
-                    setGraph((current) =>
-                      setNodeParameter(current, selectedNode.id, paramId, value),
+                    commitGraph(
+                      (current) => setNodeParameter(current, selectedNode.id, paramId, value),
+                      `param:${selectedNode.id}:${paramId}`,
                     )
                   }
                   onRemove={() => {
                     if (!selectedNode) return;
-                    setGraph((current) => removeNode(current, selectedNode.id));
+                    commitGraph((current) => removeNode(current, selectedNode.id));
                     // An armed port on the node being deleted would otherwise stay
                     // armed and wire the next activation to a node that is gone.
                     setArmedPort((current) =>
                       current?.nodeId === selectedNode.id ? null : current,
                     );
-                    setSelectedNodeId(null);
+                    selectSingleNode(null);
                   }}
                 />
               </ScrollArea>
@@ -1965,13 +2624,19 @@ function translateIssue(t: TFunction, issue: ModelGraphIssue): string {
     case "missing-layer":
       return t("processing.modelBuilder.issueMissingLayer");
     case "unknown-tool":
-      return t("processing.modelBuilder.issueUnknownTool", { tool: issue.detail ?? "" });
+      return t("processing.modelBuilder.issueUnknownTool", {
+        tool: issue.detail ?? "",
+      });
     case "missing-input":
-      return t("processing.modelBuilder.issueMissingInput", { port: issue.detail ?? "" });
+      return t("processing.modelBuilder.issueMissingInput", {
+        port: issue.detail ?? "",
+      });
     case "unknown-port":
       return t("processing.modelBuilder.issueUnknownPort");
     case "duplicate-input":
-      return t("processing.modelBuilder.issueDuplicateInput", { port: issue.detail ?? "" });
+      return t("processing.modelBuilder.issueDuplicateInput", {
+        port: issue.detail ?? "",
+      });
     case "type-mismatch":
       return t("processing.modelBuilder.issueTypeMismatch");
     case "cycle":
@@ -2120,7 +2785,10 @@ function GraphEdges({
 function portsOf(
   node: ModelGraphNode,
   descriptor: ModelToolDescriptor | undefined,
-): { inputs: { id: string; label: string }[]; outputs: { id: string; label: string }[] } {
+): {
+  inputs: { id: string; label: string }[];
+  outputs: { id: string; label: string }[];
+} {
   return portsFor(node, descriptor);
 }
 
@@ -2200,7 +2868,12 @@ const GraphNodeCard = memo(function GraphNodeCard({
         event.preventDefault();
         onSelect(node.id);
       }}
-      style={{ left: node.x, top: node.y, width: NODE_WIDTH, height: layout.height }}
+      style={{
+        left: node.x,
+        top: node.y,
+        width: NODE_WIDTH,
+        height: layout.height,
+      }}
       className={cn(
         "absolute cursor-grab select-none border p-2 shadow-sm active:cursor-grabbing",
         // A tool is a square-cornered card (control-flow nodes too, tinted
@@ -2630,7 +3303,10 @@ function NodeInspector({
                   param,
                 )}
                 value={node.parameters?.[param.id]}
-                layerOptions={layers.map((layer) => ({ id: layer.id, name: layer.name }))}
+                layerOptions={layers.map((layer) => ({
+                  id: layer.id,
+                  name: layer.name,
+                }))}
                 fieldOptions={
                   param.type === "field"
                     ? modelFieldOptions(graph, node, descriptor, param, fieldsByLayer)
@@ -2678,8 +3354,12 @@ function NodeInspector({
                       ? t("processing.modelBuilder.resultKeptSingle")
                       : t("processing.modelBuilder.keepResultSingle")
                     : keptPorts.has(port.id)
-                      ? t("processing.modelBuilder.resultKept", { port: portLabel(t, port.label) })
-                      : t("processing.modelBuilder.keepResult", { port: portLabel(t, port.label) })}
+                      ? t("processing.modelBuilder.resultKept", {
+                          port: portLabel(t, port.label),
+                        })
+                      : t("processing.modelBuilder.keepResult", {
+                          port: portLabel(t, port.label),
+                        })}
                 </Button>
               ))}
             </div>
@@ -2797,7 +3477,11 @@ async function executeModelTool({
   if (descriptor.provider === "vector") {
     const tool = getVectorTool(descriptor.toolId);
     if (!tool)
-      throw new Error(t("processing.modelBuilder.issueUnknownTool", { tool: descriptor.toolId }));
+      throw new Error(
+        t("processing.modelBuilder.issueUnknownTool", {
+          tool: descriptor.toolId,
+        }),
+      );
     // Each wired input becomes a synthetic layer the tool resolves by id, the
     // same trick the linear runner uses to chain a step's output forward.
     const synthetic: GeoLibreLayer[] = [];
@@ -2805,7 +3489,9 @@ async function executeModelTool({
     for (const [portId, value] of Object.entries(inputs)) {
       if (value.kind !== "vector") {
         throw new Error(
-          t("processing.modelBuilder.portNeedsVector", { port: portLabel(t, portId) }),
+          t("processing.modelBuilder.portNeedsVector", {
+            port: portLabel(t, portId),
+          }),
         );
       }
       const syntheticId = `__geolibre_model_${node.id}_${portId}`;
@@ -2820,7 +3506,9 @@ async function executeModelTool({
     });
     if (!output)
       throw new Error(
-        t("processing.modelBuilder.toolNoOutput", { tool: descriptorName(t, descriptor) }),
+        t("processing.modelBuilder.toolNoOutput", {
+          tool: descriptorName(t, descriptor),
+        }),
       );
     return { out: { kind: "vector", geojson: output } };
   }
@@ -2828,9 +3516,17 @@ async function executeModelTool({
   const layerInputs: Record<string, WhiteboxLayerInput> = {};
   for (const [portId, value] of Object.entries(inputs)) {
     if (value.kind === "vector") {
-      layerInputs[portId] = { name: portId, kind: "vector_in", geojson: value.geojson };
+      layerInputs[portId] = {
+        name: portId,
+        kind: "vector_in",
+        geojson: value.geojson,
+      };
     } else if (value.kind === "raster") {
-      layerInputs[portId] = { name: portId, kind: "raster_in", bytes: value.bytes };
+      layerInputs[portId] = {
+        name: portId,
+        kind: "raster_in",
+        bytes: value.bytes,
+      };
     } else {
       // A raster collection, number or string has no Whitebox input form;
       // say so here rather than fail later as a missing input.
@@ -2868,13 +3564,20 @@ async function executeModelTool({
     ) {
       results[port.id] = {
         kind: "vector",
-        geojson: value as ModelValue extends { kind: "vector"; geojson: infer G } ? G : never,
+        geojson: value as ModelValue extends {
+          kind: "vector";
+          geojson: infer G;
+        }
+          ? G
+          : never,
       };
     }
   }
   if (Object.keys(results).length === 0) {
     throw new Error(
-      t("processing.modelBuilder.toolNoUsableOutput", { tool: descriptorName(t, descriptor) }),
+      t("processing.modelBuilder.toolNoUsableOutput", {
+        tool: descriptorName(t, descriptor),
+      }),
     );
   }
   return results;
