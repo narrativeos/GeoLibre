@@ -161,7 +161,17 @@ describe("normalizeKnowledgeGraph", () => {
                 },
               },
               { sourceBlockIds: [] },
-              { sourceBlockIds: ["b3"], osm: { osmType: "planet" as never, osmId: 1 } },
+              {
+                sourceBlockIds: ["b3"],
+                osm: {
+                  osmType: "planet" as never,
+                  osmId: 1,
+                  placeId: "",
+                  displayName: "",
+                  className: "",
+                  featureType: "",
+                },
+              },
             ],
           }),
         ],
