@@ -6,6 +6,7 @@
 //! LRU connection/file pools and binary HTTP responses eliminates connection
 //! churn and base64/JSON serialization overhead on local tile and raster reads.
 
+use rusqlite::limits::Limit;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -29,6 +30,46 @@ const DEFAULT_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 const MAX_UNRANGED_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum byte length served by a single HTTP `Range` request (32 MiB).
 const MAX_RANGE_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Open a local read-only SQLite archive with untrusted-schema, size, and VDBE
+/// limits enabled so hostile views or expressions cannot trigger unbounded
+/// allocations or CPU exhaustion.
+pub(crate) fn open_hardened_readonly_sqlite(
+    path: &Path,
+    label: &str,
+    max_columns: i32,
+    max_length: i32,
+) -> Result<Connection, String> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| format!("Could not open {label}: {error}"))?;
+    // Scale SQL length with max_columns so app-generated SELECT lists for wide
+    // GeoPackage tables fit within the limit while keeping untrusted view SQL bounded.
+    let max_sql_length = max_columns.saturating_mul(256).clamp(64 * 1024, 1_048_576);
+    for (limit, value) in [
+        (Limit::SQLITE_LIMIT_LENGTH, max_length),
+        (Limit::SQLITE_LIMIT_SQL_LENGTH, max_sql_length),
+        (Limit::SQLITE_LIMIT_COLUMN, max_columns),
+        (Limit::SQLITE_LIMIT_EXPR_DEPTH, 64),
+        (Limit::SQLITE_LIMIT_COMPOUND_SELECT, 16),
+        (Limit::SQLITE_LIMIT_VDBE_OP, 250_000),
+        (Limit::SQLITE_LIMIT_ATTACHED, 0),
+        (Limit::SQLITE_LIMIT_TRIGGER_DEPTH, 0),
+        (Limit::SQLITE_LIMIT_WORKER_THREADS, 0),
+    ] {
+        connection
+            .set_limit(limit, value)
+            .map_err(|error| format!("Could not configure SQLite limits for {label}: {error}"))?;
+    }
+    connection
+        .execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA temp_store=FILE;",
+        )
+        .map_err(|error| format!("Could not harden SQLite connection for {label}: {error}"))?;
+    Ok(connection)
+}
 
 /// Platform file identity captured from an opened file or stat call so
 /// replacing a file at the same path with identical length and mtime still
@@ -253,8 +294,12 @@ impl MbtilesConnectionPool {
         // `rusqlite` opens by path rather than an existing file descriptor, and
         // `canonical` is already confined to user-authorized scope.
         let (_verified_file, verified_identity) = open_verified_regular_file(canonical)?;
-        let connection = Connection::open_with_flags(canonical, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|error| format!("Could not open MBTiles file: {error}"))?;
+        let connection = open_hardened_readonly_sqlite(
+            canonical,
+            "MBTiles file",
+            64,
+            MAX_UNRANGED_MEDIA_BYTES as i32,
+        )?;
         let handle = Arc::new(PooledMbtiles {
             connection: Mutex::new(connection),
         });
@@ -291,7 +336,7 @@ impl MbtilesConnectionPool {
     }
 
     pub(crate) fn read_tile(&self, path: &str, z: u32, x: u32, y: u32) -> Result<Vec<u8>, String> {
-        if z > crate::MAX_MBTILES_ZOOM {
+        if z > crate::mbtiles::MAX_MBTILES_ZOOM {
             return Err("Tile zoom level is too large".to_string());
         }
         let canonical = canonicalize_allowed_mbtiles(path)?;
@@ -305,7 +350,7 @@ impl MbtilesConnectionPool {
         x: u32,
         y: u32,
     ) -> Result<Vec<u8>, String> {
-        if z > crate::MAX_MBTILES_ZOOM {
+        if z > crate::mbtiles::MAX_MBTILES_ZOOM {
             return Err("Tile zoom level is too large".to_string());
         }
         let pooled = self.get_or_open_canonical(canonical)?;
@@ -321,7 +366,7 @@ impl MbtilesConnectionPool {
             let tx = connection
                 .transaction()
                 .map_err(|error| format!("Could not start MBTiles read transaction: {error}"))?;
-            let scheme = crate::read_metadata_value(&tx, "scheme")?
+            let scheme = crate::mbtiles::read_metadata_value(&tx, "scheme")?
                 .map(|value| value.to_ascii_lowercase())
                 .unwrap_or_else(|| "tms".to_string());
             let tile_row = if scheme == "xyz" {
@@ -346,7 +391,7 @@ impl MbtilesConnectionPool {
         };
 
         Ok(tile_data
-            .map(crate::decompress_tile_data)
+            .map(crate::mbtiles::decompress_tile_data)
             .transpose()?
             .unwrap_or_default())
     }
@@ -792,7 +837,9 @@ impl LocalMediaPools {
 }
 
 fn canonicalize_allowed_mbtiles(path: &str) -> Result<PathBuf, String> {
-    if !crate::is_safe_absolute_path(path) || !path.to_ascii_lowercase().ends_with(".mbtiles") {
+    if !crate::local_files::is_safe_absolute_path(path)
+        || !path.to_ascii_lowercase().ends_with(".mbtiles")
+    {
         return Err(format!(
             "Refusing to open \"{path}\": not an absolute local MBTiles file path"
         ));
@@ -800,7 +847,7 @@ fn canonicalize_allowed_mbtiles(path: &str) -> Result<PathBuf, String> {
     let canonical = fs::canonicalize(path)
         .map_err(|_| "The selected MBTiles file does not exist".to_string())?;
     let resolved = canonical.to_string_lossy();
-    if crate::is_unc_resolved_path(&resolved) {
+    if crate::local_files::is_unc_resolved_path(&resolved) {
         return Err(format!(
             "Refusing to open \"{path}\": resolves to a network path"
         ));
@@ -818,16 +865,58 @@ pub(crate) fn authorized_mbtiles_source(app: &AppHandle, path: &str) -> Result<P
     canonicalize_scoped_media_path(app, path, &[".mbtiles"])
 }
 
-fn canonicalize_scoped_media_path(
+fn is_ept_hierarchy_json(path: &str) -> bool {
+    let p = Path::new(path);
+    let Some(file_name) = p.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(stem) = file_name.strip_suffix(".json") else {
+        return false;
+    };
+    let parts: Vec<&str> = stem.split('-').collect();
+    if parts.len() != 4
+        || !parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let Some(parent) = p.parent() else {
+        return false;
+    };
+    parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|dir| dir.eq_ignore_ascii_case("ept-hierarchy"))
+}
+
+fn matches_allowed_media_path(path: &str, allowed_extensions: &[&str]) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let basename = Path::new(&lower)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    allowed_extensions.iter().any(|entry| {
+        if *entry == "ept.json" && is_ept_hierarchy_json(&lower) {
+            return true;
+        }
+        if entry.starts_with('.') {
+            lower.ends_with(entry)
+        } else {
+            basename == *entry
+        }
+    })
+}
+
+pub(crate) fn canonicalize_scoped_media_path(
     app: &AppHandle,
     path: &str,
     allowed_extensions: &[&str],
 ) -> Result<PathBuf, String> {
-    if !crate::is_safe_absolute_path(path) {
+    if !crate::local_files::is_safe_absolute_path(path) {
         return Err(format!("Refusing to stream \"{path}\": unsafe path"));
     }
-    let lower = path.to_ascii_lowercase();
-    if !allowed_extensions.iter().any(|ext| lower.ends_with(ext)) {
+    if !matches_allowed_media_path(path, allowed_extensions) {
         return Err(format!(
             "Refusing to stream \"{path}\": unsupported file extension"
         ));
@@ -835,12 +924,12 @@ fn canonicalize_scoped_media_path(
     let canonical = fs::canonicalize(path)
         .map_err(|error| format!("Could not resolve local media file: {error}"))?;
     let resolved = canonical.to_string_lossy().to_ascii_lowercase();
-    if crate::is_unc_resolved_path(&resolved) {
+    if crate::local_files::is_unc_resolved_path(&resolved) {
         return Err(format!(
             "Refusing to stream \"{path}\": resolves to a network path"
         ));
     }
-    if !allowed_extensions.iter().any(|ext| resolved.ends_with(ext)) || !canonical.is_file() {
+    if !matches_allowed_media_path(&resolved, allowed_extensions) || !canonical.is_file() {
         return Err(format!(
             "Refusing to stream \"{path}\": resolves to a disallowed file"
         ));
@@ -887,7 +976,9 @@ pub(crate) fn is_bundled_app_origin(origin: &str) -> bool {
 /// in `Access-Control-Allow-Origin` (including literal `"null"` when confirmed
 /// by a bundled `Referer`), `Ok(None)` when no `Origin` (or an empty `Origin`)
 /// was sent, or `Err` when a non-bundled remote origin attempted access.
-fn validated_request_origin(request: &Request<Vec<u8>>) -> Result<Option<String>, String> {
+pub(crate) fn validated_request_origin(
+    request: &Request<Vec<u8>>,
+) -> Result<Option<String>, String> {
     let mut null_origin = false;
     let mut empty_origin = false;
     if let Some(origin_val) = request
@@ -952,7 +1043,7 @@ fn validated_request_origin(request: &Request<Vec<u8>>) -> Result<Option<String>
     Ok(None)
 }
 
-fn query_param_path(url: &tauri::Url) -> Option<String> {
+pub(crate) fn query_param_path(url: &tauri::Url) -> Option<String> {
     url.query_pairs()
         .find(|(key, _)| key == "path")
         .map(|(_, value)| value.into_owned())
@@ -996,7 +1087,7 @@ fn sniff_tile_content_type(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn apply_cors_headers(
+pub(crate) fn apply_cors_headers(
     mut builder: tauri::http::response::Builder,
     allowed_origin: Option<&str>,
 ) -> tauri::http::response::Builder {
@@ -1008,7 +1099,7 @@ fn apply_cors_headers(
     builder
 }
 
-fn error_response(
+pub(crate) fn error_response(
     status: StatusCode,
     message: &str,
     allowed_origin: Option<&str>,
@@ -1023,7 +1114,7 @@ fn error_response(
     .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
-fn cors_preflight_response(allowed_origin: Option<&str>) -> Response<Vec<u8>> {
+pub(crate) fn cors_preflight_response(allowed_origin: Option<&str>) -> Response<Vec<u8>> {
     apply_cors_headers(
         Response::builder()
             .status(StatusCode::NO_CONTENT)
@@ -1504,6 +1595,40 @@ mod tests {
             "idle reaper should evict expired entry without additional requests"
         );
         drop(pool);
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn hardened_sqlite_connection_rejects_oversized_blob_view() {
+        let p = std::env::temp_dir().join(format!(
+            "geolibre-hardened-sqlite-{}.mbtiles",
+            std::process::id()
+        ));
+        {
+            let setup = Connection::open(&p).unwrap();
+            setup
+                .execute_batch(
+                    "CREATE VIEW tiles AS SELECT 0 AS zoom_level, 0 AS tile_column, 0 AS tile_row, zeroblob(1000000000) AS tile_data;",
+                )
+                .unwrap();
+        }
+        let conn =
+            open_hardened_readonly_sqlite(&p, "test", 64, MAX_UNRANGED_MEDIA_BYTES as i32).unwrap();
+        let err = conn
+            .query_row("SELECT tile_data FROM tiles LIMIT 1", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .expect_err("oversized zeroblob view must be rejected by SQLITE_LIMIT_LENGTH");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("big")
+                || err.to_string().to_ascii_lowercase().contains("too large")
+                || err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("string or blob"),
+            "unexpected error: {err}"
+        );
+        drop(conn);
         let _ = fs::remove_file(&p);
     }
 }

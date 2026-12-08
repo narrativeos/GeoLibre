@@ -38,6 +38,7 @@ function uiSetterCalls(layerId: string): Array<[string, () => void]> {
   const rerun: ProcessingRerunRequest = { kind: "vector", toolId: "buffer", parameters: {} };
   return [
     ["setProcessingOpen", () => store().setProcessingOpen(true)],
+    ["setOgcProcessesOpen", () => store().setOgcProcessesOpen(true)],
     ["setProcessingInitialTool", () => store().setProcessingInitialTool("slope")],
     ["setConversionOpen", () => store().setConversionOpen("vector-to-vector")],
     ["setVectorToolOpen", () => store().setVectorToolOpen("buffer")],
@@ -50,6 +51,7 @@ function uiSetterCalls(layerId: string): Array<[string, () => void]> {
     ["setGeocodeOpen", () => store().setGeocodeOpen(true)],
     ["setSqlWorkspaceOpen", () => store().setSqlWorkspaceOpen(true)],
     ["setLoadEditorFeaturesOpen", () => store().setLoadEditorFeaturesOpen(true, layerId)],
+    ["setPerFeatureExportOpen", () => store().setPerFeatureExportOpen(true, layerId)],
     ["setPythonConsoleOpen", () => store().setPythonConsoleOpen(true)],
     ["setNotebookOpen", () => store().setNotebookOpen(true)],
     ["setAssistantOpen", () => store().setAssistantOpen(true)],
@@ -109,6 +111,8 @@ describe("app store undo history after the slice split", () => {
     const snapshot = partializeHistory(store());
     assert.equal("ui" in snapshot, false);
     assert.deepEqual(Object.keys(snapshot).sort(), [
+      "appParameters",
+      "basemapLabelLanguage",
       "basemapOpacity",
       "basemapStyleUrl",
       "basemapVisible",

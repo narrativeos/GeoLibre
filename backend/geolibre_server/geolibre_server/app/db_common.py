@@ -9,7 +9,7 @@ import math
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from fastapi import HTTPException
 
@@ -138,8 +138,10 @@ def json_safe(value: Any) -> Any:
     Integers outside JavaScript's safe range become strings so clients do not
     round primary keys and then submit a key that cannot match the source row.
     """
-    if value is None or isinstance(value, (bool, float, str)):
+    if value is None or isinstance(value, (bool, str)):
         return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
     if isinstance(value, int):
         return value if -(2**53) < value < 2**53 else str(value)
     if isinstance(value, dict):
@@ -357,6 +359,8 @@ def check_optimistic_concurrency(
     existing_rows: dict[Any, tuple[Any, dict[str, Any]]],
     expected_row_hashes: Optional[dict[str, str]],
     target_keys: Iterable[Any],
+    *,
+    hash_fn: Callable[[Any, dict[str, Any]], str] = row_state_hash,
 ) -> None:
     """Raise HTTP 409 when any modified or deleted row changed concurrently since read."""
     if not expected_row_hashes:
@@ -372,7 +376,7 @@ def check_optimistic_concurrency(
             conflicts.append(key_str)
             continue
         current_geom, current_props = current
-        if row_state_hash(current_geom, current_props) != expected:
+        if hash_fn(current_geom, current_props) != expected:
             conflicts.append(key_str)
     if conflicts:
         sample = ", ".join(conflicts[:5])

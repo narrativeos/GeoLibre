@@ -12,7 +12,35 @@
     "content": {
       "pmtilesUnreadable": "not an archive layer this preview can read",
       "layer": "Layer “{{name}}” ({{kind}}): {{reason}}.",
-      "cogPreview": "Layer “{{name}}” ({{kind}}): shown as a downsampled preview image; Identify is not available for it."
+      "cogPreview": "Layer “{{name}}” ({{kind}}): shown as a downsampled preview image; Identify is not available for it.",
+      "arcgisAuthRequired": "requires ArcGIS authentication not supported in this preview",
+      "arcgisPortalUnsupported": "ArcGIS portal items are not supported in this preview",
+      "arcgisRawTilesUnsupported": "raw tiled ArcGIS imagery caches require the ArcGIS renderer",
+      "arcgisFeatureLayerIdRequired": "ArcGIS FeatureServer URL must point to a specific layer (for example, /FeatureServer/0)",
+      "arcgisUnsupportedService": "this ArcGIS service type is not supported in this preview",
+      "arcgisInvalidStyle": "ArcGIS vector tile style contains unsupported or non-public sources",
+      "remoteGeoJsonCredentials": "remote GeoJSON URLs with embedded credentials or tokens are not supported in this preview",
+      "desktopLocalSource": "requires a desktop-local source",
+      "missingTileSourceUrl": "missing a tile source URL",
+      "graticuleFallback": "Active graticule ({{gridType}}) is shown as a geographic lat/lon grid in this preview.",
+      "graticuleLabelsUnavailable": "Graticule labels are hidden because the active map style provides no text glyphs.",
+      "graticuleSpacingCoarsened": "Graticule spacing was widened from {{requested}}° to {{effective}}° to stay within the preview line limit.",
+      "unrenderedPlugins": "Some active plugins are not loaded in this preview: {{plugins}}.",
+      "unrenderedControls": "Some configured map controls are not shown in this preview: {{controls}}."
+    },
+    "remoteGeoJson": {
+      "noPublicUrl": "The GeoJSON layer has no public HTTP(S) URL.",
+      "invalidJson": "The remote GeoJSON response is not a valid GeoJSON FeatureCollection, Feature, or Geometry.",
+      "tooManyFeatures": "The remote GeoJSON layer has more than {{limit}} features; open the project in GeoLibre to view it.",
+      "elevationUnsupported": "The remote GeoJSON layer uses 3D elevation coordinates that require the deck.gl renderer."
+    },
+    "arcgis": {
+      "noPublicUrl": "The ArcGIS layer has no public HTTP(S) service URL.",
+      "serviceError": "The ArcGIS service returned an error: {{message}}.",
+      "authError": "The ArcGIS service requires authentication, which is not supported in this preview.",
+      "invalidMetadata": "The ArcGIS service metadata is invalid or unreadable.",
+      "invalidStyle": "The ArcGIS vector tile style could not be rendered in this preview.",
+      "truncatedFeatures": "Layer “{{name}}”: showing the first {{count}} features from the ArcGIS FeatureServer."
     },
     "cog": {
       "byteRangesOnly": "The COG preview only reads byte ranges.",
@@ -49,6 +77,8 @@
       "previewLabel": "GeoLibre map preview",
       "title": "Allow map connections?",
       "description": "Review the external servers this map needs before connecting.",
+      "reviewTitle": "Review blocked connections?",
+      "reviewDescription": "These external servers were blocked earlier in this preview. Allow them to reload missing map data.",
       "servers_one": "{{count}} server",
       "servers_other": "{{count}} servers",
       "privacy": "Requests come from your GeoLibre Python server. These servers see that machine’s IP address, which may differ from your browser’s.",
@@ -56,10 +86,176 @@
       "allowed": "Allowed",
       "blocked": "Blocked",
       "allowAll": "Allow all",
+      "allowBlocked": "Allow blocked",
       "blockAll": "Block all",
+      "keepBlocked": "Keep blocked",
       "invalidByteRange": "The preview byte range is invalid.",
       "unexpectedByteRange": "The server returned a different byte range. Update the GeoLibre MCP server to preview PMTiles or COG layers.",
-      "excessRangeBytes": "The server returned more bytes than the preview requested."
+      "excessRangeBytes": "The server returned more bytes than the preview requested.",
+      "invalidJsonResource": "The server resource is not valid JSON. Check the public resource URL."
+    },
+    "toolbar": {
+      "landmark": "Map inspection tools",
+      "mapLandmark": "Interactive map",
+      "previewLandmark": "GeoLibre map preview",
+      "layers": "Layers",
+      "layersCount": "Layers ({{count}})",
+      "legend": "Legend",
+      "bookmarks": "Bookmarks",
+      "bookmarksCount": "Bookmarks ({{count}})",
+      "resetView": "Reset view",
+      "saveView": "Save view",
+      "saveLayers": "Save layers",
+      "saveChanges": "Save changes",
+      "saving": "Saving…",
+      "notices": "Notes",
+      "connections": "Connections"
+    },
+    "bookmarks": {
+      "title": "Bookmarks",
+      "close": "Close bookmarks",
+      "empty": "This project has no saved bookmarks.",
+      "jumpTo": "Jump to bookmark {{name}}",
+      "untitled": "Untitled bookmark",
+      "zoomLabel": "z{{zoom}}",
+      "announcedJumped": "Moved map view to bookmark “{{name}}”."
+    },
+    "controls": {
+      "coordinatesRegion": "Pointer coordinates",
+      "coordinatesFormat": "{{lng}}, {{lat}}"
+    },
+    "layers": {
+      "title": "Layers",
+      "readOnlyHint": "Read-only preview",
+      "explicitSaveHint": "Preview only until saved",
+      "close": "Close layers panel",
+      "empty": "This project has no layers.",
+      "toggleVisibility": "Toggle visibility for {{name}}",
+      "zoomToLayer": "Zoom to {{name}}",
+      "noBounds": "Extent unavailable for {{name}}",
+      "unsupported": "Not rendered",
+      "unsupportedReason": "Not rendered: {{reason}}",
+      "saveVisibility": "Save visibility",
+      "editStyle": "Edit style for {{name}}",
+      "unsavedStyleBadge": "Edited",
+      "styleTitle": "Style",
+      "opacity": "Opacity",
+      "fillColor": "Fill color",
+      "fillOpacity": "Fill opacity",
+      "strokeColor": "Stroke color",
+      "strokeWidth": "Stroke width",
+      "strokeOpacity": "Stroke opacity",
+      "circleRadius": "Point radius",
+      "applyStyle": "Apply style",
+      "applyingStyle": "Applying…",
+      "resetStyle": "Reset",
+      "announcedShown": "Layer “{{name}}” shown.",
+      "announcedHidden": "Layer “{{name}}” hidden.",
+      "announcedZoomed": "Zoomed to layer “{{name}}”.",
+      "announcedResetView": "Map view reset to saved camera.",
+      "announcedStyleApplied": "Saved style changes for layer “{{name}}”.",
+      "announcedStyleReset": "Reset local style changes for layer “{{name}}”.",
+      "types": {
+        "geojson": "GeoJSON",
+        "raster": "Raster",
+        "xyz": "XYZ tiles",
+        "wms": "WMS",
+        "wmts": "WMTS",
+        "vector-tiles": "Vector tiles",
+        "image": "Image",
+        "pmtiles": "PMTiles",
+        "cog": "COG",
+        "mbtiles": "MBTiles",
+        "video": "Video",
+        "lidar": "LiDAR",
+        "3d-tiles": "3D Tiles",
+        "zarr": "Zarr",
+        "arcgis": "ArcGIS",
+        "gaussian-splat": "Gaussian splat",
+        "vector-file": "Vector file",
+        "duckdb-query": "DuckDB",
+        "deckgl-viz": "deck.gl",
+        "other": "Layer"
+      }
+    },
+    "legend": {
+      "title": "Legend",
+      "close": "Close legend panel",
+      "collapse": "Collapse legend",
+      "expand": "Expand legend",
+      "empty": "No legend entries for visible layers.",
+      "low": "Low",
+      "high": "High",
+      "other": "Other",
+      "colorbarAria": "Colorbar {{label}}, from {{min}} to {{max}}",
+      "colorbarDefaultLabel": "Continuous scale"
+    },
+    "feature": {
+      "regionLabel": "Feature properties",
+      "close": "Close feature popup",
+      "pager": "{{current}} of {{total}}",
+      "previous": "Previous feature",
+      "next": "Next feature",
+      "noAttributes": "No attributes",
+      "emptyValue": "null",
+      "emptyString": "(empty)",
+      "trueValue": "true",
+      "falseValue": "false",
+      "coordinates": "Coordinates",
+      "fieldColumn": "Field",
+      "valueColumn": "Value",
+      "idLabel": "ID",
+      "shareWithAi": "Share with AI",
+      "sharedWithAi": "Shared",
+      "askAi": "Ask AI",
+      "askAiPrompt": "Tell me about the selected feature “{{title}}” in layer “{{layer}}”.",
+      "shareUnsupported": "This host does not accept context updates from map previews.",
+      "hostRejectedMessage": "The host rejected the message.",
+      "shareFailed": "Could not share feature context: {{message}}",
+      "announcedShared": "Shared feature “{{title}}” from {{layer}} with the AI.",
+      "announcedAsked": "Sent feature “{{title}}” from {{layer}} to the AI.",
+      "announced": "Showing feature {{current}} of {{total}} from {{layer}}: {{title}}."
+    },
+    "status": {
+      "regionLabel": "Preview status and notices",
+      "loadingProject": "Loading project…",
+      "loadingResources": "Loading map resources…",
+      "blockedSummary_one": "External connections blocked ({{count}} server).",
+      "blockedSummary_other": "External connections blocked ({{count}} servers).",
+      "reviewConnections": "Review connections",
+      "retry": "Retry",
+      "retrying": "Retrying failed map resources…",
+      "failuresSummary_one": "{{count}} loading failure",
+      "failuresSummary_other": "{{count}} loading failures",
+      "failureCount_one": "{{count}} failure",
+      "failureCount_other": "{{count}} failures",
+      "notesSummary_one": "{{count}} preview note",
+      "notesSummary_other": "{{count}} preview notes",
+      "showDetails": "Show details",
+      "hideDetails": "Hide details",
+      "dismiss": "Dismiss notices",
+      "dismissNotice": "Dismiss",
+      "reloadProject": "Reload project",
+      "staleProjectSummary": "Project changed on disk. Reload before saving.",
+      "savedCamera": "Saved map view to project.",
+      "savedVisibility": "Saved layer visibility to project.",
+      "savedCameraAndVisibility": "Saved map view and layer visibility to project.",
+      "savedStyle": "Saved style changes for “{{name}}”.",
+      "saveFailed": "Could not save changes: {{message}}",
+      "writeRequestFailed": "Write request failed.",
+      "unexpectedSaveResponse": "The server returned an unexpected save response.",
+      "announcedAllowed": "Blocked connections allowed. Reloading map resources.",
+      "announcedKeptBlocked": "External connections remain blocked."
+    },
+    "errors": {
+      "getMapPreviewFailed": "get_map_preview failed",
+      "invalidPreviewSession": "The server returned an invalid preview session. Reopen the preview or update the GeoLibre MCP server.",
+      "loadPreviewFailed": "Could not load the preview: {{message}}",
+      "showMapFailed": "show_map failed",
+      "invalidProjectSummary": "The tool returned an invalid project summary.",
+      "missingProjectPath": "The tool result carried no project path.",
+      "noServerTools": "This host does not let previews call server tools, so the map data cannot be loaded. Reopen this view in a host with server-tool support.",
+      "hostConnectFailed": "Could not connect to the preview host: {{message}}"
     }
   },
   "projectHistory": {
@@ -337,7 +533,7 @@
     "partialData": "Some samples had no terrain data",
     "heading": "Heading",
     "finalHeading": "Final heading",
-    "bodyNote": "Measured on: {{body}} (spherical approximation)"
+    "bodyNote": "Measured on: {{body}}"
   },
   "statusBar": {
     "coords": "Coords",
@@ -362,6 +558,83 @@
     "autosavePaused": "Autosave paused",
     "autosaveUnavailable": "Autosave off",
     "autosaveUnavailableDetail": "Autosave is off: this browser is blocking local storage (IndexedDB), as some private windows do, so no project history or crash recovery is kept. Save the project to disk to keep your work."
+  },
+  "editOutbox": {
+    "status_one": "{{count}} edit to sync",
+    "status_other": "{{count}} edits to sync",
+    "statusReview_one": "{{count}} edit needs review",
+    "statusReview_other": "{{count}} edits need review",
+    "statusOffline": "Offline",
+    "statusUnreadable": "Queued edits unreadable",
+    "title": "Pending edits",
+    "description": "Edits saved to remote sources wait here until they reach the source. They survive reloads and restarts, and sync automatically when the connection returns.",
+    "notDurable": "This browser is not keeping data between sessions, so queued edits are lost if you close or reload the page.",
+    "storageUnreadable": "Edits queued in an earlier session could not be read from this device's storage ({{error}}). They are still stored, but cannot be synced until storage is readable again; new edits are kept for this session only.",
+    "errors": {
+      "postgisNoConnection": "No PostgreSQL connection is available for this table. Reconnect in Add data > PostgreSQL, then sync again.",
+      "arcgisLayerClosed": "Open the project that holds this ArcGIS layer to sync its queued edits. They sync on their own once it is open.",
+      "arcgisTargetMismatch": "This layer now points at a different ArcGIS service than the queued edits, so they were not sent. Discard them, or point the layer back at the original service.",
+      "geolensNotConnected": "Connect to this GeoLens server with an API key in the GeoLens panel to sync its queued edits.",
+      "geopackageUnreachable": "The GeoPackage cannot be reached (is its drive or network share connected?). The edits sync once it is back.",
+      "geopackageNoRowIds": "The GeoPackage's row ids could not be read, so its edits cannot be matched to rows safely.",
+      "geopackageEmpty": "Saving would leave the GeoPackage layer with no features, which is not allowed."
+    },
+    "offlineNotice": "You are offline. Queued edits sync automatically when the connection returns.",
+    "empty": "No edits are waiting to sync.",
+    "counts": "{{inserted}} new, {{updated}} changed, {{deleted}} deleted",
+    "backend": {
+      "postgis": "PostGIS",
+      "arcgis": "ArcGIS",
+      "geolens": "GeoLens",
+      "geopackage": "GeoPackage"
+    },
+    "entryStatus": {
+      "pending": "Waiting to sync",
+      "syncing": "Syncing…",
+      "conflict": "Needs review",
+      "error": "Failed"
+    },
+    "nextRetry": "next retry at {{time}}",
+    "lastError": "Last error: {{error}}",
+    "syncNow": "Sync now",
+    "review_one": "Review {{count}} conflict",
+    "review_other": "Review {{count}} conflicts",
+    "discard": "Discard",
+    "discardConfirm": "Discard these queued edits? The source keeps its current data.",
+    "conflictsTitle": "Review conflicts: {{target}}",
+    "conflictsDescription": "These features also changed on the source after you loaded them. Choose which version to keep for each one. Features you decide later stay queued.",
+    "conflictReason": {
+      "remoteChanged": "Changed on the source",
+      "remoteDeleted": "Deleted on the source"
+    },
+    "feature": "Feature {{key}}",
+    "mineDeleted": "You deleted this feature.",
+    "theirsDeleted": "The source no longer has this feature. Keeping yours adds it again.",
+    "attribute": "Attribute",
+    "mine": "Mine",
+    "theirs": "Source",
+    "geometryDiffers": "The shape or position differs.",
+    "keepMine": "Keep mine",
+    "keepMineDelete": "Delete it anyway",
+    "keepTheirs": "Keep source",
+    "skip": "Decide later",
+    "allMine": "Keep all mine",
+    "allTheirs": "Keep all from source",
+    "apply_one": "Apply {{count}} choice and sync",
+    "apply_other": "Apply {{count}} choices and sync",
+    "back": "Back",
+    "save": {
+      "synced": "Synced to {{target}}: {{inserted}} inserted, {{updated}} updated, {{deleted}} deleted.",
+      "conflicts_one": "{{count}} feature also changed on the source; review it under Pending edits in the status bar.",
+      "conflicts_other": "{{count}} features also changed on the source; review them under Pending edits in the status bar.",
+      "queued_one": "{{target}} cannot be reached, so {{count}} edit is queued and syncs automatically when it is back. {{error}}",
+      "queued_other": "{{target}} cannot be reached, so {{count}} edits are queued and sync automatically when it is back. {{error}}",
+      "failed": "Could not sync to {{target}}. The edits stay queued under Pending edits in the status bar. {{error}}",
+      "busy": "A sync to {{target}} is already running. Try again when it finishes.",
+      "noChanges": "No changes to save to {{target}}.",
+      "layerGone": "The layer is no longer in the project, so nothing was saved.",
+      "reloaded": "The layer was reloaded from the table, because the last sync could not refresh it. Check it and save again."
+    }
   },
   "fileNamePrompt": {
     "title": "Save file as",
@@ -425,6 +698,10 @@
     "description": "Choose an OpenFreeMap or Protomaps background, a blank background, or a MapLibre style URL.",
     "descriptionNoProtomaps": "Choose an OpenFreeMap background, a blank background, or a MapLibre style URL.",
     "applyCustom": "Apply",
+    "labelLanguage": "Label language",
+    "labelLanguageAuto": "Interface language",
+    "labelLanguageStyle": "As in the basemap style",
+    "labelLanguageHint": "Place names on vector basemaps. Places without a name in this language keep the basemap's own label.",
     "invalidUrl": "Enter a valid HTTP or HTTPS style URL.",
     "sectionMoon": "The Moon",
     "sectionMars": "Mars",
@@ -532,6 +809,10 @@
         "label": "Add LandXML layer",
         "description": "Import LandXML TIN surfaces, horizontal alignments, vertical profile metadata, and survey points with source CRS reprojection."
       },
+      "cityjson": {
+        "label": "Add CityGML or CityJSON layer",
+        "description": "Import a CityGML 1.0–3.0 or CityJSON 1.1/2.0 city model as 3D surfaces or extruded footprints."
+      },
       "indoorgml": {
         "label": "Add IndoorGML layer",
         "description": "Import an OGC IndoorGML building: rooms extruded to their real heights and the navigation network, linked to the floor picker."
@@ -606,7 +887,11 @@
       },
       "wcs": {
         "label": "WCS layer",
-        "description": "Load a numerical GeoTIFF subset from a WCS 1.0.0 service."
+        "description": "Load a numerical GeoTIFF subset from a WCS 1.0.0 / 2.0.1 service."
+      },
+      "ogcCoverages": {
+        "label": "Add OGC API - Coverages",
+        "description": "Discover coverage collections and import a GeoTIFF or CoverageJSON numerical subset."
       }
     },
     "shared": {
@@ -951,6 +1236,89 @@
       "crsHelp": "Leave blank only when the coordinates are already WGS84 longitude and latitude. LandXML coordinates are read as northing, easting, and elevation.",
       "detectedCoordinateSystem": "LandXML coordinate system: {{value}}"
     },
+    "cityjson": {
+      "defaultName": "City model",
+      "url": "City model URL",
+      "file": "CityGML or CityJSON file",
+      "urlPlaceholder": "https://example.com/model.city.json",
+      "summary_one": "{{count}} city object.",
+      "summary_other": "{{count}} city objects.",
+      "reading": "Reading the model…",
+      "progress": "Building the model: {{done}} of {{total}} objects.",
+      "stop": "Stop",
+      "display": "Display as",
+      "displaySurfaces": "3D surfaces",
+      "displayFootprints": "Extruded footprints",
+      "lod": "Level of detail",
+      "lodHighest": "Highest of each object",
+      "lodValue": "LoD {{lod}}",
+      "materials": "Use the file's material colors",
+      "textures": "Draw the file's textures",
+      "lodHelp": "An object without this level is drawn with the closest one below it, or its lowest.",
+      "crs": "Source CRS",
+      "crsHelp": "Leave blank to use the coordinate system the file names. Enter an EPSG code when it names none or the wrong one.",
+      "layer": {
+        "lines": "{{name}} (lines)",
+        "points": "{{name}} (points)",
+        "terrain": "{{name}} terrain",
+        "water": "{{name}} water",
+        "vegetation": "{{name}} vegetation",
+        "transport": "{{name}} transport",
+        "bridge": "{{name}} bridges",
+        "tunnel": "{{name}} tunnels",
+        "furniture": "{{name}} city furniture",
+        "installation": "{{name}} building installations",
+        "opening": "{{name}} doors and windows",
+        "ground": "{{name}} ground",
+        "wall": "{{name}} walls",
+        "roof": "{{name}} roofs",
+        "other": "{{name}} other surfaces",
+        "volumes": "{{name}} volumes",
+        "flat": "{{name}} surfaces"
+      },
+      "warning": {
+        "title": "Notes on {{name}}",
+        "titleMany_one": "Notes on {{count}} city model",
+        "titleMany_other": "Notes on {{count}} city models",
+        "instances_one": "{{count}} geometry instance could not be placed.",
+        "instances_other": "{{count}} geometry instances could not be placed.",
+        "invalidGeometries_one": "{{count}} geometry could not be read.",
+        "invalidGeometries_other": "{{count}} geometries could not be read.",
+        "hulls_one": "{{count}} footprint is only the outline of its points.",
+        "hulls_other": "{{count}} footprints are only the outline of their points.",
+        "textures": "Textures need their images: add a .zip holding the model and its image folder.",
+        "missingTextures_one": "{{count}} texture image is missing from the ZIP or in an unsupported format.",
+        "missingTextures_other": "{{count}} texture images are missing from the ZIP or in an unsupported format.",
+        "omittedTextures_one": "{{count}} texture image was left out: the model has too many or too large images.",
+        "omittedTextures_other": "{{count}} texture images were left out: the model has too many or too large images.",
+        "invalidObjects_one": "{{count}} city object could not be read.",
+        "invalidObjects_other": "{{count}} city objects could not be read.",
+        "terrain_one": "{{count}} terrain object is only drawn as 3D surfaces.",
+        "terrain_other": "{{count}} terrain objects are only drawn as 3D surfaces.",
+        "partials_one": "{{count}} footprint is incomplete.",
+        "partials_other": "{{count}} footprints are incomplete.",
+        "assumedCrs": "The file names no coordinate system, so longitude and latitude were assumed."
+      },
+      "error": {
+        "invalidJson": "The file is not valid JSON.",
+        "notCityJson": "The file is not a CityJSON document.",
+        "version": "Only CityJSON 1.1 and 2.0 are supported.",
+        "transform": "This CityJSON file has no valid transform.",
+        "fileMissing": "City model file data is missing.",
+        "read": "Could not read this city model file.",
+        "chooseFile": "Choose a CityGML or CityJSON file.",
+        "url": "Enter a CityGML or CityJSON URL.",
+        "tooLarge": "This city model file is larger than 200 MB.",
+        "missingCrs": "This file names no coordinate system and its coordinates are not longitude/latitude. Enter its CRS.",
+        "unknownCrs": "Unsupported coordinate system: {{crs}}",
+        "nothingToDraw": "This file has no geometry to draw.",
+        "xml": "The file is not well-formed XML.",
+        "notCityGml": "The file is not a CityGML model.",
+        "gmlVersion": "Only CityGML 1.0, 2.0 and 3.0 are supported.",
+        "zip": "The ZIP archive can't be read.",
+        "zipNoModel": "The ZIP archive holds no CityGML or CityJSON model."
+      }
+    },
     "indoorgml": {
       "defaultName": "IndoorGML",
       "url": "IndoorGML URL",
@@ -1020,7 +1388,7 @@
       "crsPresetLabel": "Common coordinate systems…",
       "crsHelp": "Leave blank if the drawing is already in longitude/latitude (WGS84). Otherwise enter the EPSG code of the drawing's coordinate system to reproject it.",
       "elevation3d": "Render Z values in 3D",
-      "elevation3dHelp": "Draws contours, 3D polylines, and surveyed points at their coordinate Z values instead of flat on the map. Ignored when the drawing carries no elevations. Identify and feature highlighting are unavailable in 3D; the Style panel switches back to 2D at any time.",
+      "elevation3dHelp": "Draws contours, 3D polylines, and surveyed points at their coordinate Z values instead of flat on the map. Ignored when the drawing carries no elevations. Identify and feature highlighting work in 3D with the MapLibre renderer; the Style panel switches back to 2D at any time.",
       "readError": "Could not read this CAD file.",
       "errorNoLayers": "No layers were found in this CAD file.",
       "errorChooseFile": "Choose a CAD (DXF/DWG) file first.",
@@ -1232,7 +1600,14 @@
       "geometryColumn": "Geometry column",
       "tableReadOnly": "{{table}} (read-only: no primary key)",
       "errorSelectTable": "Select a table to load.",
-      "errorRuntimeMissing": "The processing server does not have the PostGIS runtime (psycopg) installed. Install the geolibre-server 'postgis' extra to load editable layers."
+      "errorRuntimeMissing": "The processing server does not have the PostGIS runtime (psycopg) installed. Install the geolibre-server 'postgis' extra to load editable layers.",
+      "savedView": "Saved view (server-enforced)",
+      "savedViewNone": "None (full table)",
+      "savedViewRequiredUnavailable": "This table requires a server-configured saved view, but none is configured for it.",
+      "savedViewEnforcedHint": "This filter is stored and enforced on the server for reads and writes using this view.",
+      "savedViewDiscoveryPending": "Checking server-configured saved views for the selected table…",
+      "savedViewDiscoveryError": "Could not load server-configured saved views for this table.",
+      "savedViewRetry": "Retry saved view lookup"
     },
     "iceberg": {
       "defaultName": "Iceberg layer",
@@ -1598,13 +1973,28 @@
       "errors": {
         "url": "Enter an HTTP or HTTPS WCS service URL.",
         "xml": "The service returned invalid XML.",
-        "version": "This source requires WCS 1.0.0. The service returned an unsupported response.",
+        "version": "This source requires WCS 1.0.0 / 2.0.1. The service returned an unsupported response.",
         "empty": "No matching coverages are available.",
         "format": "The coverage does not advertise GeoTIFF output.",
         "bounds": "Enter a valid box: west/east within -180 to 180, south/north within -90 to 90, with west < east and south < north.",
         "size": "Choose dimensions from 1 to 4096 pixels. Downloads are limited to 128 MB.",
         "metadata": "The service returned more metadata than GeoLibre can load. Metadata responses are limited to 32 MB.",
-        "response": "The service did not return a valid GeoTIFF."
+        "response": "The service did not return a valid GeoTIFF.",
+        "grid": "This coverage needs a supported two-dimensional rectified grid and WCS scaling support.",
+        "crs": "This request CRS is unavailable. Without the WCS CRS extension, only a native EPSG:4326 or EPSG:3857 CRS is supported."
+      }
+    },
+    "ogcCoverages": {
+      "subset": "Additional axis subsets (optional)",
+      "parameter": "CoverageJSON fields (optional)",
+      "hint": "Enter a CRS84 bounding box. Leave fields blank to import every numeric CoverageJSON range, or enter comma-separated names. Extra axes must be sliced to one value. Downloads are limited to 128 MiB and 8 million samples. Layers are snapshots; export their GeoTIFF to keep the bytes.",
+      "errors": {
+        "response": "The service did not return a supported coverage document or GeoTIFF.",
+        "grid": "Select a numeric, regular two-dimensional grid in CRS84, EPSG:4326 or EPSG:3857. Slice other axes to one value.",
+        "empty": "No GeoTIFF or CoverageJSON coverage collections were advertised.",
+        "size": "The coverage exceeds the 128 MiB download limit or 8 million decoded samples.",
+        "metadata": "The service catalog is too large to retrieve safely.",
+        "bbox": "Enter valid west, south, east and north coordinates in CRS84. Split areas crossing the antimeridian into separate requests."
       }
     }
   },
@@ -1888,7 +2278,7 @@
     "headingValue": "{{value}}°",
     "source": "Position source",
     "sourceDevice": "This device",
-    "sourceNmea": "NMEA receiver (serial or Bluetooth)",
+    "sourceNmea": "NMEA receiver (serial, Bluetooth, or TCP)",
     "nmeaBaudRate": "Baud rate",
     "nmeaConnectSerial": "Connect serial",
     "nmeaConnectBluetooth": "Connect Bluetooth",
@@ -1909,14 +2299,35 @@
     "nmeaLoadingDevices": "Loading paired devices…",
     "nmeaNoPairedDevices": "No paired devices",
     "nmeaDeviceBleOnly": "{{name}} (Bluetooth LE, not supported)",
+    "nmeaDeviceBle": "{{name}} (Bluetooth LE)",
     "nmeaRefreshDevices": "Refresh paired devices",
     "nmeaConnectReceiver": "Connect receiver",
-    "nmeaAndroidBluetoothHint": "Pair your GPS receiver in Android's Bluetooth settings first, then pick it here. GeoLibre reads its NMEA stream over classic Bluetooth (Serial Port Profile), including the RTK fix status the receiver reports.",
-    "nmeaBluetoothOff": "Bluetooth is turned off. Turn it on in Android's settings and try again.",
-    "nmeaBluetoothPermissionDenied": "GeoLibre needs the Nearby devices permission to connect to a Bluetooth receiver. Allow it in Android's app settings and try again.",
+    "nmeaAndroidBluetoothHint": "Pick a receiver paired in Android's Bluetooth settings (classic SPP or paired BLE), or scan for nearby Bluetooth LE receivers (Nordic UART, u-blox SPS, HM-10). Receivers with a writable channel support NTRIP RTK corrections.",
+    "nmeaBleTitle": "Bluetooth LE receiver",
+    "nmeaBleScan": "Scan for BLE receivers",
+    "nmeaBleScanning": "Scanning for BLE receivers…",
+    "nmeaBleNoDevices": "No BLE NMEA receivers found nearby. Make sure the receiver is on and advertising.",
+    "nmeaBleConnect": "Connect",
+    "nmeaBleRssi": "{{rssi}} dBm",
+    "nmeaBleHint": "Scans for nearby Bluetooth Low Energy receivers exposing Nordic UART, u-blox SPS, or HM-10 serial services.",
+    "nmeaBluetoothOff": "Bluetooth is turned off. Turn it on in your system settings and try again.",
+    "nmeaBluetoothPermissionDenied": "GeoLibre needs Bluetooth permission to scan for and connect to a receiver. Allow it in your system settings and try again.",
     "nmeaBluetoothConnectFailed": "Could not connect to the receiver. Make sure it is switched on, in range, and not connected to another app.",
-    "nmeaBluetoothBusy": "The previous connection attempt is still running. Wait a few seconds and try again.",
+    "nmeaBluetoothBusy": "The previous Bluetooth operation is still running. Wait a few seconds and try again.",
     "nmeaBluetoothNotPaired": "That receiver is no longer paired. Pair it again in Android's Bluetooth settings, then refresh the list.",
+    "nmeaBluetoothNotFound": "That Bluetooth LE receiver is no longer available. Scan again and pick it from the list.",
+    "nmeaTcpTitle": "TCP (network)",
+    "nmeaTcpHost": "Host",
+    "nmeaTcpPort": "Port",
+    "nmeaTcpGpsd": "gpsd protocol (?WATCH)",
+    "nmeaTcpConnect": "Connect TCP",
+    "nmeaTcpHint": "Connect to a local receiver relay app (127.0.0.1), gpsd (port 2947), RTKLIB str2str/RTKNAVI, or a network GNSS receiver.",
+    "nmeaTcpUnsupported": "TCP (network) receivers are only available in the GeoLibre desktop and mobile apps, because browsers cannot open raw TCP sockets.",
+    "nmeaTcpTimeout": "Timed out connecting to or reading from the TCP server. Check that the host and port are reachable and streaming NMEA.",
+    "tcpNeedsHost": "Enter the TCP host or IP address.",
+    "tcpBadPort": "Enter a port between 1 and 65535.",
+    "tcpBadHost": "Check the host: write an IPv6 address in brackets, such as [::1], and a port as a number.",
+    "tcpBadCharacters": "The TCP host cannot contain spaces or control characters.",
     "ntripTitle": "RTK corrections (NTRIP)",
     "ntripHost": "Caster host",
     "ntripPort": "Port",
@@ -2173,13 +2584,18 @@
     "readinessPluginLabel": "Plugin",
     "readinessReasonCredentialStripped": "Uses a credential that is removed when sharing.",
     "readinessReasonAuthRequired": "The service refused a request without credentials.",
+    "readinessReasonBrokerCapReached": "This brokered credential has reached its monthly request cap.",
+    "readinessReasonBrokerUnavailable": "This brokered credential is expired, revoked, or not allowed from this origin.",
     "readinessReasonCors": "A browser cannot fetch this host: it sends no cross-origin headers, or it is unreachable.",
     "readinessReasonNotFound": "The service answered not found, so the link may have expired or moved.",
     "readinessReasonLocalFile": "Points at a file on your machine.",
     "readinessReasonPrivateHost": "Points at a private or local network address.",
     "readinessReasonNoSource": "Has no source a recipient could open.",
     "readinessReasonUnchecked": "Could not be checked.",
-    "readinessAdviceCredential": "Make the service public, or tell recipients to supply their own credential.",
+    "readinessAdviceCredential": "Register the key in the Credential Broker so recipients can load the layer without seeing your secret, make the service public, or ask recipients to supply their own credential.",
+    "readinessAdviceBrokerCapReached": "Register a credential with a higher monthly cap in Settings > Environment, update the cap on the share server, or wait for next month's reset.",
+    "readinessAdviceBrokerUnavailable": "Register a replacement broker credential in Settings > Environment, or update the allowed origins on the share server.",
+    "readinessManageBroker": "Configure credential broker",
     "readinessAdviceCors": "It still loads in the desktop app, but not in the browser viewer.",
     "readinessAdviceNotFound": "Update or replace this layer's source before sharing.",
     "readinessAdviceLocal": "Convert it to a hosted source, or expect recipients to see an empty layer."
@@ -2586,6 +3002,37 @@
     "dataUrl3dTilesStyleUnsupported": "A style cannot be applied to a 3D Tiles tileset.",
     "boundsRestricted": "Bounds locked",
     "boundsRestrictedTooltip": "Map bounds are restricted. You can change this in Settings.",
+    "offscreenArrows": {
+      "regionLabel": "Off-screen feature arrows",
+      "countBadge": "{{count}}",
+      "selectedAria_one": "Jump to {{count}} selected off-screen feature to the {{direction}}",
+      "selectedAria_other": "Jump to {{count}} selected off-screen features to the {{direction}}",
+      "relatedAria_one": "Jump to {{count}} related off-screen feature to the {{direction}}",
+      "relatedAria_other": "Jump to {{count}} related off-screen features to the {{direction}}",
+      "mixedAria_one": "Jump to {{count}} off-screen feature ({{selected, number}} selected, {{related, number}} related) to the {{direction}}",
+      "mixedAria_other": "Jump to {{count}} off-screen features ({{selected, number}} selected, {{related, number}} related) to the {{direction}}",
+      "direction": {
+        "n": "north",
+        "ne": "northeast",
+        "e": "east",
+        "se": "southeast",
+        "s": "south",
+        "sw": "southwest",
+        "w": "west",
+        "nw": "northwest"
+      }
+    },
+    "compare": {
+      "comparedWith": "Compared with {{title}}",
+      "comparedWithPinned": "Compared with the pinned feature",
+      "pinnedValue": "pinned: {{value}}",
+      "noValue": "(none)",
+      "identical": "Same as the pinned feature in every field",
+      "moreDifferences_one": "{{count}} more difference",
+      "moreDifferences_other": "{{count}} more differences",
+      "sameFields_one": "{{count}} field the same",
+      "sameFields_other": "{{count}} fields the same"
+    },
     "identifyAll": {
       "title": "Identified results ({{count}})",
       "resultCount_one": "{{count}} result",
@@ -2911,6 +3358,9 @@
     "viewshedLayerName": "Viewshed ({{radius}})",
     "viewshedToolName": "Viewshed",
     "viewshedNoResult": "No visible area could be computed here.",
+    "viewshedCurvature": "Viewshed: Earth curvature and refraction",
+    "viewshedCurvatureOn": "On. Tap to turn off.",
+    "viewshedCurvatureOff": "Off. Tap to turn on.",
     "lineOfSightHere": "Line of sight from here",
     "cogoHere": "Start a COGO traverse here"
   },
@@ -2973,6 +3423,9 @@
     "observerHeight": "Observer height (m)",
     "targetHeight": "Target height (m)",
     "curvature": "Earth curvature and refraction",
+    "refractionCoefficient": "Refraction coefficient",
+    "earthRadius": "Earth radius (km)",
+    "usingValue": "Using {{value, number}} (allowed range).",
     "pickObserver": "Click the map to place the observer.",
     "pickTarget": "Click the map to place the target.",
     "pickAgain": "Click the map to start a new line.",
@@ -3378,7 +3831,7 @@
       "openS3Browser": "Open the S3 browser at startup",
       "openS3BrowserHint": "Show the S3 browser panel each time GeoLibre starts. It stays open when you open a project.",
       "allowLiveMcp": "Allow AI agents to drive the map",
-      "allowLiveMcpHint": "Start the local processing server at launch so the GeoLibre MCP server's live tools can control this map. No Jupyter notebook is needed. Only programs on this computer that can read your user folder can connect.",
+      "allowLiveMcpHint": "Let the GeoLibre MCP server's live tools control this map, turn on installed plugins that offer assistant tools, and run those tools. GeoLibre listens for them itself, so no Jupyter notebook or processing server is needed. Only programs on this computer that can read your user folder can connect.",
       "defaultView": "Default map view",
       "defaultViewHint": "Set the center and zoom for the untitled workspace.",
       "longitude": "Center longitude",
@@ -3423,6 +3876,11 @@
       "renderWorldCopies": "Render world copies",
       "zoomToNewLayers": "Zoom to newly added layers",
       "zoomToNewLayersHint": "Fit the map to a layer's extent after adding data or running a tool. Turn off to keep the current view.",
+      "offscreenFeatureArrows": "Show arrows to off-screen features",
+      "offscreenFeatureArrowsHint": "Show directional arrows with counts along the map edge pointing to selected features outside the current view. Click an arrow to jump to those features.",
+      "offscreenFeatureRelationField": "Related feature field (optional)",
+      "offscreenFeatureRelationFieldPlaceholder": "e.g. owner_id",
+      "offscreenFeatureRelationFieldHint": "Also show arrows for unselected features in the same layer that share this field's value with the current selection.",
       "ellipsoid": "Celestial body",
       "ellipsoidHint": "Sets the radius used for distance, area, and scale measurements. Pick a matching planetary basemap under Add data.",
       "scaleUnit": "Scale bar units",
@@ -3614,6 +4072,42 @@
       "tokenStorageNote": "Stored locally on this device and sent only to {{shareHost}} to authenticate uploads. On the web build it shares the same browser storage as other site data, so revoke it on {{shareHost}} if your machine is compromised.",
       "tokenStorageNoteKeychain": "Stored in your system keychain and sent only to {{shareHost}} to authenticate uploads. Revoke it on {{shareHost}} if your machine is compromised.",
       "tokenUnavailable": "This deployment has no project sharing server configured, so no API token is needed.",
+      "broker": {
+        "title": "Credential broker",
+        "description": "Register an upstream API key on {{shareHost}} so shared or embedded maps can reference an opaque /broker URL instead of exposing secrets to viewers.",
+        "addButton": "Register credential",
+        "registerButton": "Save credential",
+        "loading": "Loading broker credentials…",
+        "empty": "No brokered credentials registered yet.",
+        "signInRequired": "Sign in or configure a share token above to manage brokered credentials.",
+        "unsupported": "{{shareHost}} does not expose a credential broker API.",
+        "containerRoutesTitle": "Self-hosted container broker routes",
+        "nameLabel": "Label",
+        "namePlaceholder": "Mapbox Satellite",
+        "upstreamLabel": "Upstream HTTPS base URL",
+        "authTypeLabel": "Credential injection type",
+        "authTypeHeader": "HTTP header",
+        "authTypeQuery": "Query parameter",
+        "authNameLabel": "Header or parameter name",
+        "authPrefixLabel": "Value prefix",
+        "secretLabel": "Credential secret",
+        "secretPlaceholder": "Stored encrypted on the server; never shown again",
+        "originsLabel": "Allowed origins (comma-separated)",
+        "rateLimitLabel": "Requests per minute",
+        "monthlyCapLabel": "Monthly request cap",
+        "copyUrl": "Copy URL",
+        "revoke": "Revoke",
+        "loadError": "Could not load broker credentials.",
+        "createError": "Could not register broker credential.",
+        "revokeError": "Could not revoke broker credential.",
+        "usageSummary": "{{month}}: {{used}} / {{cap}} requests ({{rate}}/min limit)",
+        "status": {
+          "active": "Active",
+          "cap_reached": "Cap reached",
+          "expired": "Expired",
+          "revoked": "Revoked"
+        }
+      },
       "tokenHostInvalid": "This deployment's project sharing server address is not valid, so this token cannot be used.",
       "tokenPlaceholder": "glb_…",
       "cesiumTokenTitle": "Cesium Ion token",
@@ -3701,7 +4195,9 @@
         "errorService": "The service reported an error: {{detail}}",
         "errorNetwork": "Could not reach the service. It may be offline, or it may not allow requests from this app (CORS).",
         "searchField": "Search field",
+        "searchFieldStructured": "All structured fields (form)",
         "searchFieldHint": "The published input that the search box, Geocode addresses and address import fill. Pick a structured field, such as a parcel or asset ID, to search by it. Suggestions are offered only for the single-line field.",
+        "searchFieldStructuredHint": "This locator has no single-line field. Use the structured search form in the Layers panel or map columns in Geocode addresses, or pick one published field here for single-box search.",
         "approvalsTitle": "Servers allowed to receive a portal sign-in",
         "approvalsDescription": "Approved on this device when a locator was checked while signed in and Settings was saved. Revoking stops sending the sign-in until the locator is checked and saved again.",
         "approvalEntry": "{{portalHost}} sign-in to {{locatorHost}}",
@@ -3793,6 +4289,13 @@
         "usage": "Usage and connected apps",
         "revokeUnconfirmed": "Signed out here, but OpenAI didn't confirm ending the session. Disconnect GeoLibre in your ChatGPT settings to be sure.",
         "desktopOnly": "Sign in with ChatGPT is available in the GeoLibre desktop app."
+      },
+      "anthropic": {
+        "planTitle": "Using a Claude Pro or Max plan?",
+        "planDesktop": "Anthropic does not allow third-party apps to sign in with a Claude plan, so the in-app assistant requires an Anthropic API key. To drive the open map with your Claude plan instead, turn on \"Allow AI agents to drive the map\" in Settings → Startup and connect the GeoLibre MCP server from Claude Desktop or Claude Code.",
+        "planWeb": "Anthropic does not allow third-party apps to sign in with a Claude plan, so the in-app assistant requires an Anthropic API key. In the GeoLibre desktop app, you can drive the open map with your Claude plan from Claude Desktop or Claude Code using the GeoLibre MCP server.",
+        "openStartupSettings": "Open Startup settings",
+        "mcpDocs": "MCP setup guide"
       }
     },
     "geoEditor": {
@@ -3875,7 +4378,11 @@
         "cctvPreviews": "Snapshots on map",
         "cctvPreviewsAuto": "When zoomed in",
         "cctvPreviewsAlways": "Always",
-        "cctvPreviewsOff": "Off (markers only)"
+        "cctvPreviewsOff": "Off (markers only)",
+        "flightModels": "3D models",
+        "flightModelsOff": "Off (markers only)",
+        "flightModelsProximity": "Nearest",
+        "flightModelsAll": "All"
       },
       "loading": "Updating…",
       "updateFailed": "Update failed",
@@ -4125,6 +4632,7 @@
       "projectSaveAs": "Save project as…",
       "projectSaveLayerEdits": "Save layer edits to source files…",
       "projectExportGeojsonZip": "Export layers as GeoJSON ZIP…",
+      "projectExportFeatureImages": "Export feature images…",
       "projectShare": "Share project…",
       "projectCollaborate": "Collaborate…",
       "projectPrint": "Print…",
@@ -4186,6 +4694,7 @@
       "switchToDark": "Switch to dark mode",
       "colorVisionPreviewMode": "Color vision preview: {{mode}}",
       "colorVisionPreviewOff": "Turn off color vision preview",
+      "toggleOffscreenFeatureArrows": "Toggle off-screen feature arrows",
       "keyboardShortcuts": "Keyboard shortcuts",
       "website": "Website",
       "githubRepository": "GitHub repository",
@@ -4195,7 +4704,8 @@
       "about": "About",
       "togglePlugin": "Toggle {{name}}",
       "managePlugins": "Manage plugins",
-      "styleManager": "Style manager…"
+      "styleManager": "Style manager…",
+      "ogcProcesses": "OGC API - Processes…"
     },
     "layerType": {
       "delimitedText": "Delimited text layer",
@@ -4203,6 +4713,7 @@
       "gpx": "GPX layer",
       "geopdf": "GeoPDF layer",
       "landxml": "LandXML layer",
+      "cityjson": "CityGML / CityJSON layer",
       "indoorgml": "IndoorGML layer",
       "polyline": "Encoded polyline",
       "mbtiles": "MBTiles layer",
@@ -4224,7 +4735,8 @@
       "postgres": "PostgreSQL layer",
       "mssql": "SQL Server layer",
       "iceberg": "Apache Iceberg layer",
-      "wcs": "WCS layer"
+      "wcs": "WCS layer",
+      "ogcCoverages": "OGC API - Coverages"
     },
     "conversion": {
       "vectorToVector": "Vector to vector",
@@ -4399,6 +4911,10 @@
       "speckleFilter": "Speckle filter",
       "sarRgb": "Dual-pol RGB composite",
       "floodMap": "Flood mapping (SAR threshold)",
+      "cutFill": "Cut and fill volume",
+      "inputExistingSurface": "Existing surface",
+      "buildingShadows": "Building shadows and sun hours",
+      "inputBuildings": "Building footprints (GeoJSON)",
       "inputBefore": "Before raster",
       "inputVv": "VV raster",
       "inputPostEvent": "Post-event raster",
@@ -4421,6 +4937,7 @@
       "downloadGeoJson": "Download GeoJSON",
       "chooseInputRaster": "Choose an input raster.",
       "chooseInputPoints": "Choose an input point layer (GeoJSON).",
+      "chooseInputGeoJson": "Choose an input GeoJSON file.",
       "invalidGeoJson": "\"{{name}}\" is not valid GeoJSON.",
       "clientOnlyHint": "This tool runs in your browser and adds the result to the map.",
       "useAddedLayer": "Use a layer on the map",
@@ -4430,8 +4947,11 @@
       "runningInBrowser": "Running \"{{tool}}\" in your browser…",
       "loadedRaster": "Loaded raster: {{width}}×{{height}}, {{bands}} band(s).",
       "computedInBrowser": "Computed \"{{tool}}\" in the browser.",
+      "readingInputs": "Reading the inputs…",
+      "computingInBackground": "Computing in the background. The map stays usable while it runs.",
+      "progressSunPositions": "Sun position {{done}} of {{total}}",
+      "cancelled": "Cancelled.",
       "addedToMap": "Added \"{{name}}\" to the map.",
-      "largeRasterWarning": "Large raster ({{mp}} M pixels); the browser may be unresponsive while computing.",
       "combinedInputsTooLarge": "The combined calculator inputs are too large for the in-browser engine. Use the sidecar (rasterio/GDAL) engine instead.",
       "mapAddFailed": "Map add failed (the result is still available to download): {{message}}",
       "mapAddError": "Could not add the result to the map.",
@@ -4485,6 +5005,7 @@
       "shareHostUnavailable": "Unavailable: this deployment's sharing server address is not valid.",
       "capabilityDenied": "Not available with your current role.",
       "exportHtmlEllipsis": "Export as HTML…",
+      "exportLightweightHtmlEllipsis": "Export as lightweight HTML…",
       "htmlFile": "HTML",
       "collaborateEllipsis": "Collaborate…",
       "printEllipsis": "Print…",
@@ -4497,6 +5018,10 @@
       "zoomToSelection": "Zoom to selection",
       "showEdgeLengths": "Show edge lengths",
       "showEdgeLengthsUnsupported": "Edge lengths are shown on the MapLibre and Mapbox maps only.",
+      "pinToCompare": "Pin feature to compare",
+      "pinToCompareHint": "Select one feature to pin it, then hover others on its layer to compare.",
+      "pinToCompareUnsupported": "Comparing features works on the MapLibre, Mapbox and ArcGIS maps.",
+      "stopComparing": "Stop comparing",
       "invertSelection": "Invert selection",
       "clearSelection": "Clear selection",
       "exportSelection": "Export selected features as layer",
@@ -4516,6 +5041,7 @@
       "splitViewGrid3x3": "3 × 3 grid",
       "splitViewSync": "Sync views",
       "colorVisionPreview": "Color vision preview",
+      "offscreenFeatureArrows": "Off-screen feature arrows",
       "cvdOff": "Off",
       "cvdProtanopia": "Protanopia (red-blind)",
       "cvdDeuteranopia": "Deuteranopia (green-blind)",
@@ -4586,6 +5112,7 @@
       "subGroupRasterToVector": "Raster to vector",
       "subGroupVectorToRaster": "Vector to raster",
       "subGroupAnalysis": "Analysis",
+      "subGroup3dTerrain": "3D terrain analysis",
       "subGroupChangeDetection": "Change detection",
       "subGroupSar": "SAR",
       "mapControls": "Map controls",
@@ -4779,6 +5306,7 @@
       "embedVectorExportCopiesZipButton": "Export copies (ZIP)…",
       "saveLayerEditsEllipsis": "Save layer edits to source files…",
       "exportGeojsonZipEllipsis": "Export layers as GeoJSON ZIP…",
+      "exportFeatureImagesEllipsis": "Export feature images…",
       "exportGeojsonZipAsTitle": "Export layers as GeoJSON ZIP",
       "exportGeojsonZipAsDesc": "Enter a file name. The ZIP archive will download to your browser's downloads folder when you click Save.",
       "exportGeojsonZipFileName": "File name",
@@ -4802,6 +5330,9 @@
       "exportHtmlAsDesc": "Enter a file name. The HTML page will download to your browser's downloads folder when you click Save.",
       "exportHtmlFileName": "File name",
       "exportHtmlFileNamePlaceholder": "my-map.html",
+      "exportLightweightHtmlAsTitle": "Export as lightweight HTML",
+      "lightweightHtmlSkipped": "The lightweight page leaves out layers it cannot draw: {{names}}. Use Export as HTML to keep them.",
+      "lightweightHtmlUnclustered": "The lightweight page draws clustered layers as individual points: {{names}}. Use Export as HTML to keep the clusters.",
       "exportLayerStylesEllipsis": "Export layer styles…",
       "exportLayerStylesAsTitle": "Export layer styles",
       "exportLayerStylesAsDesc": "Enter a file name. The styles file will download to your browser's downloads folder when you click Save.",
@@ -4867,7 +5398,8 @@
       "storymapEllipsis": "Story map…",
       "pointerElevationNoticeTitle": "Elevation uses a public elevation service",
       "pointerElevationNoticeDesc": "The status bar's elevation readout is resolved from the map's own 3D terrain when that is enabled, which sends nothing anywhere. Without 3D terrain it falls back to the public Open-Meteo elevation API, and the coordinates under your pointer leave your device for those requests.",
-      "batchTools": "Batch tools"
+      "batchTools": "Batch tools",
+      "ogcProcesses": "OGC API - Processes"
     },
     "plugin": {
       "maplibre-gl-annotations": "Annotations",
@@ -4958,6 +5490,8 @@
       "importing": "Importing data…",
       "parsing": "Parsing {{name}}…",
       "largeOsmPbfConfirm": "{{name}} is about {{sizeMb}} MB. Parsing it may use a lot of memory. Continue?",
+      "addedCityJsonLayers_one": "Added {{count}} city model layer.",
+      "addedCityJsonLayers_other": "Added {{count}} city model layers.",
       "addedOsmPbfLayers_one": "Added {{count}} layer from {{name}}.",
       "addedOsmPbfLayers_other": "Added {{count}} layers from {{name}}.",
       "osmPbfNoFeatures": "No features found in {{name}}.",
@@ -5072,6 +5606,16 @@
       "run": "Run",
       "runHint": "Run (Ctrl/Cmd+Enter)",
       "clear": "Clear",
+      "explain": "Explain",
+      "explainHint": "Ask the AI assistant what this query does",
+      "fix": "Fix",
+      "fixHint": "Ask the AI assistant for a corrected query",
+      "explainPrompt": "Explain what this {{engine}} query from the SQL workspace does, step by step. Don't run it or change the map.",
+      "fixPrompt": "This {{engine}} query failed in the SQL workspace. Say what is wrong and reply with a corrected query I can paste back in. Don't add anything to the map.",
+      "promptEngineNote": "It runs on {{engine}}, not DuckDB, so keep to {{engine}} syntax.",
+      "promptQuery": "Query:",
+      "promptError": "Error:",
+      "promptTruncated": "(cut short here)",
       "completions": "Completions",
       "placeholder": "SQL here · Ctrl/Cmd+Enter to run · Tab or Ctrl+Space to autocomplete",
       "resultsPlaceholder": "Run a query to see results here.",
@@ -5096,6 +5640,7 @@
       "addedAsLayer_other": "Added {{count}} features to the map as \"{{name}}\".",
       "addAsQueryLayer": "Add as query layer",
       "addAsQueryLayerHint": "Add the result as a live layer that re-runs this SQL when refreshed",
+      "autoUpdateQueryLayer": "Auto-update",
       "addedAsQueryLayer_one": "Added {{count}} feature to the map as query layer \"{{name}}\". Refresh it from the Layers panel to re-run the SQL.",
       "addedAsQueryLayer_other": "Added {{count}} features to the map as query layer \"{{name}}\". Refresh it from the Layers panel to re-run the SQL.",
       "savedAs": "Saved {{label}} as {{name}}.",
@@ -5210,6 +5755,12 @@
     "apiKeyRequired": "{{provider}} needs an API key. Add one in Settings to get results.",
     "corsNote": "Google does not officially allow browser requests to its Geocoding API; requests may be blocked unless served through a same-origin proxy.",
     "addressColumn": "Address column",
+    "locator": "Locator",
+    "noLocatorConfigured": "No organization locator is configured. Add one in Settings → Geocoding.",
+    "useStructuredFields": "Map CSV columns to the locator's published fields",
+    "structuredFieldsHint": "This locator uses structured input fields. Map each published field you want to send.",
+    "unmappedField": "Not mapped",
+    "mapAtLeastOneField": "Map at least one locator field to a CSV column.",
     "keepLocatorAttributes": "Add the locator's result fields (such as parcel or asset IDs) as geocode_attr_* columns",
     "run": "Start geocoding",
     "cancel": "Cancel",
@@ -5521,7 +6072,8 @@
     "recording": "Recording",
     "recordingFailed": "Recording failed.",
     "recordingUnsupported": "Canvas recording is not supported in this browser.",
-    "loadingTiles": "Loading tiles…"
+    "loadingTiles": "Loading tiles…",
+    "recordingNeedsMap": "Recording needs the 2D map. Switch the rendering engine to record."
   },
   "mapillary": {
     "title": "Mapillary",
@@ -5849,7 +6401,8 @@
     "download": "Download",
     "adding": "Adding {{asset}}…",
     "added": "Added {{asset}} to the map.",
-    "addUnsupported": "Only GeoTIFF/COG, GeoJSON, GeoParquet, PMTiles, Zarr, and COPC/LAZ/EPT point cloud assets can be added to the map",
+    "addUnsupported": "Only GeoTIFF/COG, GeoJSON, GeoParquet, Iceberg, PMTiles, Zarr, and COPC/LAZ/EPT point cloud assets can be added to the map",
+    "addIcebergUnsupported": "This GeoLibre host cannot add Iceberg tables",
     "addFailed": "Could not add asset",
     "addNoSourceLayers": "This archive lists no layers to draw",
     "addNoTarget": "This asset lists nothing to draw",
@@ -5865,6 +6418,7 @@
     "formatGeoJson": "GeoJSON",
     "formatPmtiles": "PMTiles",
     "formatParquet": "Parquet",
+    "formatIceberg": "Iceberg",
     "formatZarr": "Zarr",
     "formatPointCloud": "Point cloud",
     "formatUnknown": "Unknown format",
@@ -6572,7 +7126,8 @@
     "endpointNotice": "Point coordinates are sent to the routing server ({{endpoint}}). The default is a shared public Valhalla server (FOSSGIS), which is rate-limited. For heavy use, enter your own server's URL in the \"Routing server (Valhalla)\" field above.",
     "localNotice": "This tool runs in your browser over the selected line layer. Nothing is sent to a routing server.",
     "consentRequired": "This tool sends point coordinates to a routing server. Open it from the Processing menu to review and accept the routing notice first.",
-    "styleFailed": "Could not style \"{{name}}\": {{reason}}"
+    "styleFailed": "Could not style \"{{name}}\": {{reason}}",
+    "cancelled": "Cancelled. Nothing was added to the map."
   },
   "statistics": {
     "cancelled": "Cancelled",
@@ -6913,6 +7468,7 @@
       "stopServer": "Stop server",
       "loadingTools": "Loading…",
       "lockedPrefix": "[Locked] ",
+      "lockedFallback": "This tool is locked.",
       "missingRequiredParameter": "Missing required parameter: {{label}}",
       "sidecarCannotReadBrowserFiles": "The sidecar cannot read browser-selected files for {{label}}. Run locally (WASM), or enter filesystem paths available to the sidecar.",
       "selectedLayersMissing": "One or more selected layers for {{label}} no longer exist.",
@@ -6920,7 +7476,9 @@
       "layerNotFetchable": "Layer \"{{layer}}\" is not fetchable for {{label}}.",
       "layerMissingPath": "Layer \"{{layer}}\" has no filesystem path for {{label}}.",
       "importOutputFailed": "Could not import Whitebox output.",
+      "backgroundImportFailed": "Could not import the output of {{tool}}: {{message}}",
       "showingSnapshotOnly": "Showing GitHub catalog only.",
+      "sidecarStopped": "GeoLibre sidecar is stopped.",
       "liveCatalogEmpty": "Live catalog is empty. Showing GitHub catalog only.",
       "jobStatus": {
         "pending": "Pending",
@@ -6990,7 +7548,12 @@
       "cancel": "Cancel",
       "cancelled": "Cancelled. Nothing was added to the map.",
       "outputPlaceholder": "Output will appear here.",
-      "resolutionRange": "Resolution (0-{{max}})"
+      "resolutionRange": "Resolution (0-{{max}})",
+      "keepLinked": "Keep linked (auto-update when inputs or controls change)",
+      "bindParameter": "Bind {{name}} to control",
+      "bindNone": "Fixed value",
+      "linkedSourceChanged": "Source layer changed while running \"{{tool}}\"; please re-run to create an up-to-date linked layer.",
+      "aoiClearedPassthrough": "AOI parameter is cleared; passing \"{{layer}}\" through \"{{tool}}\" unchanged."
     },
     "toolMeta": {
       "vector": {
@@ -8179,6 +8742,53 @@
               "label": "Snap tolerance (m)",
               "description": "Line ends closer than this to another line are joined to it. Lines that share a vertex are always connected; lines that only cross are not."
             },
+            "turns": {
+              "label": "Turn rules",
+              "description": "Prohibit or charge turns with a turn table, a cost per left or right turn, or a U-turn limit. Costs are in the edge cost unit.",
+              "options": {
+                "none": "None (turns are free)",
+                "rules": "Turn restrictions and costs"
+              }
+            },
+            "turnTable": {
+              "label": "Turn table (optional)",
+              "description": "One row per turn from one network line onto another, matched by the line id field. The row applies wherever the two lines meet."
+            },
+            "networkIdField": {
+              "label": "Network line id field",
+              "description": "The network attribute that the turn table's from and to fields refer to."
+            },
+            "turnFromField": {
+              "label": "Turn from-line field"
+            },
+            "turnToField": {
+              "label": "Turn to-line field"
+            },
+            "turnCostField": {
+              "label": "Turn cost field (optional)",
+              "description": "Cost added for the turn. Without this field every row prohibits its turn; with it, a blank, negative or non-numeric value prohibits the turn."
+            },
+            "leftTurnCost": {
+              "label": "Left turn cost",
+              "description": "Added at junctions of three or more lines when the route bends left by more than 30 degrees."
+            },
+            "rightTurnCost": {
+              "label": "Right turn cost",
+              "description": "Added at junctions of three or more lines when the route bends right by more than 30 degrees."
+            },
+            "uturns": {
+              "label": "U-turns",
+              "options": {
+                "allow": "Allowed anywhere",
+                "junctions": "At junctions and dead ends",
+                "dead-ends": "At dead ends only",
+                "never": "Never"
+              }
+            },
+            "uturnCost": {
+              "label": "U-turn cost",
+              "description": "Added for each U-turn where one is allowed."
+            },
             "stops": {
               "label": "Stops"
             },
@@ -8221,6 +8831,53 @@
             "snapTolerance": {
               "label": "Snap tolerance (m)",
               "description": "Line ends closer than this to another line are joined to it. Lines that share a vertex are always connected; lines that only cross are not."
+            },
+            "turns": {
+              "label": "Turn rules",
+              "description": "Prohibit or charge turns with a turn table, a cost per left or right turn, or a U-turn limit. Costs are in the edge cost unit.",
+              "options": {
+                "none": "None (turns are free)",
+                "rules": "Turn restrictions and costs"
+              }
+            },
+            "turnTable": {
+              "label": "Turn table (optional)",
+              "description": "One row per turn from one network line onto another, matched by the line id field. The row applies wherever the two lines meet."
+            },
+            "networkIdField": {
+              "label": "Network line id field",
+              "description": "The network attribute that the turn table's from and to fields refer to."
+            },
+            "turnFromField": {
+              "label": "Turn from-line field"
+            },
+            "turnToField": {
+              "label": "Turn to-line field"
+            },
+            "turnCostField": {
+              "label": "Turn cost field (optional)",
+              "description": "Cost added for the turn. Without this field every row prohibits its turn; with it, a blank, negative or non-numeric value prohibits the turn."
+            },
+            "leftTurnCost": {
+              "label": "Left turn cost",
+              "description": "Added at junctions of three or more lines when the route bends left by more than 30 degrees."
+            },
+            "rightTurnCost": {
+              "label": "Right turn cost",
+              "description": "Added at junctions of three or more lines when the route bends right by more than 30 degrees."
+            },
+            "uturns": {
+              "label": "U-turns",
+              "options": {
+                "allow": "Allowed anywhere",
+                "junctions": "At junctions and dead ends",
+                "dead-ends": "At dead ends only",
+                "never": "Never"
+              }
+            },
+            "uturnCost": {
+              "label": "U-turn cost",
+              "description": "Added for each U-turn where one is allowed."
             },
             "incidents": {
               "label": "Incidents"
@@ -8269,6 +8926,53 @@
             "snapTolerance": {
               "label": "Snap tolerance (m)",
               "description": "Line ends closer than this to another line are joined to it. Lines that share a vertex are always connected; lines that only cross are not."
+            },
+            "turns": {
+              "label": "Turn rules",
+              "description": "Prohibit or charge turns with a turn table, a cost per left or right turn, or a U-turn limit. Costs are in the edge cost unit.",
+              "options": {
+                "none": "None (turns are free)",
+                "rules": "Turn restrictions and costs"
+              }
+            },
+            "turnTable": {
+              "label": "Turn table (optional)",
+              "description": "One row per turn from one network line onto another, matched by the line id field. The row applies wherever the two lines meet."
+            },
+            "networkIdField": {
+              "label": "Network line id field",
+              "description": "The network attribute that the turn table's from and to fields refer to."
+            },
+            "turnFromField": {
+              "label": "Turn from-line field"
+            },
+            "turnToField": {
+              "label": "Turn to-line field"
+            },
+            "turnCostField": {
+              "label": "Turn cost field (optional)",
+              "description": "Cost added for the turn. Without this field every row prohibits its turn; with it, a blank, negative or non-numeric value prohibits the turn."
+            },
+            "leftTurnCost": {
+              "label": "Left turn cost",
+              "description": "Added at junctions of three or more lines when the route bends left by more than 30 degrees."
+            },
+            "rightTurnCost": {
+              "label": "Right turn cost",
+              "description": "Added at junctions of three or more lines when the route bends right by more than 30 degrees."
+            },
+            "uturns": {
+              "label": "U-turns",
+              "options": {
+                "allow": "Allowed anywhere",
+                "junctions": "At junctions and dead ends",
+                "dead-ends": "At dead ends only",
+                "never": "Never"
+              }
+            },
+            "uturnCost": {
+              "label": "U-turn cost",
+              "description": "Added for each U-turn where one is allowed."
             },
             "facilities": {
               "label": "Facilities"
@@ -9152,10 +9856,98 @@
               "description": "With a pre-event image: how much darker a pixel must get to count as new flooding."
             }
           }
+        },
+        "cut-fill": {
+          "name": "Cut and fill volume",
+          "description": "Compare an existing surface with a reference plane or a second surface on the same grid, optionally inside a boundary polygon. Reports cut, fill and net volume (m³) and their areas, and writes the difference raster (existing - reference; positive = cut, negative = fill).",
+          "params": {
+            "reference": {
+              "label": "Reference",
+              "options": {
+                "plane": "Plane at a fixed elevation",
+                "surface": "Second surface (design or later survey)"
+              }
+            },
+            "plane_elevation": {
+              "label": "Plane elevation",
+              "description": "Elevation of the reference plane, in the raster's elevation units."
+            },
+            "surface_path": {
+              "label": "Reference surface",
+              "description": "A design surface or later survey on the same pixel grid as the existing surface (reproject or resample it first if needed)."
+            },
+            "boundary_path": {
+              "label": "Boundary polygon (optional)",
+              "description": "Only cells whose centres fall inside these polygons are counted, and the output is cropped to them."
+            },
+            "band": {
+              "label": "Band"
+            },
+            "z_units": {
+              "label": "Elevation units",
+              "description": "Volumes are always reported in cubic metres and areas in square metres.",
+              "options": {
+                "m": "Metres",
+                "ft": "Feet",
+                "us-ft": "US survey feet"
+              }
+            }
+          }
+        },
+        "building-shadows": {
+          "name": "Building shadows and sun hours",
+          "description": "Cast shadows from extruded building footprints (a height or storey-count attribute) for a date and time, or simulate a whole day: hours of direct sun, or clear-sky direct insolation (kWh/m²), on the ground and on roofs.",
+          "params": {
+            "mode": {
+              "label": "Output",
+              "options": {
+                "shadow": "Shadows at a date and time",
+                "sun-hours": "Hours of direct sun over the day",
+                "insolation": "Clear-sky direct insolation over the day (kWh/m²)"
+              }
+            },
+            "date": {
+              "label": "Date (YYYY-MM-DD)"
+            },
+            "time": {
+              "label": "Local time (HH:MM)"
+            },
+            "utc_offset": {
+              "label": "UTC offset (hours)",
+              "description": "Local time minus UTC, e.g. -4 for US Eastern daylight time or 2 for CEST."
+            },
+            "step_minutes": {
+              "label": "Time step (minutes)",
+              "description": "How often the sun position is sampled across the day."
+            },
+            "height_field": {
+              "label": "Height attribute",
+              "description": "Building height in metres."
+            },
+            "levels_field": {
+              "label": "Storeys attribute",
+              "description": "Used when a building has no height: storeys times the storey height."
+            },
+            "level_height": {
+              "label": "Storey height (m)"
+            },
+            "default_height": {
+              "label": "Default height (m)",
+              "description": "Used when a building has neither attribute."
+            },
+            "cell_size": {
+              "label": "Cell size (m)"
+            },
+            "margin": {
+              "label": "Ground margin (m)",
+              "description": "Open ground added around the buildings so their shadows have room to fall."
+            }
+          }
         }
       }
     },
     "toolGroup": {
+      "3dTerrain": "3D Terrain",
       "analysis": "Analysis",
       "changeDetection": "Change Detection",
       "clip": "Clip",
@@ -9179,6 +9971,112 @@
       "spatialStatistics": "Spatial Statistics",
       "terrain": "Terrain",
       "vectorToRaster": "Vector to Raster"
+    },
+    "ogcProcesses": {
+      "title": "OGC API - Processes",
+      "loadFailed": "The Processes dialog could not load. Check your connection and reload the app to try again.",
+      "reloadApp": "Reload app",
+      "description": "Run remote processes, monitor jobs, and import results.",
+      "serviceUrl": "Service URL",
+      "retrieve": "Retrieve processes",
+      "process": "Process",
+      "inputs": "Inputs",
+      "sendNotice": "Inputs and selected layer data are sent to the execution endpoint shown above. Execution inputs are limited to 1 MiB.",
+      "executionDestination": "Execution endpoint: {{url}}",
+      "syncNotice": "Synchronous execution stops waiting after 120 seconds. Closing this dialog or stopping does not cancel remote work. A retry starts a new execution. Use asynchronous execution when available for a recoverable job URL.",
+      "jsonMode": "Edit all inputs as JSON",
+      "inputsJson": "Inputs JSON",
+      "executionMode": "Execution mode",
+      "synchronous": "Synchronous",
+      "asynchronous": "Asynchronous",
+      "job": "Job",
+      "jobUrl": "Job status URL",
+      "jobNotice": "Closing this dialog or stopping monitoring does not dismiss the remote job. Use Dismiss job to stop or delete it.",
+      "progress": "Job progress",
+      "resume": "Resume monitoring",
+      "dismiss": "Dismiss job",
+      "results": "Results",
+      "outputBytes_one": "{{count}} byte",
+      "outputBytes_other": "{{count}} bytes",
+      "outputWarnings": {
+        "invalidReference": "The service completed this execution but returned an unusable output link. Download this entry as metadata; other outputs remain available.",
+        "invalidDocument": "The service completed this execution but returned an unreadable result document. Download the original response. Retrying the process starts a new execution."
+      },
+      "layerName": "OGC: {{id}}",
+      "download": "Download",
+      "addToMap": "Add to map",
+      "stopWaiting": "Stop waiting",
+      "run": "Run process",
+      "notSet": "Not set",
+      "true": "True",
+      "false": "False",
+      "layerInput": "Layer input for {{name}}",
+      "insertLayer": "Insert layer data",
+      "features": "GeoJSON features",
+      "geometries": "GeoJSON geometries",
+      "schema": "Input schema",
+      "resultFile": "Process result",
+      "phase": {
+        "idle": "Ready",
+        "discovering": "Retrieving processes…",
+        "describing": "Loading process description…",
+        "executing": "Submitting execution…",
+        "awaiting": "Waiting for the submission outcome…",
+        "monitoring": "Monitoring job…",
+        "dismissing": "Dismissing job…",
+        "output": "Loading result…"
+      },
+      "status": {
+        "accepted": "Accepted",
+        "running": "Running",
+        "successful": "Successful",
+        "failed": "Failed",
+        "dismissed": "Dismissed"
+      },
+      "errors": {
+        "invalidDocument": "The service returned an invalid OGC process document.",
+        "invalidUrl": "OGC process links must be HTTP(S) URLs without user information.",
+        "responseLimit": "Invalid OGC process response limit.",
+        "inputLimit": "OGC process inputs exceed 1 MiB.",
+        "inputOccurrences": "Input {{name}} accepts {{minimum}} to {{maximum}} occurrences; this selection has {{count}}.",
+        "inputDepth": "OGC process inputs exceed the {{depth}}-level JSON nesting limit.",
+        "inputUnicode": "OGC process inputs contain invalid Unicode characters.",
+        "invalidBase64": "The service returned an invalid base64-encoded output.",
+        "responseInterrupted": "The service response was interrupted before the download completed. Try downloading the result again.",
+        "inputObject": "Process inputs must be a JSON object.",
+        "inputsJsonSyntax": "Inputs must contain valid JSON.",
+        "inputRepresentation": "Keep JSON mode for reference or qualified inputs that the schema fields cannot represent.",
+        "executionUncertain": "The execution response was interrupted. The service may still be running or may have completed the work. Retrying submits a new execution. Check the service before retrying, or use asynchronous execution for a recoverable job URL when available. {{detail}}",
+        "requestBody": "Only an OGC process execution POST may have a request body.",
+        "requestTimeout": "The OGC process request timed out after 120 seconds.",
+        "redirectLimit": "The OGC process service returned too many redirects.",
+        "monitoringTimeout": "Monitoring paused after 30 minutes. Resume monitoring with the retained job URL.",
+        "submissionPending": "The previous submission is still awaiting its outcome. Wait for its job URL before starting another execution.",
+        "responseTooLarge": "OGC process response exceeds its download limit.",
+        "rasterUnreadable": "The process result is not a readable GeoTIFF.",
+        "rasterPrecision": "Raster conversion did not preserve numerical precision. Download the original result instead.",
+        "geodataOnly": "Only GeoJSON and GeoTIFF results can be added to the map.",
+        "invalidGeometry": "The process result contains invalid GeoJSON geometry or coordinates.",
+        "missingInput": "Missing process input: {{name}}",
+        "inputNumber": "Process input {{name}} must be a number.",
+        "inputInteger": "Process input {{name}} must be an integer.",
+        "inputBoolean": "Process input {{name}} must be a boolean.",
+        "inputJson": "Process input {{name}} must be valid JSON.",
+        "unknownInputs": "Keep JSON mode for inputs that are not in the advertised schema.",
+        "noIdentifier": "The process has no identifier.",
+        "catalogCycle": "The OGC process catalog contains a pagination cycle.",
+        "noService": "This service does not advertise OGC API Processes.",
+        "catalogLimit": "The OGC process catalog exceeds 5,000 processes.",
+        "noProcesses": "No OGC processes were found.",
+        "pageLimit": "The OGC process catalog exceeds 50 pages.",
+        "unknownJobStatus": "The service returned an unknown OGC job status.",
+        "noStatusUrl": "The service accepted the job but did not return a status URL. It may still be running. Check the service before starting another execution.",
+        "resultTooLarge": "OGC process result exceeds its download limit.",
+        "jobFailed": "The OGC process job did not complete successfully.",
+        "http": "OGC process HTTP {{status}}{{detail}}"
+      },
+      "completeResponse": "Complete JSON response",
+      "featureCollection": "GeoJSON FeatureCollection"
     }
   },
   "segmentation": {
@@ -10157,7 +11055,7 @@
       "verticalScaleTooltip": "Multiplies each coordinate's Z value. 1 renders true elevations; larger values emphasize relief.",
       "offset": "Altitude offset (m)",
       "offsetTooltip": "Constant height in meters added to every feature, e.g. to lift a track above 3D buildings or terrain.",
-      "footer": "Rendered in 3D at coordinate Z values via deck.gl. Changes apply live. Identify and feature highlighting are not available in this mode."
+      "footer": "Rendered in 3D at coordinate Z values via deck.gl. Changes apply live. Identify and feature highlighting work with the MapLibre renderer."
     },
     "diagrams": {
       "heading": "Diagrams",
@@ -10609,6 +11507,16 @@
       "blankName": "Column names cannot be blank.",
       "duplicateName": "Each tracking column needs a different name.",
       "columnTaken": "“{{name}}” is already an attribute column. Tracking would overwrite its values."
+    },
+    "savedView": {
+      "heading": "Saved view",
+      "serverEnforcedBadge": "Server-enforced",
+      "filterLabel": "Server filter",
+      "allowedFieldsLabel": "Allowed fields",
+      "ownFeaturesActive": "Own features only: rows are scoped to your authenticated account ({{column}}).",
+      "ownFeaturesExempt": "Own-features view ({{column}}): your role is exempt and can access all rows in this view.",
+      "enforcedNotice": "This filter is stored and enforced on the server for requests using this view. Server-side required-view and caller-authorization rules (plus database credential controls) determine whether unfiltered access is blocked.",
+      "unfilteredNotice": "No server-enforced saved view is attached to this PostGIS layer. Saved views are configured on the server and apply only to server-backed per-request layers."
     }
   },
   "quickFilters": {
@@ -10824,6 +11732,13 @@
     "searchPlacesGoToH3Cell": "Go to H3 cell {{cell}} (res {{resolution}})",
     "searchPlacesGroup": "Places",
     "searchFeaturesPartial": "(partial)",
+    "searchStructuredToggle": "Structured locator fields",
+    "searchStructuredTitle": "Structured search ({{name}})",
+    "searchStructuredSubmit": "Search",
+    "searchStructuredClear": "Clear",
+    "searchStructuredClose": "Close structured search",
+    "searchStructuredNotice": "This locator uses structured fields.",
+    "searchStructuredOpen": "Open field search",
     "background": "Background",
     "typeBackground": "background",
     "backgroundCannotReorder": "Background cannot be reordered",
@@ -10882,6 +11797,8 @@
     "showLayer": "Show layer",
     "editingGeometry": "Editing geometry",
     "arcgisEditsUnsent": "Edits are not on the ArcGIS service yet. Choose Layer actions → Save edits to ArcGIS service to send them.",
+    "savedViewBadge": "Server-enforced saved view: {{name}}",
+    "savedViewBadgeWithSummary": "Server-enforced saved view: {{name}} ({{summary}})",
     "rename": "Rename",
     "materializeToEditable": "Materialize to editable layer",
     "finishEditingGeometry": "Finish editing geometry",
@@ -10962,6 +11879,8 @@
     "removeLayerConfirmTitle": "Remove layer?",
     "removeLayerConfirmBody": "This removes {{name}} from the project and map.",
     "thisLayerFallback": "this layer",
+    "removeLayerDependents_one": "{{names}} is computed from it and will stop updating.",
+    "removeLayerDependents_other": "{{names}} are computed from it and will stop updating.",
     "refreshingAuto": "Auto refreshing…",
     "refreshing": "Refreshing…",
     "refreshVectorControlError": "Could not refresh this layer. Try re-opening the Add vector layer panel.",
@@ -10978,6 +11897,7 @@
     "export3dModelSkipped_one": "3D model exported. {{count}} feature with no height above the base or no area was left out.",
     "export3dModelSkipped_other": "3D model exported. {{count}} features with no height above the base or no area were left out.",
     "exportPolyline": "Encoded polyline (precision {{precision}})",
+    "exportFeatureImages": "Export feature images…",
     "refreshIntervals": {
       "off": "Off",
       "s15": "15 seconds",
@@ -11178,6 +12098,10 @@
     "cogConvertRemoteConfirm": "\"{{name}}\" is a plain (striped) GeoTIFF, which cannot be displayed directly. Displaying it means downloading the full file and converting it to a Cloud-Optimized GeoTIFF in the browser, which can be slow and memory-intensive for large files. Proceed?",
     "cogConvertLargeConfirm": "\"{{name}}\" is a large {{width}}×{{height}} GeoTIFF that is not a Cloud-Optimized GeoTIFF. Converting it in the browser may be slow and memory-intensive. Convert and load it anyway?",
     "cogConvertTooLarge": "\"{{name}}\" is too large to convert safely in the browser. Convert it to a Cloud-Optimized GeoTIFF with gdal_translate or rio cogeo, then load the result.",
+    "overviewlessNotice": "\"{{name}}\" has no overviews, so it only appears when you zoom in.",
+    "overviewlessConvertHint": "Convert it to a Cloud-Optimized GeoTIFF to see it at every zoom level.",
+    "overviewlessGdalHint": "To see it at every zoom level, add overviews with gdaladdo or convert it to a Cloud-Optimized GeoTIFF with gdal_translate -of COG, then load the result.",
+    "overviewlessConvertAction": "Convert to COG",
     "cogConvertFailed": "Could not convert \"{{name}}\" to a Cloud-Optimized GeoTIFF. Try converting it with gdal_translate or rio cogeo, then load the result.",
     "rasterDownloadFailed": "Could not download \"{{name}}\". The server may be slow, unreachable, or blocking cross-origin requests, or the file may be too large to hold in memory. Check the URL and try again.",
     "rasterNotGeotiff": "\"{{name}}\" did not return a GeoTIFF. The server may have sent an error or login page instead. Check the URL and try again.",
@@ -11313,8 +12237,10 @@
     "emptyNetworkError": "No network error diagnostics captured."
   },
   "notifications": {
-    "liveMcpEnableRetry": "Live MCP access could not be enabled. Retrying automatically; processing remains available.",
-    "liveMcpDisableRetry": "Live MCP server access has not been revoked yet. This window is disconnected and GeoLibre is retrying; processing remains available.",
+    "nativeDocumentCopiesFailed": "Some imported files could not be restored. Open a new workspace or import the affected files again. Details are in Diagnostics.",
+    "nativeDocumentCopiesInitFailed": "Could not restore access to imported files. Restart GeoLibre to retry. You can use a blank workspace meanwhile. Details are in Diagnostics.",
+    "liveMcpEnableRetry": "Live MCP access could not be enabled. Retrying automatically.",
+    "liveMcpDisableRetry": "Live MCP access has not been revoked yet. This window is disconnected and GeoLibre is retrying.",
     "regionLabel": "Notifications",
     "dismiss": "Dismiss notification",
     "reportIssue": "Report issue",
@@ -11341,6 +12267,12 @@
     "layerTilesMissingHint": "Every tile request so far came back as not found. Check the layer's URL template.",
     "layerRateLimited": "The server for layer \"{{name}}\" is limiting requests",
     "layerRateLimitedHint": "It answered HTTP 429 (too many requests), so some tiles may be missing. They load again when you pan or zoom after a moment.",
+    "layerBrokerCapReached": "Layer \"{{name}}\" reached its credential broker request cap",
+    "layerBrokerCapReachedHint": "The map author's monthly broker quota is exhausted, so this layer cannot load until the cap is raised or resets next month.",
+    "layerBrokerUnavailable": "Layer \"{{name}}\" could not authenticate via its credential broker",
+    "layerBrokerRevokedHint": "The brokered credential for this layer has been revoked by the map author.",
+    "layerBrokerExpiredHint": "The brokered credential for this layer has expired.",
+    "layerBrokerOriginDeniedHint": "This site's origin is not on the brokered credential's allowlist.",
     "projectHistoryLoadFailed": "Could not load the project history.",
     "projectRecoveryUnavailable": "Could not check for unsaved work from a previous session.",
     "autosaveFailed": "Autosave failed. Save the project to keep your changes.",
@@ -11358,7 +12290,9 @@
     "sharedSettingsFailed": "Could not load the shared settings from the link, so your own settings are in use.",
     "sharedLanguageFailed": "Could not switch to the language the shared settings ask for.",
     "languageCatalogFailed": "Could not load the {{language}} translation, so GeoLibre is showing English.",
-    "dataUrlLoadFailed": "Could not load the data URL."
+    "dataUrlLoadFailed": "Could not load the data URL.",
+    "groupPolicyLoadFailed": "Could not load your group deployment policy. Using the default deployment settings.",
+    "groupPolicyInvalid": "Your group deployment policy is invalid and was ignored. Using the default deployment settings."
   },
   "shell": {
     "workspaceTitle": "GeoLibre map workspace",
@@ -11911,6 +12845,7 @@
       "to": "To",
       "colorBy": "Color tiles by",
       "showGrid": "Show the tile grid",
+      "globeZoomIn": "Zoom in to draw the tile grid on the globe.",
       "timeSlider": "Time slider",
       "timeSliderTitle": "Step through the selected tile's scenes in time order, one layer at a time",
       "timeSliderEmpty": "No scenes of this tile match the filters.",
@@ -12155,6 +13090,9 @@
       "groupRegional": "Regional: draws when zoomed in",
       "groupUnsupported": "Not available in the browser",
       "regionalHint": "This dataset stores a long time series in every chunk, so it draws a region at a time: from zoom {{zoom}} in. Adding it zooms the map in if needed.",
+      "globeProjected": "The 3D globe cannot place this dataset's projected grid. Switch to a 2D map to add it as a layer; point time series still work here.",
+      "globeWrapped": "The 3D globe cannot draw this dataset's 0 to 360 degree longitudes. Switch to a 2D map to add it as a layer; point time series still work here.",
+      "globeRegional": "This dataset draws a region at a time, which the 3D globe cannot limit. Switch to a 2D map to add it as a layer; point time series still work here.",
       "docs": "Documentation",
       "zoom": "Zoom to extent",
       "validTime": "Valid {{time}}",
@@ -12483,6 +13421,32 @@
       "startedAll": "Started {{count}} downloads. If your browser asks to allow multiple downloads, allow it.",
       "atl03NeedsToken": "Add an Earthdata Login token to read ATL03 photons.",
       "openAtl03Title": "Read this granule's photons for the map view"
+    },
+    "maplibre-gl-swipe": {
+      "dividerLabel": "Layer swipe divider",
+      "active": "Active",
+      "resetPosition": "Reset 50%",
+      "cesiumNote": "Cesium supports vertical (left/right) split for imagery and 3D Tiles layers. Vector GeoJSON layers stay full-globe.",
+      "layerColumn": "Layer",
+      "leftColumn": "Left",
+      "rightColumn": "Right",
+      "emptyState": "No imagery or 3D Tiles layers to swipe. Add a raster, COG, WMS/WMTS, Zarr, PMTiles, image, or 3D Tiles layer to compare.",
+      "hiddenLayer": "{{name}} (hidden)",
+      "showOnLeft": "Show {{name}} on left",
+      "showOnRight": "Show {{name}} on right"
+    },
+    "maplibre-gl-time-slider": {
+      "histogramAria": "Feature count distribution over time",
+      "enableWindow": "Filter by time window",
+      "disableWindow": "Exit time window mode",
+      "windowSelectionAria": "Selected time window: {{start}} to {{end}} ({{count}} features)",
+      "windowStartHandleAria": "Adjust time window start",
+      "windowEndHandleAria": "Adjust time window end",
+      "windowRangeLabel": "{{start}} to {{end}}",
+      "windowFeatureCount_one": "{{count}} feature",
+      "windowFeatureCount_other": "{{count}} features",
+      "fullRange": "Full range",
+      "resetWindow": "Reset to single step"
     }
   },
   "arcgisService": {
@@ -12731,6 +13695,181 @@
       "sortBy": "Sort by",
       "sortAscending": "Sort ascending",
       "sortDescending": "Sort descending"
+    }
+  },
+  "perFeatureExport": {
+    "title": "Export feature images",
+    "description": "Save a cropped map image, optional geometry mask, and bounding box metadata for each feature in a vector layer as a ZIP archive.",
+    "layerLabel": "Vector layer",
+    "layerPlaceholder": "Select a vector layer",
+    "noLayers": "Add a GeoJSON vector layer to export feature images.",
+    "scopeLabel": "Features to export",
+    "scopeAll": "All features ({{count}})",
+    "scopeSelected": "Selected features ({{count}})",
+    "filenameFieldLabel": "Filename attribute field",
+    "filenameFieldDefault": "Default (feature_0001)",
+    "imageSizeLabel": "Image size (px)",
+    "widthLabel": "Width",
+    "heightLabel": "Height",
+    "paddingLabel": "Bounding box padding (%)",
+    "maxFeaturesLabel": "Max features (optional)",
+    "maxFeaturesPlaceholder": "All",
+    "includeMask": "Include mask PNG (<name>_mask.png)",
+    "maskModeLabel": "Mask style",
+    "maskModeBinary": "Binary mask (white on black)",
+    "maskModeCutout": "RGBA cutout (transparent outside)",
+    "includeBboxJson": "Include bounding box metadata (<name>_bbox.json)",
+    "summary_one": "Ready to export {{count}} feature ({{width}} × {{height}} px) to a ZIP archive.",
+    "summary_other": "Ready to export {{count}} features ({{width}} × {{height}} px) to a ZIP archive.",
+    "skippedNote_one": "{{count}} feature with missing or empty geometry will be skipped.",
+    "skippedNote_other": "{{count}} features with missing or empty geometry will be skipped.",
+    "largeWarning": "Exporting {{count}} features may take a while and use significant browser memory. Consider selecting a subset or setting a max feature limit.",
+    "progress": "Exporting {{current}} / {{total}}…",
+    "packaging": "Packaging ZIP archive…",
+    "exportButton": "Export ZIP",
+    "success_one": "Exported {{count}} feature image to {{filename}}.",
+    "success_other": "Exported {{count}} feature images to {{filename}}.",
+    "cancelled": "Export cancelled. Map view restored.",
+    "errors": {
+      "noLayer": "Select a vector layer to export.",
+      "noFeatures": "The selected layer has no valid features to export.",
+      "mapNotReady": "Per-feature image export requires a 2D map view.",
+      "invalidSize": "Enter image dimensions between {{min}} and {{max}} pixels.",
+      "invalidPadding": "Enter a padding percentage between 0 and {{max}}.",
+      "invalidMaxFeatures": "Enter a positive whole number for max features, or leave it blank.",
+      "exportFailed": "Could not export feature images."
+    }
+  },
+  "appControls": {
+    "title": "App Controls",
+    "updating": "Updating linked layers…",
+    "liveBadge_one": "{{count}} live",
+    "liveBadge_other": "{{count}} live",
+    "liveLayersHint_one": "{{count}} reactive layer updates automatically when inputs or controls change.",
+    "liveLayersHint_other": "{{count}} reactive layers update automatically when inputs or controls change.",
+    "resetDefaults": "Reset controls to defaults",
+    "addParameter": "Add parameter control",
+    "removeParameter": "Remove parameter",
+    "enabled": "Enabled",
+    "disabled": "Disabled",
+    "captureAoiView": "Use current map view",
+    "updateAoiView": "Update from map view",
+    "clearAoi": "Clear",
+    "labelPlaceholder": "e.g. Buffer Radius",
+    "idPlaceholder": "e.g. buffer_km",
+    "typeLabel": "Control type",
+    "optionsPlaceholder": "e.g. km, miles",
+    "fields": {
+      "label": "Label",
+      "id": "ID (optional)",
+      "options": "Options (comma-separated)",
+      "min": "Min",
+      "max": "Max",
+      "step": "Step",
+      "unit": "Unit",
+      "default": "Default"
+    },
+    "startDateLabel": "Start date",
+    "endDateLabel": "End date",
+    "dateStartLabel": "{{label}} start",
+    "dateEndLabel": "{{label}} end",
+    "create": "Create",
+    "emptyHint": "Add sliders, dropdowns, toggles, date ranges, or AOI controls to build a reactive map app.",
+    "types": {
+      "number": "Number slider",
+      "select": "Dropdown",
+      "boolean": "Toggle",
+      "dateRange": "Date range",
+      "aoi": "Area of interest"
+    },
+    "errorLabelRequired": "Enter a label for the parameter.",
+    "errorInvalidId": "ID must start with a letter or underscore and use letters, digits, underscores, or hyphens.",
+    "errorDuplicateId": "Parameter \"{{id}}\" already exists.",
+    "errorInvalidRange": "Max must be greater than or equal to Min.",
+    "errorOptionsRequired": "Enter at least one option.",
+    "errorDatesRequired": "Enter both start and end dates.",
+    "errorDateOrder": "End date must be on or after start date.",
+    "errors": {
+      "noDerivation": "Layer \"{{layer}}\" has no reactive derivation.",
+      "unknownTool": "Unknown vector tool \"{{tool}}\".",
+      "sqlNoGeometry": "SQL derivation for \"{{layer}}\" did not return a geometry column.",
+      "sqlRemoteDisallowed": "Reactive SQL derivation for \"{{layer}}\" cannot access external files or remote URLs automatically.",
+      "sqlInputsChanged": "Parameters or source layers changed while refreshing the query. Please click Add as query layer again.",
+      "modelNotFound": "Model \"{{model}}\" not found for reactive layer \"{{layer}}\".",
+      "modelUnsupportedProvider": "Reactive model execution only supports vector tools (got {{provider}}).",
+      "modelMissingOutput": "Model \"{{model}}\" did not emit output \"{{output}}\".",
+      "modelFailed": "{{message}}",
+      "unsupportedDerivation": "Unsupported layer derivation kind.",
+      "upstreamFailed": "Skipped because upstream layer \"{{upstream}}\" failed.",
+      "missingInputLayer": "An input layer of \"{{layer}}\" is no longer in the project.",
+      "circularDependency": "Circular reactive dependency detected.",
+      "blockedByCycle": "Blocked by an upstream circular reactive dependency."
+    }
+  },
+  "workspaceModes": {
+    "switcherAriaLabel": "Switch workspace mode",
+    "switcherTitle": "Switch workspace mode",
+    "switcherDefault": "Workspace",
+    "menuHeading": "Workspace modes",
+    "commandGroup": "Workspace",
+    "switchCommand": "Switch workspace: {{mode}}",
+    "explorer": {
+      "label": "Explorer",
+      "description": "Clean map canvas with essential file and web-layer controls."
+    },
+    "analyst": {
+      "label": "Analyst",
+      "description": "SQL, spatial processing, cloud tables, and attribute workflows."
+    },
+    "cartographer": {
+      "label": "Cartographer",
+      "description": "Symbology, labels, print layouts, and story maps."
+    },
+    "threeDRemoteSensing": {
+      "label": "3D & remote sensing",
+      "description": "COGs, Zarr, STAC, LiDAR, 3D tiles, and terrain analysis."
+    },
+    "field": {
+      "label": "Field",
+      "description": "GPS tracks, geotagged photos, offline tiles, and compact panels."
+    },
+    "developer": {
+      "label": "Developer",
+      "description": "Full toolset with diagnostics, plugins, and all data sources."
+    }
+  },
+  "smartDropCard": {
+    "ariaLabel": "Auto-cartography summary and quick style controls",
+    "summaryLine": "{{features}} · {{fields}} · {{geometry}}",
+    "featureCount_one": "{{count}} feature",
+    "featureCount_other": "{{count}} features",
+    "fieldCount_one": "{{count}} field",
+    "fieldCount_other": "{{count}} fields",
+    "dismiss": "Dismiss summary",
+    "opacity": "Opacity",
+    "pointSize": "Point size",
+    "strokeWidth": "Stroke width",
+    "colorRamp": "Color ramp",
+    "labels": "Labels",
+    "reset": "Reset",
+    "modes": {
+      "single": "Single",
+      "categorized": "Categorized",
+      "graduated": "Graduated",
+      "heatmap": "Heatmap"
+    },
+    "geometry": {
+      "point": "points",
+      "line": "lines",
+      "polygon": "polygons",
+      "mixed": "mixed geometries"
+    },
+    "ramps": {
+      "viridis": "Viridis",
+      "plasma": "Plasma",
+      "blues": "Blues",
+      "rdbu": "RdBu",
+      "spectral": "Spectral"
     }
   }
 }

@@ -8,14 +8,17 @@ import {
   createPointerElevationResolver,
   effectiveLayerRenderState,
   getActiveEllipsoid,
+  getGeoArrowColumnValue,
   IDENTIFY_ALL_LAYERS_ID,
   identifyAllIncludes,
   isDuckDBQueryLayer,
   isMapClickClaimed,
   isPopupClickEnabled,
-  isPopupHoverEnabled,
+  comparePinFor,
+  wantsHoverTooltip,
   NETCDF_IMAGE_SOURCE_KIND,
   resolveLayerCapabilities,
+  resolveLayerGeoArrow,
   resolvePopupMaxWidth,
   useAppStore,
   type GeoLibreLayer,
@@ -36,6 +39,8 @@ import { isGlobeControlToggleClick } from "./globe-control-toggle";
 import { createGlobalIdentifyHitDeduper } from "./identify-all";
 import {
   duckDBBridge,
+  elevation3dBridge,
+  isElevation3dVectorLayer,
   fetchServiceIdentifyProperties,
   isAbortError,
   isBridgedRasterIdentifyLayer,
@@ -73,6 +78,7 @@ import {
 } from "./map-identify-lifecycle";
 import { applySelectionHighlight, resolveHighlightIds, selectionFitKey } from "./map-selection";
 import { createMapResizeScheduler } from "./map-resize";
+import { useBasemapLabelLanguage } from "./use-basemap-label-language";
 import { type MapDiagnosticEvent, summarizeDiagnosticTile } from "./map-diagnostic";
 import "maplibre-gl/dist/maplibre-gl.css";
 import "maplibre-gl-layer-control/style.css";
@@ -128,16 +134,56 @@ function createIdentifyMessagePopupElement(layerName: string, message: string): 
 
 function findFeatureId(layer: GeoLibreLayer, feature: maplibregl.MapGeoJSONFeature): string | null {
   if (feature.id != null) return String(feature.id);
-  if (!layer.geojson) return null;
-
   const properties = feature.properties ?? {};
   const propertyKeys = Object.keys(properties);
-  const index = layer.geojson.features.findIndex((candidate) => {
-    const candidateProperties = candidate.properties ?? {};
-    return propertyKeys.every((key) => candidateProperties[key] === properties[key]);
-  });
 
-  return index >= 0 ? String(layer.geojson.features[index].id ?? index) : null;
+  if (layer.geojson) {
+    const index = layer.geojson.features.findIndex((candidate) => {
+      const candidateProperties = candidate.properties ?? {};
+      return propertyKeys.every((key) => candidateProperties[key] === properties[key]);
+    });
+
+    return index >= 0 ? String(layer.geojson.features[index].id ?? index) : null;
+  }
+
+  const batch = resolveLayerGeoArrow(layer);
+  if (!batch) return null;
+  if (batch.columns) {
+    const colIndex = new Map<string, number>();
+    for (let i = 0; i < batch.columns.names.length; i++) {
+      colIndex.set(batch.columns.names[i], i);
+    }
+    const matchedCols = propertyKeys.map((key) => {
+      const idx = colIndex.get(key);
+      return [key, idx !== undefined ? batch.columns!.columns[idx] : undefined] as const;
+    });
+    for (let index = 0; index < batch.featureCount; index++) {
+      let matched = true;
+      for (let c = 0; c < matchedCols.length; c++) {
+        const [key, column] = matchedCols[c];
+        const value = column ? getGeoArrowColumnValue(column, index) : undefined;
+        if (value !== properties[key]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        const rawId = batch.featureIds ? batch.featureIds[index] : undefined;
+        return String(rawId ?? index);
+      }
+    }
+    return null;
+  }
+  if (batch.properties) {
+    for (let index = 0; index < batch.featureCount; index++) {
+      const candidateProperties = batch.properties[index] ?? {};
+      if (propertyKeys.every((key) => candidateProperties[key] === properties[key])) {
+        const rawId = batch.featureIds ? batch.featureIds[index] : undefined;
+        return String(rawId ?? index);
+      }
+    }
+  }
+  return null;
 }
 
 function recordFromUnknown(value: unknown): Record<string, unknown> | null {
@@ -237,10 +283,12 @@ export const MapCanvas = memo(function MapCanvas({
   const basemapVisible = useAppStore((s) => s.basemapVisible);
   const basemapOpacity = useAppStore((s) => s.basemapOpacity);
   const blankBackgroundColor = useAppStore((s) => s.blankBackgroundColor);
+  const basemapLabelLanguage = useBasemapLabelLanguage();
   const mapPreferences = useAppStore((s) => s.preferences.map);
   const mapView = useAppStore((s) => s.mapView);
   const layers = useAppStore((s) => s.layers);
   const hoverTooltipsEnabled = useAppStore((s) => s.hoverTooltipsEnabled);
+  const comparePinLayerId = useAppStore((s) => s.comparePin?.layerId ?? null);
   const layerGroups = useAppStore((s) => s.layerGroups);
   const layerGroupsRef = useRef(layerGroups);
   // Read by the photo-popup effect, which rebinds only on photo-layer changes.
@@ -478,6 +526,10 @@ export const MapCanvas = memo(function MapCanvas({
   }, [basemapOpacity]);
 
   useEffect(() => {
+    controller.current?.setBasemapLabelLanguage(basemapLabelLanguage);
+  }, [basemapLabelLanguage]);
+
+  useEffect(() => {
     controller.current?.setBlankBackgroundColor(blankBackgroundColor);
     if (blankBackgroundColor !== null || typeof MutationObserver === "undefined") return;
     const observer = new MutationObserver(() => controller.current?.setBlankBackgroundColor(null));
@@ -664,6 +716,19 @@ export const MapCanvas = memo(function MapCanvas({
           };
           if (!acceptHit(hit.layer.id, hit.featureId, feature)) continue;
           hits.push(hit);
+        }
+
+        // Nor do vector layers drawn in 3D.
+        for (const candidate of eligibleLayers) {
+          if (!isElevation3dVectorLayer(candidate)) continue;
+          const result = elevation3dBridge()?.identifyLayerAtPoint?.(candidate.id, event.point);
+          if (!result) continue;
+          hits.push({
+            layer: candidate,
+            properties: result.properties,
+            feature: result.feature,
+            featureId: result.featureId,
+          });
         }
 
         // DuckDB query layers draw through deck.gl, so they own no MapLibre
@@ -1132,6 +1197,35 @@ export const MapCanvas = memo(function MapCanvas({
         return;
       }
 
+      if (isElevation3dVectorLayer(layer)) {
+        const result = elevation3dBridge()?.identifyLayerAtPoint?.(layer.id, event.point);
+        if (!result) {
+          clearIdentifyResult();
+          return;
+        }
+        const content = createIdentifyPopupElement(
+          layer.name,
+          result.properties,
+          result.featureId,
+          {
+            popup: layer.popup,
+            fieldVisibility: layer.fieldVisibility,
+            feature: result.feature,
+            zoom: map.getZoom(),
+          },
+        );
+        const editRow = createIdentifyEditActionsElement(
+          layer,
+          result.featureId,
+          identifyEditActionsRef.current,
+          identifyAllLabels,
+          () => removeIdentifyPopup(),
+        );
+        if (editRow) content.firstElementChild?.after(editRow);
+        showResolvedHitPopup(content, result.featureId);
+        return;
+      }
+
       const queryLayerIds = identifyStyleLayerIds(layer).filter((id) => map.getLayer(id));
       if (queryLayerIds.length === 0) {
         clearIdentifyResult();
@@ -1302,28 +1396,31 @@ export const MapCanvas = memo(function MapCanvas({
 
   // Hover tooltips (#2113): a lightweight tip following the pointer over the
   // layers whose author turned one on, showing the fields they flagged for
-  // hover. Keyed on the ids AND the popup blocks, so editing the tooltip's
-  // fields in the Style panel rebinds immediately.
-  const hoverTooltipKey = useMemo(
-    () =>
-      !hoverTooltipsEnabled
-        ? ""
-        : layers
-            // Group-aware, like the Identify handler and the selection query: a
-            // layer whose own switch is on can still be hidden by its group, and
-            // binding pointer handlers to it would be binding to something the
-            // user cannot see. `applyGroupEffects` also sets the synced MapLibre
-            // layer's visibility to `none`, so nothing fires today either way —
-            // this keeps the two from drifting if that ever stops being true.
-            .filter(
-              (layer) =>
-                effectiveLayerRenderState(layer, layerGroups).visible &&
-                isPopupHoverEnabled(layer.popup),
-            )
-            .map((layer) => `${layer.id}\u0000${JSON.stringify(layer.popup ?? {})}`)
-            .join("\u0001"),
-    [layers, layerGroups, hoverTooltipsEnabled],
-  );
+  // hover, and over the layer of a feature pinned for comparison, showing how
+  // the hovered feature differs. Keyed on the ids AND the popup blocks, so
+  // editing the tooltip's fields in the Style panel rebinds immediately.
+  const hoverTooltipKey = useMemo(() => {
+    const state = {
+      hoverTooltipsEnabled,
+      comparePin: comparePinLayerId ? useAppStore.getState().comparePin : null,
+    };
+    return (
+      layers
+        // Group-aware, like the Identify handler and the selection query: a
+        // layer whose own switch is on can still be hidden by its group, and
+        // binding pointer handlers to it would be binding to something the
+        // user cannot see. `applyGroupEffects` also sets the synced MapLibre
+        // layer's visibility to `none`, so nothing fires today either way —
+        // this keeps the two from drifting if that ever stops being true.
+        .filter(
+          (layer) =>
+            effectiveLayerRenderState(layer, layerGroups).visible &&
+            wantsHoverTooltip(layer, state),
+        )
+        .map((layer) => `${layer.id}\u0000${JSON.stringify(layer.popup ?? {})}`)
+        .join("\u0001")
+    );
+  }, [layers, layerGroups, hoverTooltipsEnabled, comparePinLayerId]);
 
   useEffect(() => {
     const map = controller.current?.getMap();
@@ -1378,16 +1475,19 @@ export const MapCanvas = memo(function MapCanvas({
       }
       // Read the layer from the store rather than from a captured array, so an
       // edit to the tooltip's fields shows on the very next pointer move.
-      const layer = useAppStore.getState().layers.find((item) => item.id === next.layerId);
-      if (!layer) {
+      const state = useAppStore.getState();
+      const layer = state.layers.find((item) => item.id === next.layerId);
+      if (!layer || !wantsHoverTooltip(layer, state)) {
         removeTooltip();
         return;
       }
+      const pin = comparePinFor(layer.id, state);
       const content = createHoverTooltipElement(layer.name, next.feature.properties ?? {}, {
         popup: layer.popup,
         fieldVisibility: layer.fieldVisibility,
         feature: next.feature,
         zoom: map.getZoom(),
+        compare: pin ? { pin, labels: identifyLabelsRef.current.compare } : null,
       });
       if (!content) {
         removeTooltip();
@@ -1417,10 +1517,10 @@ export const MapCanvas = memo(function MapCanvas({
 
     /** Build the pointer handler for one hovered layer. */
     const moveHandlerFor = (layerId: string) => (event: maplibregl.MapLayerMouseEvent) => {
-      // A selection gesture owns the pointer while it draws, and the Identify
-      // crosshair means the user is about to click for the full popup: neither
-      // wants a tip trailing the cursor.
-      if (featureSelectionActive.current || useAppStore.getState().identifyLayerId) {
+      // A selection gesture owns the pointer while it draws, so it does not
+      // want a tip trailing the cursor. Identify mode still allows hover tips
+      // so users can preview a feature before clicking for the full popup.
+      if (featureSelectionActive.current) {
         removeTooltip();
         return;
       }
@@ -1464,26 +1564,31 @@ export const MapCanvas = memo(function MapCanvas({
     };
 
     bind();
+    // Clicking a feature opens its Identify popup, so clear any hover tip on
+    // click instead of leaving it sitting beside the newly opened popup.
+    // Moving off the canvas (e.g. onto an open Identify popup or side panel)
+    // does not always fire layer `mouseleave`, so clear on map `mouseout` too.
+    map.on("click", removeTooltip);
+    map.on("mouseout", removeTooltip);
     // syncLayers creates the style layers and then dispatches this event, so
     // re-bind on it to catch layers that did not exist yet on the first run.
     window.addEventListener("geolibre-layer-labels-change", bind);
-    // A selection gesture takes the pointer the same way Identify does, and can
-    // be armed from a menu with the cursor sitting still on a hovered feature.
+    // A selection gesture takes the pointer and can be armed from a menu with
+    // the cursor sitting still on a hovered feature.
     window.addEventListener(FEATURE_SELECTION_BEGIN_EVENT, removeTooltip);
-    // Identify is armed from the toolbar, with no pointer event to hide a tip
-    // that is already open. `mouseleave` does not fire under a motionless
-    // cursor, so without this the tooltip would sit there while the Identify
-    // popup opened beside it. Same off->on guard as the photo-popup effect:
-    // this listener runs on every store change, so testing the current value
-    // alone would keep clearing a tip the user is still reading.
-    const unsubscribeIdentify = useAppStore.subscribe((state, prev) => {
-      if (state.identifyLayerId && !prev.identifyLayerId) removeTooltip();
+    // A pin change re-keys this effect only when it changes which layers want a
+    // tip, so a comparison could outlive "Stop comparing" (or show the old pin)
+    // under a motionless cursor. Drop it; the next move draws the right tip.
+    const unsubscribeCompare = useAppStore.subscribe((state, prev) => {
+      if (state.comparePin !== prev.comparePin) removeTooltip();
     });
 
     return () => {
+      map.off("click", removeTooltip);
+      map.off("mouseout", removeTooltip);
       window.removeEventListener("geolibre-layer-labels-change", bind);
       window.removeEventListener(FEATURE_SELECTION_BEGIN_EVENT, removeTooltip);
-      unsubscribeIdentify();
+      unsubscribeCompare();
       unbind();
       removeTooltip();
     };

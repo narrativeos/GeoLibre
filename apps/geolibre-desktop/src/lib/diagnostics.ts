@@ -100,6 +100,24 @@ function isBenignConsoleWarning(args: unknown[]): boolean {
   );
 }
 
+// MapLibre warns once for each image a style asks for that neither its sprite
+// nor the image resolver provides: OpenFreeMap Liberty, the default basemap,
+// names POI icons its sprite lacks ("office", "bicycle_parking"), so every
+// street-level view adds a few. The map draws those labels without an icon, and
+// the warning also fires when a `styleimagemissing` listener adds the image right
+// after it. Neither is something the user can act on, so it is recorded as info:
+// listed in the panel, not counted in the status bar. The text mirrors
+// MapLibre's `ImageManager` warning (src/render/image_manager.ts); if upstream
+// rewords it, these entries fall back to counting as warnings. The `s` flag lets
+// a data-driven image name contain a line break.
+const MISSING_STYLE_IMAGE_WARNING =
+  /^Image ".*" could not be loaded\. Please make sure you have added the image/s;
+
+/** Whether a console.warn message is recorded as info rather than a warning. */
+function isInformationalConsoleWarning(args: unknown[]): boolean {
+  return typeof args[0] === "string" && MISSING_STYLE_IMAGE_WARNING.test(args[0]);
+}
+
 // Client-only header that marks a non-ok response as an expected status rather
 // than an error. The diagnostics wrapper strips it before forwarding.
 export const OPTIONAL_RESOURCE_HEADER = "x-geolibre-optional-resource";
@@ -224,7 +242,18 @@ function createSnapshot(nextRecords: DiagnosticRecord[]): DiagnosticsSnapshot {
 
 function emitChange(): void {
   snapshot = createSnapshot(records);
-  for (const listener of listeners) listener();
+  for (const listener of [...listeners]) {
+    try {
+      // A void callback may still return a promise. Observe its rejection without
+      // delaying notification or changing the recorded operation's outcome.
+      const returned: unknown = listener();
+      if (returned && typeof returned === "object" && "then" in returned)
+        void Promise.resolve(returned).catch(() => {});
+    } catch {
+      // Observers must not change the outcome of the operation being recorded.
+      // Logging here could reenter diagnostic notification.
+    }
+  }
 }
 
 function truncate(value: string): string {
@@ -332,7 +361,8 @@ function requestMethod(
   ).toUpperCase();
 }
 
-function subscribe(listener: () => void): () => void {
+/** Observe snapshot changes without coupling operation outcomes to observers. */
+export function subscribeDiagnostics(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
 }
@@ -401,7 +431,7 @@ export function setCaptureNetworkInfo(enabled: boolean): void {
 }
 
 export function useDiagnosticsSnapshot(): DiagnosticsSnapshot {
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  return useSyncExternalStore(subscribeDiagnostics, getSnapshot, getSnapshot);
 }
 
 /**
@@ -425,6 +455,8 @@ export interface NetworkResponseObservation {
   url: string;
   method: string;
   status: number;
+  /** Optional `X-GeoLibre-Broker-Status` header from a credential broker. */
+  brokerStatus?: string | null;
 }
 
 const networkResponseObservers = new Set<(observation: NetworkResponseObservation) => void>();
@@ -527,7 +559,14 @@ export function installDiagnosticsCapture(): () => void {
         status: response.status,
         url,
       });
-      if (!opaque) emitNetworkResponse({ url, method, status: response.status });
+      if (!opaque) {
+        emitNetworkResponse({
+          url,
+          method,
+          status: response.status,
+          brokerStatus: response.headers?.get("x-geolibre-broker-status") ?? null,
+        });
+      }
       return response;
     } catch (error) {
       const isAbort =
@@ -594,7 +633,7 @@ export function installDiagnosticsCapture(): () => void {
     try {
       appendDiagnostic({
         category: "console",
-        level: "warning",
+        level: isInformationalConsoleWarning(args) ? "info" : "warning",
         message: formatConsoleArgs(args) || "console.warn",
       });
     } finally {

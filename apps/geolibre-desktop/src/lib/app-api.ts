@@ -1,5 +1,5 @@
 /**
- * The host side of the public plugin API: the {@link GeoLibreAppAPI} object
+ * The host side of the public plugin API: the `GeoLibreAppAPI` object
  * handed to every plugin's `activate`/`deactivate`/state hooks.
  *
  * Everything the API reaches through the `@geolibre/plugins` and `@geolibre/map`
@@ -13,8 +13,10 @@
  */
 import type * as Proj4 from "proj4";
 import {
+  assertImportedDocumentCopiesAvailable,
   clearExternalNativePaintBridge,
   setExternalNativePaintBridge,
+  rebaseImportedDocumentLayer,
   useAppStore,
   type AppState,
   explainS3ReadError,
@@ -30,11 +32,13 @@ import type {
   GeoLibreControlPanelId,
   GeoLibreMeasureOptions,
   GeoLibreMinimapOptions,
+  GeoLibrePMTilesLayerOptions,
   GeoLibreDeckGL,
   GeoLibreDownloadFolder,
   GeoLibreEditSessionChange,
   GeoLibreExternalNativeLayerRegistration,
   GeoLibreFileDialogOptions,
+  GeoLibreIcebergLayerOptions,
   GeoLibrePointCloudLayerOptions,
   GeoLibreRasterWindowOptions,
   GeoLibreTileLayerOptions,
@@ -83,9 +87,12 @@ import { createPluginLayerStyleActions } from "./plugin-layer-style";
 import { createPluginLayerVisibilityActions } from "./plugin-layer-visibility";
 import { createPluginLocaleApi, type PluginLocaleI18n } from "./plugin-locale";
 import { createPluginMapCrsApi } from "./plugin-map-crs";
+import { registerPluginMapProtocol } from "./plugin-map-protocol";
 import { createPluginHttpSend, createPluginNativeFetch } from "./plugin-native-fetch";
 import { authorizeInPopup, getPluginOAuthRedirectUri } from "./plugin-oauth";
 import { openProjectFromUrlForPlugin } from "./plugin-open-project";
+import { addPluginIcebergLayer } from "./plugin-iceberg-layer";
+import { addPluginPMTilesLayer } from "./plugin-pmtiles-layer";
 import { addPluginPointCloudLayer } from "./plugin-point-cloud-layer";
 import {
   clearLayerRequestHeaders,
@@ -168,6 +175,21 @@ export interface AppApiHost extends Pick<
   | "addLidarLayerFromUrl"
   | "addLidarLayerFromBytes"
 > {
+  /** The Time Slider calls behind the plugin API's timeline methods. */
+  getTimelineState: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["getTimelineState"]>;
+  /** Takes the owner plugin id as a trailing argument, which the plugin manager's scope injects. */
+  onTimelineChange: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["onTimelineChange"]>;
+  setTimelineTime: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["setTimelineTime"]>;
+  setTimelinePlaying: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["setTimelinePlaying"]>;
+  /**
+   * Sets one plugin's layers on the shared interleaved deck.gl overlay (see
+   * `plugins/shared-deck-overlay`), creating the overlay through `app` on first use.
+   */
+  setPluginDeckLayers: (
+    app: GeoLibrePlugins.GeoLibreAppAPI,
+    ownerPluginId: string,
+    layers: Parameters<NonNullable<GeoLibrePlugins.GeoLibreAppAPI["setDeckLayers"]>>[0],
+  ) => void;
   /** Metadata needed to decide whether the edit session supports the engine. */
   maplibreGeoEditorPlugin: Parameters<PluginsModule["isPluginEngineSupported"]>[0];
   /** The shared plugin manager, for `activatePlugin`/`deactivatePlugin`. */
@@ -262,7 +284,7 @@ function activeMapTool(
 }
 
 /**
- * Builds the {@link GeoLibreAppAPI} object handed to plugins.
+ * Builds the `GeoLibreAppAPI` object handed to plugins.
  *
  * Each call returns a fresh object; members read the store and the map engine
  * lazily (`mapControllerRef.current` is dereferenced per call), so an API built
@@ -404,6 +426,8 @@ export function createAppAPI(
       ),
     addVectorTileLayer: (name: string, url: string, options: GeoLibreVectorTileLayerOptions) =>
       addPluginVectorTileLayer(name, url, options),
+    addPMTilesLayer: (name: string, url: string, options?: GeoLibrePMTilesLayerOptions) =>
+      addPluginPMTilesLayer(name, url, options),
     setLayerRequestHeaders: (layerId: string, headers: Record<string, string> | null) =>
       setPluginLayerRequestHeaders(layerId, headers),
     setUrlRequestHeaders: (urlPrefix: string, headers: Record<string, string> | null) =>
@@ -537,6 +561,7 @@ export function createAppAPI(
           ? { spatialDimensions: options.spatialDimensions }
           : {}),
         ...(options?.headers !== undefined ? { headers: options.headers } : {}),
+        ...(options?.icechunk !== undefined ? { icechunk: options.icechunk } : {}),
         beforeLayerId: options?.beforeLayerId ?? null,
       }),
     setZarrLayerSelector: (layerId: string, selector: Record<string, number | string>) =>
@@ -628,6 +653,8 @@ export function createAppAPI(
       source: string | File | ArrayBuffer | Uint8Array,
       options?: GeoLibrePointCloudLayerOptions,
     ) => addPluginPointCloudLayer(api, host, source, options),
+    addIcebergLayer: (url: string, options?: GeoLibreIcebergLayerOptions) =>
+      addPluginIcebergLayer(mapControllerRef, url, options),
     resolvePluginAssetUrl: resolvePluginAssetUrlForLoadedPlugin,
     readPluginAsset: readPluginAssetForLoadedPlugin,
     activatePlugin: async (pluginId: string, state?: unknown) => {
@@ -652,6 +679,15 @@ export function createAppAPI(
       host.persistProjectPluginState(before);
       return !manager.isActive(pluginId);
     },
+    getTimelineState: host.getTimelineState,
+    onTimelineChange: host.onTimelineChange,
+    setTimelineTime: host.setTimelineTime,
+    setTimelinePlaying: host.setTimelinePlaying,
+    // The host's concrete impl takes the owner id as a trailing argument, which
+    // the plugin manager's per-plugin scope injects (see scopeAppToPlugin).
+    setDeckLayers: ((layers, ownerPluginId?: string) => {
+      if (ownerPluginId) host.setPluginDeckLayers(api, ownerPluginId, layers);
+    }) as GeoLibrePlugins.GeoLibreAppAPI["setDeckLayers"],
     queryOvertureFeatures: host.queryOvertureFeatures,
     ...createPluginLayerGroupActions(),
     ...createPluginLayerStyleActions(),
@@ -664,6 +700,7 @@ export function createAppAPI(
     },
     getViewBounds: () => mapControllerRef?.current?.getViewBounds() ?? null,
     getMap: () => mapControllerRef?.current?.getMap() ?? null,
+    registerMapProtocol: registerPluginMapProtocol,
     readRasterWindow: (layerId: string, options: GeoLibreRasterWindowOptions) =>
       host.readRasterWindow(layerId, options),
     getMapRenderer: () => useAppStore.getState().primaryRenderer,
@@ -914,7 +951,9 @@ export function createAppAPI(
     registerExternalNativeLayer: (registration: GeoLibreExternalNativeLayerRegistration) => {
       const state = useAppStore.getState();
       const existing = state.layers.find((layer) => layer.id === registration.id);
-      const layer = createExternalNativeStoreLayer(registration, existing);
+      const incoming = createExternalNativeStoreLayer(registration, existing);
+      assertImportedDocumentCopiesAvailable([incoming], state.nativeDocumentCopyError);
+      const layer = rebaseImportedDocumentLayer(incoming, state.nativeDocumentCopyRoot);
       // A re-registration that omits paintBridge drops the previous one, so the
       // plugin owns the bridge the same way it owns `style`/`source`. Set it
       // before the store write so the first sync already sees it.

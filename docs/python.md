@@ -215,8 +215,61 @@ Map(
     height="800px",
     app_layout="embed",  # "embed" (compact UI), "full" (desktop UI), or "maponly"
     theme="light",       # "light" or "dark"
+    toolbar=True,        # top toolbar and its menus
+    layer_panel=True,    # Layers panel
+    style_panel=True,    # Style (symbology) panel
+    status_bar=True,     # bottom status bar
 )
 ```
+
+### Show or hide parts of the UI
+
+`toolbar`, `layer_panel`, `style_panel`, and `status_bar` each take `True` (show),
+`False` (hide), or `None` (the default: keep the layout's default and the
+viewer's saved settings). For example, a map with menus but no side panels:
+
+```python
+m = Map(layer_panel=False, style_panel=False)
+```
+
+They are also traits, so changing one on a displayed map reloads the app with
+the new chrome and replays the project into it:
+
+```python
+m.toolbar = False
+```
+
+A reload starts the app fresh, so change these between interactions rather than
+mid-edit: a UI edit from the last moment before the change may not have synced
+back to Python yet, and a `get_*` query still waiting on the old app times out.
+
+`app_layout="maponly"` hides all chrome no matter what these say. Exports from
+`to_html()` carry the same settings.
+
+Each option, plus `app_layout`, `theme`, and `renderer`, falls back to an environment
+variable when it is not passed, so a deployment can set the look of every map
+without changing notebook code. An explicit argument always wins.
+
+| Argument      | Environment variable   | Values                                                          |
+| ------------- | ---------------------- | --------------------------------------------------------------- |
+| `toolbar`     | `GEOLIBRE_TOOLBAR`     | `true`/`false`, `1`/`0`, `on`/`off`, `yes`/`no`, `show`/`hide` |
+| `layer_panel` | `GEOLIBRE_LAYER_PANEL` | as above                                                        |
+| `style_panel` | `GEOLIBRE_STYLE_PANEL` | as above                                                        |
+| `status_bar`  | `GEOLIBRE_STATUS_BAR`  | as above                                                        |
+| `app_layout`  | `GEOLIBRE_APP_LAYOUT`  | `embed`, `full`, or `maponly`                                   |
+| `theme`       | `GEOLIBRE_THEME`       | `light` or `dark`                                               |
+| `renderer`    | `GEOLIBRE_RENDERER`    | `maplibre`, `cesium`, `mapbox`, or `arcgis`                     |
+
+```bash
+export GEOLIBRE_LAYER_PANEL=hide
+export GEOLIBRE_STYLE_PANEL=hide
+jupyter lab
+```
+
+An unrecognized value for one of the four toggles is ignored with a warning; an
+invalid `GEOLIBRE_APP_LAYOUT`, `GEOLIBRE_THEME`, or `GEOLIBRE_RENDERER` raises
+`ValueError`. To switch the rendering engine of a displayed map, call
+`m.set_renderer("cesium")`.
 
 ## Interactive scripting
 
@@ -298,7 +351,7 @@ m.on_layer_change(lambda e: print("layers", e["layerIds"]))
 
 | Method | Description |
 | --- | --- |
-| `Map(center, zoom, basemap=, renderer=, height=, app_layout=, layout=, theme=, server_proxy=)` | Create a map. `app_layout` picks the app chrome; `layout` takes an `ipywidgets.Layout`, as on any widget, and its `height` also sizes the map. Passing a chrome string as `layout=` still works but is deprecated. |
+| `Map(center, zoom, basemap=, renderer=, height=, app_layout=, layout=, theme=, server_proxy=, toolbar=, layer_panel=, style_panel=, status_bar=)` | Create a map. `app_layout` picks the app chrome, and `toolbar`/`layer_panel`/`style_panel`/`status_bar` show or hide single parts of it (see [Show or hide parts of the UI](#show-or-hide-parts-of-the-ui)); `layout` takes an `ipywidgets.Layout`, as on any widget, and its `height` also sizes the map. Passing a chrome string as `layout=` still works but is deprecated. |
 | `add_geojson(data, name=, **style)` | Add GeoJSON from a dict, file path, URL, JSON string, or GeoDataFrame. |
 | `add_gdf(gdf, name=, column=None, **style)` | Add a GeoDataFrame, optionally as a choropleth. |
 | `add_csv(data, x="longitude", y="latitude", name=, **style)` / `add_xy_data(...)` | Add points from a CSV path, URL, text, DataFrame, or row mappings. |
@@ -337,8 +390,9 @@ m.on_layer_change(lambda e: print("layers", e["layerIds"]))
 | `add_czml(url=None, name=, data=, source_path=, **style)` | Add a CZML (Cesium Language) dynamic 3D scene by URL or inline packets: orbits, vehicle tracks, moving models. Renders on the 3D globe, which follows the document's clock. |
 | `add_cesium_kml(url=None, name=, data=, source_path=, **style)` | Native KML/KMZ on the globe with document styles and overlays. Supply a URL, inline XML, or a KMZ data URL; use `add_kml` for vector conversion. |
 | `add_video(urls, coordinates, name=, **style)` | Add a georeferenced video (four `[lng, lat]` corners). |
-| `add_arcgis_layer(url, name=, service=, sublayers=, rendering_rule=, max_features=, bounds=, attribution=, **style)` | Add an ArcGIS REST MapServer or ImageServer (`service="map"`/`"image"`, raster tiles from the export endpoint) or a FeatureServer layer (`service="feature"`, features in view loaded when the project opens with the MapLibre renderer). |
-| `add_zarr(url, variable, name=, selector=, clim=, colormap=, bounds=, crs=, spatial_dimensions=, **style)` | Add one variable of a Zarr data cube, drawn by the app's Zarr control. Icechunk and local stores cannot be saved in a project. |
+| `add_arcgis_layer(url, name=, service=, tiled=False, sublayers=, rendering_rule=, max_features=, bounds=, attribution=, **style)` | Add an ArcGIS REST MapServer or ImageServer (`service="map"`/`"image"`, dynamic export or a validated public image cache with `tiled=True`) or a FeatureServer layer (`service="feature"`, features in view loaded when the project opens with the MapLibre renderer). Cached mode reads at most 2 MiB of metadata with a 30-second socket inactivity timeout and an elapsed-time check between reads and refuses dynamic-only options, incompatible grids and raw LERC. |
+| `add_arcgis_vector_tile_layer(url, name=, bounds=, attribution=)` | Add an ArcGIS VectorTileServer drawn with the service's own default style. The description (2 MiB cap) and style (8 MiB cap) are read now, each with a 30-second deadline, and stored on an `arcgis` layer exactly as the app saves one, so the project opens with the same cartography. Styles the app cannot draw are refused. No tokens or portal items. |
+| `add_zarr(url, variable, name=, selector=, clim=, colormap=, bounds=, crs=, spatial_dimensions=, icechunk_branch=None, **style)` | Add one variable of a Zarr data cube. Public HTTP(S) Icechunk repositories reopen on the saved branch: pass `icechunk_branch="main"` or an encoded `#icechunk=...` URL. Local session stores cannot be saved. Default `Map` exports redact credential query parameters from the URL, but `save_project(..., keep_credentials=True)` and the low-level `authoring.save_project` keep them, and `icechunk_branch` does not remove them. |
 | `add_basemap(basemap)` / `set_basemap(basemap)` | Set the background basemap. |
 | `split_map(left_layers=None, right_layers=None, orientation=, position=, control_position=)` | Add a swipe (split-map) comparison slider between two layer sets. |
 | `set_map_legend(title=None, position=, group_by_layer=, visible=, collapsed=)` | Show the map legend (Controls → Legend), whose rows come from each visible layer's symbology. One per map; calling it again updates it. |

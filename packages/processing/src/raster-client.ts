@@ -13,9 +13,11 @@ import {
   crsTransform,
   epsgDefinition,
   geojsonEpsg,
+  geojsonFeatures,
   mapGeometry,
   rasterCrsDefinition,
   rasterEpsg,
+  toNorthUp,
 } from "./raster-geo";
 import { interpolatePoints } from "./raster-interpolate";
 import { dualPolRgb, floodMap, sarDbConvert, speckleFilter } from "./raster-sar";
@@ -25,6 +27,15 @@ import {
   polygonizeRaster,
   zonalStatistics,
 } from "./raster-vector";
+import {
+  cutFill,
+  isGeographicRaster,
+  projectedAreaScale,
+  projectedMetersPerUnit,
+  type CutFillParams,
+  type CutFillSummary,
+} from "./raster-volume";
+import { buildingShadows, type BuildingShadowParams } from "./raster-shadow";
 import { mosaicRasters, reprojectRaster, resampleRaster } from "./raster-warp";
 
 /**
@@ -107,6 +118,8 @@ export const CLIENT_RASTER_TOOL_IDS: ReadonlySet<RasterToolId> = new Set<RasterT
   "speckle-filter",
   "sar-rgb",
   "flood-map",
+  "cut-fill",
+  "building-shadows",
 ]);
 
 /** Whether a tool can run in the browser without the sidecar. */
@@ -476,6 +489,7 @@ export interface HillshadeParams {
 
 /** Shaded relief (0–255) via the ESRI/GDAL hillshade formula (Horn's method). */
 export function hillshade(input: RasterData, params: HillshadeParams): RasterData {
+  input = toNorthUp(input);
   const band = input.bands[0];
   const { width, height, nodata } = input;
   const { resX, resY } = gradientResolutions(input);
@@ -528,6 +542,7 @@ export interface SlopeParams {
 
 /** Slope (steepness) in degrees or percent (Horn's method). */
 export function slope(input: RasterData, params: SlopeParams): RasterData {
+  input = toNorthUp(input);
   const band = input.bands[0];
   const { width, height, nodata } = input;
   const { resX, resY } = gradientResolutions(input);
@@ -559,6 +574,7 @@ export function slope(input: RasterData, params: SlopeParams): RasterData {
  * below zero.
  */
 export function aspect(input: RasterData): RasterData {
+  input = toNorthUp(input);
   const band = input.bands[0];
   const { width, height, nodata } = input;
   const { resX, resY } = gradientResolutions(input);
@@ -597,6 +613,7 @@ export interface ClipExtentParams {
 
 /** Crop a raster to a bounding box (in the raster's CRS). Preserves all bands. */
 export function clipByExtent(input: RasterData, params: ClipExtentParams): RasterData {
+  input = toNorthUp(input);
   const { width, height, originX, originY, resX, resY } = input;
   const col0 = Math.max(0, Math.floor((params.minx - originX) / resX));
   const col1 = Math.min(width, Math.ceil((params.maxx - originX) / resX));
@@ -672,6 +689,7 @@ export function parseReclassTable(table: string): ReclassRule[] {
 
 /** Remap value ranges to new class values using a half-open [min, max) table. */
 export function reclassify(input: RasterData, params: ReclassifyParams): RasterData {
+  input = toNorthUp(input);
   const band = input.bands[(params.band ?? 1) - 1];
   if (!band) throw new Error(`Band ${params.band ?? 1} is out of range.`);
   const rules = parseReclassTable(params.table);
@@ -755,13 +773,14 @@ function gridsMatch(a: RasterData, b: RasterData): string | null {
  * Band 1 of each input is `A`, `B`, `C`, ... and specific bands are `A1`, `A2`,
  * `B1`, `B2`, .... Uses a recursive-descent parser with zero `eval`/`new Function`.
  */
-export function rasterCalc(input: RasterData, params: RasterCalcParams): RasterData {
+export function rasterCalc(rawInput: RasterData, params: RasterCalcParams): RasterData {
   const expr = params.expression.trim();
   if (!expr) throw new Error("Enter an expression.");
 
+  const input = toNorthUp(rawInput);
   const rasters: Record<string, RasterData> = { A: input };
   if (params.additionalInputs) {
-    for (const [rawKey, extra] of Object.entries(params.additionalInputs)) {
+    for (const [rawKey, rawExtra] of Object.entries(params.additionalInputs)) {
       const key = rawKey.trim().toUpperCase();
       if (!/^[B-Z]$/.test(key)) {
         throw new Error(`Invalid secondary raster key "${rawKey}". Expected a single letter B–Z.`);
@@ -769,13 +788,13 @@ export function rasterCalc(input: RasterData, params: RasterCalcParams): RasterD
       if (key in rasters) {
         throw new Error(`Duplicate secondary raster key "${key}".`);
       }
-      const mismatch = gridsMatch(input, extra);
+      const mismatch = gridsMatch(rawInput, rawExtra);
       if (mismatch) {
         throw new Error(
           `Raster ${key} ${mismatch}; align or reproject inputs before running the calculator.`,
         );
       }
-      rasters[key] = extra;
+      rasters[key] = toNorthUp(rawExtra);
     }
   }
 
@@ -809,7 +828,8 @@ export function rasterCalc(input: RasterData, params: RasterCalcParams): RasterD
       continue;
     }
     const value = compiled.evaluate(p);
-    out[p] = Number.isFinite(value) ? value : outNoData;
+    const f32 = Math.fround(value);
+    out[p] = Number.isFinite(f32) ? f32 : outNoData;
   }
   return singleBandResult(input, out, outNoData);
 }
@@ -824,6 +844,7 @@ export interface FocalParams {
 
 /** Apply a moving-window (neighbourhood) statistic to a raster band. */
 export function focalStatistics(input: RasterData, params: FocalParams): RasterData {
+  input = toNorthUp(input);
   const band = input.bands[(params.band ?? 1) - 1];
   if (!band) throw new Error(`Band ${params.band ?? 1} is out of range.`);
   const { width, height, nodata } = input;
@@ -861,7 +882,12 @@ export function focalStatistics(input: RasterData, params: FocalParams): RasterD
           if (!isNoData(v, nodata)) buf.push(v);
         }
       }
-      out[i] = buf.length ? aggregate(buf, stat) : outNoData;
+      if (buf.length) {
+        const f32 = Math.fround(aggregate(buf, stat));
+        out[i] = Number.isFinite(f32) ? f32 : outNoData;
+      } else {
+        out[i] = outNoData;
+      }
     }
   }
   return singleBandResult(input, out, outNoData);
@@ -1046,6 +1072,8 @@ export type ClientToolResult =
       detailMessages: string[];
       /** The transition matrix, for `transition-matrix`. */
       matrix?: TransitionMatrix;
+      /** The volume totals, for `cut-fill`. */
+      cutFill?: CutFillSummary;
     }
   | {
       kind: "vector";
@@ -1071,7 +1099,7 @@ const SYNC_CLIENT_TOOLS = new Set([
 
 /** Whether a tool's primary input is a GeoJSON layer rather than a raster. */
 export function rasterToolTakesVectorInput(toolId: string): boolean {
-  return toolId === "interpolate";
+  return toolId === "interpolate" || toolId === "building-shadows";
 }
 
 async function toWgs84(fc: FeatureCollection, definition: string): Promise<FeatureCollection> {
@@ -1104,15 +1132,46 @@ function requireSecondary(inputs: ClientToolInputs, key: string, label: string):
 }
 
 /**
+ * Progress of a long client tool run. Only the steps that can take seconds on
+ * their own report it: today the sun positions of the Building shadows day
+ * modes.
+ */
+export interface ClientToolProgress {
+  /** What is being counted. */
+  stage: "sun-positions";
+  /** Steps finished so far. */
+  done: number;
+  /** Steps in the whole run. */
+  total: number;
+}
+
+/** Options for {@link runRasterToolClientAsync}. */
+export interface ClientToolRunOptions {
+  /** Called as a long run advances; see {@link ClientToolProgress}. */
+  onProgress?: (progress: ClientToolProgress) => void;
+}
+
+/**
  * Run any raster tool in the browser and return a raster (with encoded
  * GeoTIFF bytes) or a vector result. Tools that need a CRS resolve it from the
  * raster's GeoKeys; GeoJSON inputs follow the sidecar's convention (a legacy
  * `crs` member, else WGS84).
+ *
+ * This runs on the calling thread; the Raster tools dialog goes through
+ * `runRasterToolInBackground` (raster-tool-runner.ts), which runs it on a Web
+ * Worker.
+ *
+ * @param toolId - The raster tool id.
+ * @param inputs - The decoded rasters and parsed GeoJSON inputs.
+ * @param parameters - The tool parameters.
+ * @param options - Progress reporting.
+ * @returns The raster or vector result.
  */
 export async function runRasterToolClientAsync(
   toolId: string,
   inputs: ClientToolInputs,
   parameters: Record<string, unknown>,
+  options: ClientToolRunOptions = {},
 ): Promise<ClientToolResult> {
   if (SYNC_CLIENT_TOOLS.has(toolId)) {
     const { raster, bytes, messages, detailMessages } = runRasterToolClient(
@@ -1129,7 +1188,10 @@ export async function runRasterToolClientAsync(
       `Loaded raster: ${inputs.raster.width}×${inputs.raster.height}, ${inputs.raster.bands.length} band(s).`,
     );
   }
-  const rasterResult = (raster: RasterData, extra: string[] = []): ClientToolResult => {
+  const rasterResult = (
+    raster: RasterData,
+    extra: string[] = [],
+  ): Extract<ClientToolResult, { kind: "raster" }> => {
     messages.push(...extra, `Computed "${toolId}" in the browser.`);
     return {
       kind: "raster",
@@ -1284,6 +1346,104 @@ export async function runRasterToolClientAsync(
         inputs.rasters?.pre_path ?? null,
         p as never,
       );
+      return rasterResult(out.raster, out.messages);
+    }
+    case "cut-fill": {
+      const looksLikeLonLat = (r: RasterData) =>
+        r.originX >= -180 &&
+        r.originX + r.width * r.resX <= 360 &&
+        r.originY <= 90 &&
+        r.originY - r.height * r.resY >= -90;
+      // North-up first: the area-scale lattice is indexed by north-up rows.
+      let existing = toNorthUp(requireRaster(inputs, toolId));
+      let surface =
+        p.reference === "surface"
+          ? requireSecondary(inputs, "surface_path", "reference surface")
+          : null;
+      const extra: string[] = [];
+      const boundary = inputs.vectors?.boundary_path;
+      if (boundary != null) {
+        // Both surfaces share a grid, so the same mask crops them to the same
+        // window and they stay aligned.
+        const clipped = await clipRasterByMask(existing, boundary, { crop: true });
+        existing = clipped.raster;
+        extra.push(...clipped.messages);
+        if (surface) surface = (await clipRasterByMask(surface, boundary, { crop: true })).raster;
+      }
+      let metersPerUnit = 1;
+      let areaScale: ((row: number, col: number) => number) | null = null;
+      if (!isGeographicRaster(existing)) {
+        let definition: string | null = null;
+        try {
+          definition = await rasterCrsDefinition(existing, "cut-fill");
+        } catch (error) {
+          // A raster tagged with a projected CRS that cannot be resolved has
+          // an unknown unit and distortion; guessing metres could be off by
+          // 10x for a feet grid, so stop. Only untagged rasters fall through.
+          const keys = existing.geoKeys ?? {};
+          if (keys.ProjectedCSTypeGeoKey != null || keys.ProjCoordTransGeoKey != null) throw error;
+          definition = null;
+        }
+        const resolved = projectedMetersPerUnit(existing, definition);
+        if (resolved != null) metersPerUnit = resolved;
+        if (definition) {
+          // The projection's own area distortion, via its inverse.
+          try {
+            const inverse = await crsTransform(definition, "EPSG:4326");
+            const projected = projectedAreaScale(existing, inverse, metersPerUnit);
+            areaScale = projected.scaleAt;
+            if (projected.failedNodes > 0) {
+              extra.push(
+                `Warning: ${projected.failedNodes} sample point(s) could not be inverse-projected (outside the projection's valid area?); cells near them use no area correction.`,
+              );
+            }
+          } catch {
+            extra.push(
+              "Warning: the raster's CRS could not be inverse-projected; cell sizes are taken with no projection correction.",
+            );
+          }
+        } else if (
+          existing.resX < 0.1 &&
+          existing.resY < 0.1 &&
+          looksLikeLonLat(existing) &&
+          (Math.abs(existing.originX) > 1 || Math.abs(existing.originY) > 1)
+        ) {
+          // Sub-0.1 cells inside the lon/lat range, away from a local grid's
+          // (0, 0) origin, are almost certainly degrees with no CRS tag (arc-
+          // second to arc-minute DEMs); treating them as metres would
+          // understate volume by about 10^10.
+          throw new Error(
+            "The raster has no usable CRS and its cell size looks like degrees, so cell areas cannot be computed. Assign a CRS first.",
+          );
+        } else if (existing.resX < 1 && existing.resY < 1 && looksLikeLonLat(existing)) {
+          extra.push(
+            "Warning: the raster has no usable CRS and its cells may be degrees; if they are, these totals are unusable, so assign a CRS.",
+          );
+        } else {
+          extra.push(
+            "Warning: the raster's CRS could not be resolved; cell sizes use its linear unit (metres if none) with no projection correction.",
+          );
+        }
+      }
+      const out = cutFill(existing, surface, p as CutFillParams, metersPerUnit, areaScale);
+      return { ...rasterResult(out.raster, [...extra, ...out.messages]), cutFill: out.summary };
+    }
+    case "building-shadows": {
+      const buildings = requireVector(inputs, "input", "buildings");
+      const epsg = geojsonEpsg(buildings);
+      const collection: FeatureCollection = {
+        type: "FeatureCollection",
+        features: geojsonFeatures(buildings),
+      };
+      // The shadow grid is built in lon/lat; a projected input is brought there first.
+      const wgs84 =
+        epsg === 4326 ? collection : await toWgs84(collection, await epsgDefinition(epsg));
+      const { onProgress } = options;
+      const out = buildingShadows(wgs84.features, p as BuildingShadowParams, {
+        onProgress: onProgress
+          ? (done, total) => onProgress({ stage: "sun-positions", done, total })
+          : undefined,
+      });
       return rasterResult(out.raster, out.messages);
     }
     default:

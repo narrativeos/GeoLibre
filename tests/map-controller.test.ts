@@ -1265,6 +1265,22 @@ describe("MapController camera and query helpers", () => {
     assert.ok(onMoon !== null && onMoon < 3000, `expected a scaled altitude, got ${onMoon}`);
   });
 
+  it("reads a 6.19 camera's projectedCamera when there is no transform", () => {
+    const { map } = makeFakeMap();
+    (map as { _camera?: unknown })._camera = {
+      projectedCamera: {
+        projection: "mercator",
+        pitchInRadians: 0,
+        cameraToCenterDistance: 1000,
+        pixelsPerMeter: 1,
+        elevation: 50,
+      },
+    };
+    const controller = controllerWith(map);
+    setActiveEllipsoidId("earth");
+    assert.equal(controller.readCameraAltitude(), 1050);
+  });
+
   it("returns no camera altitude when MapLibre throws", () => {
     const { map } = makeFakeMap();
     (map as { transform?: unknown }).transform = {
@@ -3290,6 +3306,30 @@ describe("MapController edge length labels", () => {
     assert.equal(order.at(-1), EDGE_LENGTH_LAYER_ID);
   });
 
+  it("keeps a 3D layer's highlight off the ground after the style is replaced", () => {
+    const { map, fake } = makeFakeMap();
+    Object.assign(map as object, { isStyleLoaded: () => true });
+    const controller = controllerWith(map);
+    const layer = parcelLayer();
+    layer.style = { ...layer.style, elevation3dEnabled: true };
+    const geometry = layer.geojson!.features[0].geometry;
+    if (geometry.type === "Polygon")
+      for (const ring of geometry.coordinates) for (const point of ring) point[2] = 10;
+    controller.highlightFeature(layer, ["parcel"]);
+    const styleMap = map as {
+      removeLayer: (id: string) => void;
+      removeSource: (id: string) => void;
+    };
+    for (const id of [...fake.layers.keys()]) styleMap.removeLayer(id);
+    for (const id of [...fake.sources.keys()]) styleMap.removeSource(id);
+
+    (controller as unknown as { restoreHighlight: () => void }).restoreHighlight();
+    const drawn = [...fake.sources.values()].map(
+      (source) => (source.data as { features: unknown[] }).features.length,
+    );
+    assert.deepEqual(drawn, [0]);
+  });
+
   for (const clear of [false, true]) {
     it(`restores ${clear ? "a cleared selection" : "the latest selection"} changed during a CRS style load`, () => {
       const { map, fake } = makeFakeMap();
@@ -3364,5 +3404,85 @@ describe("MapController edge length labels", () => {
       (fake.layers.get(EDGE_LENGTH_LAYER_ID)!.layout as Record<string, unknown>)["text-font"],
       ["Incoming Font"],
     );
+  });
+});
+
+describe("MapController basemap label language", () => {
+  const nameField = ["coalesce", ["get", "name_en"], ["get", "name"]];
+
+  function labelledMap() {
+    const { map, fake } = makeFakeMap();
+    fake.layers.set("place-city", {
+      id: "place-city",
+      type: "symbol",
+      layout: { "text-field": nameField },
+    });
+    fake.layers.set("road-shield", {
+      id: "road-shield",
+      type: "symbol",
+      layout: { "text-field": "{ref}" },
+    });
+    fake.order.push("place-city", "road-shield");
+    return { map, fake };
+  }
+
+  const textField = (fake: FakeMap, id: string) =>
+    (fake.layers.get(id)?.layout as Record<string, unknown>)["text-field"];
+
+  type LabelInternals = MapControllerInternals & {
+    basemapOriginalTextFields: Map<string, unknown>;
+    applyBasemapLabelLanguage(): void;
+    beginStyleSwap(): void;
+  };
+
+  it("rewrites only the name labels and keeps the style's label as the fallback", () => {
+    const { map, fake } = labelledMap();
+    const controller = controllerWith(map);
+
+    controller.setBasemapLabelLanguage("it");
+
+    const city = textField(fake, "place-city") as unknown[];
+    assert.equal(city[0], "case");
+    assert.deepEqual(city[3], nameField);
+    assert.equal(textField(fake, "road-shield"), "{ref}");
+  });
+
+  it("switches language from the original label and restores it on null", () => {
+    const { map, fake } = labelledMap();
+    const controller = controllerWith(map);
+
+    controller.setBasemapLabelLanguage("it");
+    controller.setBasemapLabelLanguage("de");
+    const city = textField(fake, "place-city") as unknown[];
+    assert.ok(JSON.stringify(city[1]).includes("name:de"));
+    assert.deepEqual(city[3], nameField, "a second language never wraps the first");
+
+    controller.setBasemapLabelLanguage(null);
+    assert.deepEqual(textField(fake, "place-city"), nameField);
+  });
+
+  it("applies a language set before the style was ready once it is", () => {
+    const { map, fake } = labelledMap();
+    const controller = controllerWith(map);
+    const internal = controller as unknown as LabelInternals;
+    internal.styleReady = false;
+
+    controller.setBasemapLabelLanguage("it");
+    assert.deepEqual(textField(fake, "place-city"), nameField);
+
+    internal.styleReady = true;
+    internal.applyBasemapLabelLanguage();
+    assert.equal((textField(fake, "place-city") as unknown[])[0], "case");
+  });
+
+  it("forgets the cached labels when the style is swapped", () => {
+    const { map } = labelledMap();
+    const controller = controllerWith(map);
+    const internal = controller as unknown as LabelInternals;
+
+    controller.setBasemapLabelLanguage("it");
+    assert.equal(internal.basemapOriginalTextFields.size, 2);
+    internal.beginStyleSwap();
+    assert.equal(internal.basemapOriginalTextFields.size, 0);
   });
 });

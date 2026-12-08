@@ -85,6 +85,7 @@ export function AddDataMenu({
     geopdf: { onSelect: () => onSetAddDataKind("geopdf") },
     landxml: { onSelect: () => onSetAddDataKind("landxml") },
     indoorgml: { onSelect: () => onSetAddDataKind("indoorgml") },
+    cityjson: { onSelect: () => onSetAddDataKind("cityjson") },
     polyline: { onSelect: () => onSetAddDataKind("polyline") },
     mbtiles: { onSelect: () => onSetAddDataKind("mbtiles") },
     "osm-pbf": { onSelect: onOpenOsmPbfDialog, disabled: osmPbfBusy },
@@ -95,6 +96,7 @@ export function AddDataMenu({
     wfs: { onSelect: () => onSetAddDataKind("wfs") },
     wmts: { onSelect: () => onSetAddDataKind("wmts") },
     "ogc-features": { onSelect: () => onSetAddDataKind("ogc-features") },
+    "ogc-coverages": { onSelect: () => onSetAddDataKind("ogc-coverages") },
     "ogc-vector-tiles": {
       onSelect: () => onSetAddDataKind("ogc-vector-tiles"),
     },
@@ -103,11 +105,13 @@ export function AddDataMenu({
     geoboundaries: { onSelect: () => onSetAddDataKind("geoboundaries") },
     stac: { onSelect: addLayer.stac },
     video: { onSelect: () => onSetAddDataKind("video") },
-    // deck.gl draws through a shared overlay on MapLibre, Mapbox and supported
-    // ArcGIS views. Offer the builder only where the engine hosts that overlay.
+    // Deck.gl visualizations (and 3D glTF models via the scenegraph builder)
+    // draw through a shared deck.gl overlay on MapLibre, Mapbox and supported
+    // ArcGIS views, and natively through cesium-deck-viz on the Cesium globe.
+    // ArcGIS's deck-overlay requirement is enforced by `supportsAddDataRenderer`
+    // below (`requiresArcgisDeckOverlay`).
     "deckgl-viz": {
       onSelect: () => onSetAddDataKind("deckgl-viz"),
-      disabled: !capabilities.deckOverlay,
     },
     // GeoParquet loads through the same vector file picker as "vector"; keep
     // both pointing at addLayer.vector if that handler ever changes.
@@ -133,12 +137,14 @@ export function AddDataMenu({
     // KML/KMZ loads natively on the globe and through the host KML importer
     // (the drag-and-drop path) on the 2D renderers, so it is never gated.
     kml: { onSelect: () => onSetAddDataKind("kml") },
-    // The glTF model opens the same deck.gl scenegraph builder, so it is
-    // gated the way "deckgl-viz" is.
-    "gltf-model": { onSelect: onAddGltfModel, disabled: !capabilities.deckOverlay },
-    // DuckDB results draw through the panel's own deck.gl overlay, so the
-    // entry follows the same gate as the Deck.gl builder.
-    duckdb: { onSelect: addLayer.duckdb, disabled: !capabilities.deckOverlay },
+    // The glTF model opens the same deck.gl scenegraph builder, which draws
+    // natively as CZML on the globe and via deck.gl elsewhere (ArcGIS's deck
+    // overlay requirement is checked in `supportsAddDataRenderer`).
+    "gltf-model": { onSelect: onAddGltfModel },
+    // DuckDB results draw through the panel's own deck.gl overlay; Cesium and
+    // non-deck ArcGIS views disable it via `supportsAddDataRenderer` below so
+    // the menu, its tooltip, and the command palette stay in agreement.
+    duckdb: { onSelect: addLayer.duckdb },
     postgres: { onSelect: () => onSetAddDataKind("postgres") },
     mssql: { onSelect: () => onSetAddDataKind("mssql") },
     iceberg: { onSelect: () => onSetAddDataKind("iceberg") },

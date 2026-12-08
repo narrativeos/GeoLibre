@@ -1,4 +1,4 @@
-import type { AppState } from "@geolibre/core";
+import { useAppStore, type AppState } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
 import type { GeoLibrePlugin } from "@geolibre/plugins";
 import type { TFunction } from "i18next";
@@ -19,6 +19,7 @@ import {
   FolderOpen,
   Globe,
   Grid2x2,
+  Images,
   Info,
   Keyboard,
   Layers,
@@ -51,6 +52,8 @@ import type { ProjectFileActions } from "../../../hooks/useProjectFileActions";
 import type { ThemeMode } from "../../../hooks/useThemeMode";
 import type { ToolbarPanels } from "../../../hooks/useToolbarPanels";
 import type { ViewportHistory } from "../../../hooks/useViewportHistory";
+import { useDesktopSettingsStore } from "../../../hooks/useDesktopSettings";
+import { WORKSPACE_MODES, applyWorkspaceMode } from "../../../lib/workspace-modes";
 import { IS_MAS_BUILD } from "../../../lib/build-flags";
 import type { Command } from "../../../lib/commands";
 import { resolveProjectStorage } from "../../../lib/project-storage";
@@ -100,6 +103,8 @@ export interface ToolbarCommandContext {
   collaboration: { enabled: boolean };
   capabilities: { nativeMapInstance: boolean };
   primaryRenderer: AppState["primaryRenderer"];
+  /** Whether the active UI profile is locked by an admin policy. */
+  uiProfileLocked?: boolean;
   plugins: ReadonlyArray<PluginRef>;
   /**
    * Plugins that get no "Toggle" command because the Controls and Add Data
@@ -162,6 +167,7 @@ export interface ToolbarCommandContext {
   setGeocodeOpen: AppState["setGeocodeOpen"];
   setModelBuilderOpen: AppState["setModelBuilderOpen"];
   setBatchToolsOpen: AppState["setBatchToolsOpen"];
+  setOgcProcessesOpen: AppState["setOgcProcessesOpen"];
   setSegmentationOpen: AppState["setSegmentationOpen"];
   setObjectDetectionOpen: AppState["setObjectDetectionOpen"];
   setSegmentEverythingOpen: AppState["setSegmentEverythingOpen"];
@@ -169,6 +175,7 @@ export interface ToolbarCommandContext {
   setVectorToolOpen: AppState["setVectorToolOpen"];
   setRasterToolOpen: AppState["setRasterToolOpen"];
   setStyleManagerOpen: AppState["setStyleManagerOpen"];
+  setPerFeatureExportOpen: AppState["setPerFeatureExportOpen"];
 }
 
 /**
@@ -234,6 +241,7 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
     setGeocodeOpen,
     setModelBuilderOpen,
     setBatchToolsOpen,
+    setOgcProcessesOpen,
     setSegmentationOpen,
     setObjectDetectionOpen,
     setSegmentEverythingOpen,
@@ -241,6 +249,7 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
     setVectorToolOpen,
     setRasterToolOpen,
     setStyleManagerOpen,
+    setPerFeatureExportOpen,
   } = context;
 
   // The command registry: the single source of truth shared by the command
@@ -323,6 +332,14 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       keywords: "export layers geojson zip archive batch all",
       icon: Archive,
       run: () => void projectFiles.handleExportGeojsonZip(),
+    },
+    {
+      id: "project.export-feature-images",
+      title: t("toolbar.command.projectExportFeatureImages"),
+      group: t("toolbar.commandGroup.project"),
+      keywords: "export feature images chips crops mask bbox ml training dataset zip",
+      icon: Images,
+      run: () => setPerFeatureExportOpen(true),
     },
     // Only when the deployment has a usable share host; a command that always
     // failed would be worse than an absent one.
@@ -540,6 +557,14 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       keywords: "batch bulk many layers repeat vector tool",
       icon: Layers,
       run: () => setBatchToolsOpen(true),
+    },
+    {
+      id: "proc.ogcProcesses",
+      title: t("toolbar.command.ogcProcesses"),
+      group: t("toolbar.commandGroup.processing"),
+      keywords: "ogc api processes remote execution jobs",
+      icon: Wrench,
+      run: () => setOgcProcessesOpen(true),
     },
     // The Mac App Store build omits AI Segmentation: it is sidecar-only (the
     // App Sandbox forbids the sidecar) and has no client-side fallback.
@@ -878,6 +903,23 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       icon: EyeOff,
       run: () => useCvdPreviewStore.getState().setMode(null),
     },
+    {
+      id: "view.offscreen-feature-arrows",
+      title: t("toolbar.command.toggleOffscreenFeatureArrows"),
+      group: t("toolbar.commandGroup.view"),
+      keywords: "offscreen off-screen arrows indicators selection edge features jump",
+      icon: Compass,
+      run: () => {
+        const { preferences, setPreferences } = useAppStore.getState();
+        setPreferences({
+          ...preferences,
+          map: {
+            ...preferences.map,
+            offscreenFeatureArrows: !preferences.map.offscreenFeatureArrows,
+          },
+        });
+      },
+    },
     // Help
     {
       id: "help.shortcuts",
@@ -993,6 +1035,25 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       icon: SlidersHorizontal,
       run: onSimplifyInterface,
     },
+    ...((
+      typeof context.uiProfileLocked === "boolean"
+        ? context.uiProfileLocked
+        : useDesktopSettingsStore.getState().desktopSettings.uiProfile.locked
+    )
+      ? []
+      : WORKSPACE_MODES.map((mode) => ({
+          id: `workspace.mode.${mode.id}`,
+          title: t("workspaceModes.switchCommand", { mode: t(mode.labelKey) }),
+          group: t("workspaceModes.commandGroup"),
+          keywords: `workspace mode persona preset ${mode.id} ${t(mode.labelKey).toLowerCase()}`,
+          icon: Layers,
+          run: () => {
+            applyWorkspaceMode(
+              mode.id,
+              plugins.map((plugin) => plugin.id),
+            );
+          },
+        }))),
   ];
   return commands;
 }

@@ -33,7 +33,8 @@ import { usePaletteCommands } from "../../hooks/toolbar/usePaletteCommands";
 import { openSimplifyInterface, useToolbarCommands } from "../../hooks/toolbar/useToolbarCommands";
 import { useToolbarDialogs } from "../../hooks/toolbar/useToolbarDialogs";
 import { resolveAppName } from "../../lib/app-name";
-import { IS_MAS_BUILD } from "../../lib/build-flags";
+import { useDeploymentPolicyRevision } from "../../hooks/useDeploymentPolicy";
+import { IS_MAS_BUILD, NO_EXTERNAL_CDN } from "../../lib/build-flags";
 import { googleEarthUrl, googleMapsUrl } from "../../lib/external-map-links";
 import { isMobile } from "../../lib/is-mobile";
 import { resolveShareHost } from "../../lib/share-geolibre";
@@ -50,6 +51,7 @@ import { HelpMenu } from "./toolbar/HelpMenu";
 import { ImageControlDialog } from "./toolbar/ImageControlDialog";
 import { PluginsMenu } from "./toolbar/PluginsMenu";
 import { PluginToolbarMenus } from "./toolbar/PluginToolbarMenus";
+import { WorkspaceModeSwitcher } from "./toolbar/WorkspaceModeSwitcher";
 import { ProcessingMenu } from "./toolbar/ProcessingMenu";
 import { ProjectMenu } from "./toolbar/ProjectMenu";
 import { ProjectNameField } from "./toolbar/ProjectNameField";
@@ -134,6 +136,9 @@ export function TopToolbar({
   const setLoadEditorFeaturesOpen = useAppStore((s) => s.setLoadEditorFeaturesOpen);
   const loadEditorFeaturesOpen = useAppStore((s) => s.ui.loadEditorFeaturesOpen);
   const loadEditorFeaturesLayerId = useAppStore((s) => s.ui.loadEditorFeaturesLayerId);
+  const setPerFeatureExportOpen = useAppStore((s) => s.setPerFeatureExportOpen);
+  const perFeatureExportOpen = useAppStore((s) => s.ui.perFeatureExportOpen);
+  const perFeatureExportLayerId = useAppStore((s) => s.ui.perFeatureExportLayerId);
   const projectName = useAppStore((s) => s.projectName);
   const projectPath = useAppStore((s) => s.projectPath);
   const projectGeneration = useAppStore((s) => s.projectGeneration);
@@ -276,6 +281,8 @@ export function TopToolbar({
   // name from tauri.ios.conf.json, the home-screen icon, and the store listing),
   // so titling it "GeoLibre Desktop" there contradicts every other surface.
   // A deployment can replace either with its own name (GEOLIBRE_APP_NAME).
+  // Subscribe to deployment policy revisions so branding.appName updates live.
+  useDeploymentPolicyRevision();
   const appTitle = resolveAppName(isTauri() && !isMobile() ? "GeoLibre Desktop" : "GeoLibre");
   const renderToolbarLabel = (label: string) =>
     showLabels ? <span className="hidden sm:inline">{label}</span> : null;
@@ -303,6 +310,9 @@ export function TopToolbar({
       loadEditorFeaturesOpen={loadEditorFeaturesOpen}
       loadEditorFeaturesLayerId={loadEditorFeaturesLayerId}
       setLoadEditorFeaturesOpen={setLoadEditorFeaturesOpen}
+      perFeatureExportOpen={perFeatureExportOpen}
+      perFeatureExportLayerId={perFeatureExportLayerId}
+      setPerFeatureExportOpen={setPerFeatureExportOpen}
       allowedCommands={allowedCommands}
       paletteCommands={paletteCommands}
       onProjectCreated={handleNewProjectCreated}
@@ -401,9 +411,13 @@ export function TopToolbar({
             onSaveAsTemplate={() => projectFiles.handleSaveAsTemplate()}
             onShare={() => dialogs.setShareDialogOpen(true)}
             onExportHtml={() => void projectFiles.handleExportHtml()}
+            onExportLightweightHtml={
+              NO_EXTERNAL_CDN ? undefined : () => void projectFiles.handleExportLightweightHtml()
+            }
             onExportLayerStyles={() => void projectFiles.handleExportLayerStyles()}
             onExportLayers={() => void projectFiles.handleExportLayers()}
             onExportGeojsonZip={() => void projectFiles.handleExportGeojsonZip()}
+            onExportFeatureImages={() => setPerFeatureExportOpen(true)}
             onCollaborate={() => setCollaborateDialogOpen(true)}
             onPrintLayout={() => dialogs.setPrintLayoutOpen(true)}
             onOpenOfflineBasemap={onOpenBasemapExtract}
@@ -600,6 +614,9 @@ export function TopToolbar({
           <PluginToolbarMenus chrome={chrome} placement="external" />
         ) : null}
         <div className="ms-auto flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+          {!viewer && deploymentCapabilities.has("settings:manage") ? (
+            <WorkspaceModeSwitcher pluginIds={plugins.map((plugin) => plugin.id)} />
+          ) : null}
           <Button
             aria-label={
               themeMode === "dark"

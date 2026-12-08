@@ -33,7 +33,9 @@ import { guardMapForScript } from "./map-script-guard";
 import { resolveSystemOneEndpoint } from "./system-one";
 import { typesafeFetch } from "./typesafe-fetch";
 import { searchWhiteboxTools } from "../whitebox-tool-search";
+import { captureMapViewWithDiagnostics } from "./map-vision-qa";
 import { webSearch } from "./web-search";
+import { generateWorkflowNotebook, inspectLayerSanity } from "./workflow-verifier";
 
 /** Dependencies the assistant tools need beyond the global store. */
 export interface AssistantToolDeps {
@@ -202,22 +204,27 @@ function assertPublicHttpUrl(raw: string): void {
     throw new Error(`Only http(s) URLs are allowed (got ${url.protocol}).`);
   }
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  // Unwrap IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1) before the IPv4 checks.
-  const v4 = host.startsWith("::ffff:") ? host.slice(7) : host;
   const isPrivate =
+    !host ||
     host === "localhost" ||
     host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    /^(0x[0-9a-f]+|\d+)$/i.test(host) ||
     host === "::" ||
     host === "::1" ||
-    /^0\./.test(v4) || // 0.0.0.0/8 (incl. 0.0.0.0)
-    /^127\./.test(v4) ||
-    /^10\./.test(v4) ||
-    /^192\.168\./.test(v4) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(v4) ||
-    /^169\.254\./.test(v4) || // link-local
-    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(v4) || // 100.64/10 CGNAT
+    host.startsWith("::ffff:") || // IPv4-mapped IPv6 (WHATWG normalizes to hex, e.g. ::ffff:7f00:1)
+    /^0*:0*:0*:0*:0*:ffff:/i.test(host) ||
+    /^64:ff9b:/i.test(host) || // NAT64 IPv6
+    /^0\./.test(host) || // 0.0.0.0/8 (incl. 0.0.0.0)
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    /^169\.254\./.test(host) || // link-local
+    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) || // 100.64/10 CGNAT
     /^(fc|fd)[0-9a-f]{2}:/.test(host) || // unique-local IPv6
-    /^fe80:/.test(host); // link-local IPv6
+    /^fe[89ab][0-9a-f]:/.test(host); // link-local IPv6
   if (isPrivate) {
     throw new Error(`Refusing to fetch a private/loopback address: ${host}`);
   }
@@ -632,6 +639,7 @@ export function createHostAssistantTools(deps: AssistantToolDeps): Tool[] {
       if (!url) {
         throw new Error("Provide a known basemap name or an XYZ url template with {z}/{x}/{y}.");
       }
+      assertPublicHttpUrl(url);
       const tileUrl = createXyzTileUrlTemplate(url);
       const layer: GeoLibreLayer = {
         id: crypto.randomUUID(),
@@ -704,6 +712,9 @@ export function createHostAssistantTools(deps: AssistantToolDeps): Tool[] {
     callback: (input) => {
       const styleUrl = resolveBasemap(input.basemap);
       if (!styleUrl) throw new Error(`Unknown basemap "${input.basemap}".`);
+      if (/^https?:\/\//i.test(styleUrl)) {
+        assertPublicHttpUrl(styleUrl);
+      }
       store().setBasemapStyleUrl(styleUrl);
       return json({ basemap: styleUrl });
     },
@@ -1245,8 +1256,105 @@ export function createHostAssistantTools(deps: AssistantToolDeps): Tool[] {
     },
   });
 
+  const captureMapView = tool({
+    name: "capture_map_view",
+    description:
+      "Capture a screenshot of the current rendered map canvas along with structured cartographic QA diagnostics (basemap contrast, clipped/off-screen extents, label crowding, non-geographic CRS misalignment, and layer occlusion) so you can inspect and fix visual issues.",
+    inputSchema: z.object({
+      maxWidth: z
+        .number()
+        .int()
+        .min(128)
+        .max(2048)
+        .optional()
+        .describe("Maximum screenshot width in pixels (default 1024)."),
+      includeImage: z
+        .boolean()
+        .optional()
+        .describe(
+          "Include a base64 PNG data URL in addition to structured QA diagnostics (default false to keep context compact).",
+        ),
+    }),
+    callback: async (input) => {
+      const state = useAppStore.getState();
+      const captured = captureMapViewWithDiagnostics({
+        controller: deps.getMapController(),
+        layers: state.layers,
+        basemapStyleUrl: state.basemapStyleUrl,
+        maxWidth: input.maxWidth,
+        includeImage: input.includeImage,
+      });
+      return json(captured as unknown as JSONValue);
+    },
+  });
+
+  const verifyLayerSanity = tool({
+    name: "verify_layer_sanity",
+    description:
+      "Run Plan-Execute-Verify sanity checks on a vector layer (CRS validity, feature count, null geometries, non-finite coordinates, mixed geometry types, spatial extent, and high-null attribute fields).",
+    inputSchema: z.object({
+      layerId: z.string().describe("Id of the layer to inspect."),
+      nullThreshold: z
+        .number()
+        .min(0)
+        .max(1)
+        .optional()
+        .describe("Null-rate fraction above which fields are flagged (default 0.5)."),
+    }),
+    callback: async (input) => {
+      const layer = useAppStore.getState().layers.find((l) => l.id === input.layerId);
+      if (!layer) throw new Error(`Layer "${input.layerId}" was not found.`);
+      const report = inspectLayerSanity(layer, { nullThreshold: input.nullThreshold });
+      return json(report as unknown as JSONValue);
+    },
+  });
+
+  const exportWorkflowNotebook = tool({
+    name: "export_workflow_notebook",
+    description:
+      "Generate a reproducible Jupyter Notebook (.ipynb v4.5) document from an existing Model Builder model with Python step invocations and verification guidance.",
+    inputSchema: z.object({
+      modelId: z.string().describe("Id of a saved Model Builder model."),
+    }),
+    callback: async (input) => {
+      const state = useAppStore.getState();
+      const model = state.models.find((m) => m.id === input.modelId);
+      if (!model) throw new Error(`Model "${input.modelId}" was not found.`);
+      // Collect only layers actually referenced by the selected model's steps.
+      const referencedIds = new Set<string>();
+      const collectRefs = (val: unknown) => {
+        if (typeof val === "string") {
+          referencedIds.add(val);
+        } else if (Array.isArray(val)) {
+          for (const item of val) collectRefs(item);
+        } else if (val && typeof val === "object") {
+          for (const v of Object.values(val as Record<string, unknown>)) collectRefs(v);
+        }
+      };
+      for (const step of model.steps) {
+        collectRefs(step.parameters);
+      }
+      const inputLayerNames: Record<string, string> = {};
+      for (const layer of state.layers) {
+        if (referencedIds.has(layer.id)) {
+          inputLayerNames[layer.id] = layer.name;
+        }
+      }
+      const notebook = generateWorkflowNotebook(model, { inputLayerNames });
+      return json({
+        modelId: model.id,
+        modelName: model.name,
+        cellCount: notebook.cells.length,
+        notebook: notebook as unknown as JSONValue,
+      });
+    },
+  });
+
   return [
     listLayers,
+    captureMapView,
+    verifyLayerSanity,
+    exportWorkflowNotebook,
     runSql,
     addLayerFromUrl,
     addTileLayer,
