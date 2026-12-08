@@ -1,5 +1,6 @@
 import type { FeatureCollection } from "geojson";
 import type { PrintLayoutConfig } from "../print-layout-config";
+import type { KnowledgeGraph } from "./knowledge-graph";
 import type { AppParameter } from "../reactive-dataflow";
 import type { LayerType } from "./constants";
 import type {
@@ -277,6 +278,11 @@ export interface GeoLibreProject {
    */
   printLayout?: PrintLayoutConfig;
   storymap?: StoryMap;
+  /**
+   * Knowledge graph derived from NLP analysis of narrative text (the local
+   * knowledge-graph feature). Omitted until the graph is imported.
+   */
+  knowledgegraph?: KnowledgeGraph | null;
   /** Saved processing pipelines (batch/model chaining; issue #344). */
   models?: ProcessingModel[];
   /** Recorded processing tool runs (Processing History; issue #1292). */
