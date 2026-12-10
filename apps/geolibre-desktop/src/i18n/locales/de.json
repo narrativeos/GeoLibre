@@ -7343,15 +7343,6 @@
       "requiredSuffix": " | erforderlich",
       "selectField": "Feld auswählen",
       "fieldName": "Feldname",
-      "crs": {
-        "browse": "Durchsuchen",
-        "codePlaceholder": "EPSG-Code",
-        "searchLabel": "Koordinatenreferenzsysteme durchsuchen",
-        "searchPlaceholder": "Nach Name oder EPSG-Code suchen",
-        "geographic": "Geografisch",
-        "projected": "Projiziert",
-        "noResults": "Kein passendes Koordinatensystem. Jeder EPSG-Code kann dennoch eingegeben werden."
-      },
       "vectorUnitsNote": "Vektorebenen werden als WGS84 gelesen, daher sind Entfernungs-, Abstands- und Toleranzwerte in Grad angegeben, nicht in Metern. 1° entspricht etwa 111 km und 0,001° etwa 111 m."
     },
     "sidecar": {
@@ -9413,8 +9404,7 @@
               "description": "SAVI-Bodenhelligkeitskorrektur (0 dichte Bedeckung → 1 offener Boden)."
             },
             "scale": {
-              "label": "Reflektanzskalierung",
-              "description": "Multiplikator, der Pixelwerte in Reflektanz (0–1) umrechnet. Für normalisierte Differenzindizes bei 1 belassen; für EVI/SAVI auf Ganzzahl-DN-Bildern setzen (z. B. 0.0001 für Sentinel-2 L2A)."
+              "label": "Reflektanzskalierung"
             }
           }
         },

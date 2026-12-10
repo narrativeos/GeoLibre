@@ -7343,15 +7343,6 @@
       "requiredSuffix": " | vereist",
       "selectField": "Selecteer een veld",
       "fieldName": "Veldnaam",
-      "crs": {
-        "browse": "Bladeren",
-        "codePlaceholder": "EPSG-code",
-        "searchLabel": "Coördinatenreferentiesystemen zoeken",
-        "searchPlaceholder": "Zoeken op naam of EPSG-code",
-        "geographic": "Geografisch",
-        "projected": "Geprojecteerd",
-        "noResults": "Geen overeenkomend coördinatensysteem. Elke EPSG-code kan alsnog worden ingetypt."
-      },
       "vectorUnitsNote": "Vectorlagen worden als WGS84 gelezen, dus afstands-, tussenruimte- en tolerantiewaarden zijn in graden, niet in meters. 1° is ongeveer 111 km en 0,001° ongeveer 111 m."
     },
     "sidecar": {
@@ -9413,8 +9404,7 @@
               "description": "SAVI-correctie voor bodemhelderheid (0 dichte bedekking → 1 kale bodem)."
             },
             "scale": {
-              "label": "Reflectantieschaal",
-              "description": "Vermenigvuldigingsfactor die pixelwaarden omzet naar reflectantie (0–1). Laat op 1 staan voor genormaliseerde-verschilindices; stel in voor EVI/SAVI op beelden met gehele DN-waarden (bijv. 0.0001 voor Sentinel-2 L2A)."
+              "label": "Reflectantieschaal"
             }
           }
         },

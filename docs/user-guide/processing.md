@@ -285,6 +285,20 @@ on mobile; the sidecar engine requires the desktop app and its permission.
 | **Mosaic / merge** | Combine several rasters into one. |
 | **Focal statistics** | Compute a moving-window statistic (mean, min, max, …) over a raster. |
 
+**Spectral index** converts every band to reflectance before it computes the index: reflectance = **Reflectance scale** × pixel value + **Reflectance offset**. Leave them at 1 and 0 when the raster already holds reflectance (0–1). Raw products need both:
+
+| Product | Scale | Offset |
+| --- | --- | --- |
+| Sentinel-2 L1C or L2A, processing baseline 04.00 or later (`N0400` and up in the product name) | 0.0001 | -0.1 |
+| Sentinel-2 L1C or L2A, an earlier processing baseline | 0.0001 | 0 |
+| Landsat Collection 2 Level-2 surface reflectance | 0.0000275 | -0.2 |
+
+ESA introduced processing baseline 04.00 on 25 January 2022 and has used it for every product since, including its reprocessing of the older archive, so a scene acquired before 2022 can carry the offset too: go by the baseline, not the date.
+
+An offset does not cancel in a ratio, so NDVI and the other normalized differences need it as much as EVI and SAVI do. A pixel whose true reflectance is 0.05 in red and 0.40 in near-infrared has an NDVI of 0.778, but computed from the raw values it comes out as 0.538 for Sentinel-2 at baseline 04.00 and 0.412 for Landsat Collection 2.
+
+With a scale other than 1 or an offset other than 0, a pixel that is 0 in every band the index reads comes out as NoData. That pixel is the fill of a raster saved without a NoData value, and the conversion would otherwise give it a valid index: with an offset, NDVI's 0 / 0 becomes 0. A pixel that really is 0 in every band is masked the same way, while a 0 in only some of the bands is still computed. The rule holds whatever NoData value the raster declares, because a raster can hold 0 as fill while it declares another value.
+
 **3D terrain analysis** (browser only)
 
 | Tool | Description |
@@ -301,7 +315,7 @@ The sun position follows the NOAA solar calculator (within about 0.05° of NREL'
 | Tool | Description |
 | --- | --- |
 | **Band difference** | Compare one band of two dates: difference, percent change, ratio, or log ratio (dB), optionally thresholded into decrease / no change / increase classes. |
-| **NDVI change** | Compute NDVI for both dates from a sensor band preset and map the difference, or classify it into vegetation loss / stable / gain. |
+| **NDVI change** | Compute NDVI for both dates from a sensor band preset and map the difference, or classify it into vegetation loss / stable / gain. Each date is converted to reflectance first with its own scale and offset, which take the values listed under **Spectral index** above. Set them for each image's own product, because the dates can differ: in a Sentinel-2 pair where only the after scene is at processing baseline 04.00 or later, raw values move a stable pixel with red 0.05 and NIR 0.40 from NDVI 0.778 to 0.538, which the default threshold of 0.2 classifies as vegetation loss. A scale of 0.0001 for both dates, with an offset of -0.1 for the after date only, keeps it stable. Once a date is converted, a pixel whose NDVI falls outside -1 to 1 (one band converted to below 0) is NoData rather than a change, and so is a pixel that is 0 in both bands. |
 | **Transition matrix** | Cross-tabulate two land-cover rasters. The log shows the from/to matrix and the output codes each pixel as `from × 10ⁿ + to`. |
 
 **SAR** (browser only)

@@ -18,8 +18,8 @@ export function usesLocalhostCustomSchemeOrigin(platform?: NativeMediaPlatform):
   if (typeof navigator === "undefined") return false;
   const ua = navigator.userAgent ?? "";
   const navPlatform = navigator.platform ?? "";
-  // Anchored: an unanchored /Win/i also matches the "Darwin" in the
-  // macOS platform token and would falsely pick the Windows URL form.
+  // Anchored: an unanchored /Win/i also matches the "Darwin" that happy-dom
+  // reports on a macOS host and would falsely pick the Windows URL form.
   return /Android/i.test(ua) || /^Win/i.test(navPlatform) || /Windows/i.test(ua);
 }
 

@@ -7206,15 +7206,6 @@
       "requiredSuffix": " | wajib",
       "selectField": "Pilih bidang",
       "fieldName": "Nama bidang",
-      "crs": {
-        "browse": "Telusuri",
-        "codePlaceholder": "Kode EPSG",
-        "searchLabel": "Cari sistem referensi koordinat",
-        "searchPlaceholder": "Cari berdasarkan nama atau kode EPSG",
-        "geographic": "Geografis",
-        "projected": "Terproyeksi",
-        "noResults": "Tidak ada sistem koordinat yang cocok. Kode EPSG apa pun tetap dapat diketik."
-      },
       "vectorUnitsNote": "Lapisan vektor dibaca sebagai WGS84, sehingga nilai jarak, spasi, dan toleransi dinyatakan dalam derajat, bukan meter. 1° kira-kira 111 km dan 0,001° kira-kira 111 m."
     },
     "sidecar": {
@@ -9276,8 +9267,7 @@
               "description": "Koreksi kecerahan tanah SAVI (0 tutupan rapat → 1 tanah terbuka)."
             },
             "scale": {
-              "label": "Skala reflektansi",
-              "description": "Pengali yang mengonversi nilai piksel ke reflektansi (0–1). Biarkan 1 untuk indeks selisih ternormalisasi; atur untuk EVI/SAVI pada citra DN bilangan bulat (mis. 0.0001 untuk Sentinel-2 L2A)."
+              "label": "Skala reflektansi"
             }
           }
         },

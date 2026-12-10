@@ -7206,15 +7206,6 @@
       "requiredSuffix": " | yêu cầu",
       "selectField": "Chọn một trường",
       "fieldName": "Tên trường",
-      "crs": {
-        "browse": "Duyệt qua",
-        "codePlaceholder": "mã EPSG",
-        "searchLabel": "Tìm kiếm hệ quy chiếu tọa độ",
-        "searchPlaceholder": "Tìm kiếm theo tên hoặc mã EPSG",
-        "geographic": "Địa lý",
-        "projected": "Đã chiếu",
-        "noResults": "Không có hệ tọa độ phù hợp. Mọi mã EPSG vẫn có thể gõ được."
-      },
       "vectorUnitsNote": "Các lớp vectơ được đọc dưới dạng WGS84, do đó, các giá trị khoảng cách, khoảng cách và dung sai được tính bằng độ chứ không phải mét. 1° là khoảng 111 km và 0,001° là khoảng 111 m."
     },
     "sidecar": {
@@ -9276,8 +9267,7 @@
               "description": "Hiệu chỉnh độ sáng đất của SAVI (0 thảm phủ dày → 1 đất trống)."
             },
             "scale": {
-              "label": "Hệ số phản xạ",
-              "description": "Hệ số nhân chuyển giá trị pixel thành phản xạ (0–1). Giữ 1 cho các chỉ số hiệu số chuẩn hóa; đặt cho EVI/SAVI trên ảnh DN số nguyên (ví dụ 0.0001 cho Sentinel-2 L2A)."
+              "label": "Hệ số phản xạ"
             }
           }
         },

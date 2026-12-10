@@ -7343,15 +7343,6 @@
       "requiredSuffix": " | zorunlu",
       "selectField": "Bir alan seçin",
       "fieldName": "Alan adı",
-      "crs": {
-        "browse": "Gözat",
-        "codePlaceholder": "EPSG kodu",
-        "searchLabel": "Koordinat referans sistemlerinde ara",
-        "searchPlaceholder": "Ada veya EPSG koduna göre ara",
-        "geographic": "Coğrafi",
-        "projected": "İzdüşümlü",
-        "noResults": "Eşleşen koordinat sistemi yok. Yine de herhangi bir EPSG kodu yazılabilir."
-      },
       "vectorUnitsNote": "Vektör katmanları WGS84 olarak okunur; bu nedenle mesafe, aralık ve tolerans değerleri metre değil derece cinsindendir. 1° yaklaşık 111 km, 0,001° ise yaklaşık 111 m'dir."
     },
     "sidecar": {
@@ -9413,8 +9404,7 @@
               "description": "SAVI toprak parlaklığı düzeltmesi (0 yoğun örtü → 1 çıplak toprak)."
             },
             "scale": {
-              "label": "Yansıtım ölçeği",
-              "description": "Piksel değerlerini yansıtıma (0–1) dönüştüren çarpan. Normalleştirilmiş fark indeksleri için 1'de bırakın; tamsayı DN görüntülerinde EVI/SAVI için ayarlayın (örn. Sentinel-2 L2A için 0.0001)."
+              "label": "Yansıtım ölçeği"
             }
           }
         },
