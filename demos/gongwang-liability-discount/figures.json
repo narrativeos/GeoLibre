@@ -1,0 +1,34 @@
+{
+  "$comment": "版式规格出图（scripts/take-demo-screenshot.mjs --only=figures 读取）。每张 figure：preset 定 viewport+deviceScaleFactor，title/subtitle/source 进图，mode map 走地图（可 focus 相机 + 开 popup），mode chart 用内嵌 SVG 图表替换图面。margin 为四边统一留白（CSS px 占短边百分比）。单位一律元。",
+  "figures": [
+    {
+      "id": "province-discount-full",
+      "preset": "report-a4-portrait-1600",
+      "mode": "map",
+      "title": "工亡赔偿两臂对比 · 省级折价率 choropleth",
+      "subtitle": "经公臂 998 件 + 不经公臂 9 件 = 1007 件；折价率 = 实赔金额元 ÷ 法定基线元（红＝协议吃得多，蓝＝协议超法定）",
+      "source": "数据：工亡语料 1007 件（2013–2025）· 省界 DataV GeoAtlas · 法定基线 OpenLawData 参数表 v1.0.0 · 金额单位：元 · 自然断点 7 档",
+      "legend": { "fromLayer": "province-discount-choropleth", "title": "折价率中位数（分省）" }
+    },
+    {
+      "id": "bimodal-dashboard",
+      "preset": "report-a4-portrait-1600",
+      "mode": "chart",
+      "title": "金额带双峰 · 折价率分布与金额带规律（经公臂 998 件）",
+      "subtitle": "折价率双峰：33% < 0.3（协议远低于法定），24% ≥ 1.2（协议高于法定）；金额带越低，协议折价越狠（<30万 中位 0.15 → ≥120万 中位 3.19）",
+      "source": "数据：工亡语料 1007 件之经公臂 998 件 · 折价率 7 档区间与金额带 4 档件数 · 实赔与基线单位：元 · 切片 demos/gongwang-liability-discount/discount-bimodal-bands.geojson",
+      "chart": { "geojson": "demos/gongwang-liability-discount/discount-bimodal-bands.geojson" }
+    },
+    {
+      "id": "wuyi-pin-closeup",
+      "preset": "report-a4-landscape-1600",
+      "mode": "map",
+      "title": "武邑注记针特写 · 数据质量注记（不经公臂 9 件）",
+      "subtitle": "不经公臂小样本逐件注记：私了协议路径，含武邑种子（协议层全 unknown，未入明细行）与武邑试填 1 件；点针开 popup 查看全文",
+      "source": "数据：工亡语料 1007 件 · 注记针位于南海诸岛北侧海面（113.5°E, 16.5°N）· 金额单位：元",
+      "focus": { "center": [113.5, 16.5], "zoom": 6.3 },
+      "openPopup": true,
+      "legend": { "fromLayer": "data-quality-annotation", "title": "注记针（数据质量注记，点开后选中高亮）" }
+    }
+  ]
+}
