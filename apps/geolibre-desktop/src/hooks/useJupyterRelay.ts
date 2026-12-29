@@ -13,7 +13,7 @@ import {
 import { connectLiveRelay, subscribeLiveRelayReady } from "../lib/live-relay";
 import { isDesktopRuntime } from "../lib/is-mobile";
 import { listAssistantToolEntries } from "@geolibre/plugins/assistant-tool-registry";
-import { waitForPluginTools } from "../lib/assistant/plugin-activation";
+import { waitForPluginTools } from "../lib/assistant/plugin-tools-wait";
 import { createLivePluginCommands } from "../lib/live-plugin-tools";
 import {
   activatePluginForAssistant,
@@ -21,7 +21,8 @@ import {
   getPluginManager,
   listAssistantActivatablePlugins,
 } from "./usePlugins";
-import { type ScriptingHandlers, createScriptingHandlers } from "../lib/scripting/scriptingApi";
+import { loadScriptingApi } from "../lib/scripting/load-scripting-api";
+import type { ScriptingHandlers } from "../lib/scripting/scriptingApi";
 
 // The app side of the desktop map-command relays. This is the SIBLING of
 // useNotebookBridge: that one receives commands over postMessage from the
@@ -146,26 +147,53 @@ function connectRelay<T>(
  *
  * Connects to the Jupyter relay whenever a Jupyter server is running, and
  * reconnects with backoff if its socket drops. Subscribes to the desktop shell's
- * Live MCP relay whenever the user has allowed it. Inert on web.
+ * Live MCP relay whenever the user has allowed it. Inert on web, where neither
+ * relay exists and the command surface is not loaded (issue #4110).
  *
  * @param mapControllerRef - Ref to the live map controller, read lazily by the
  *   command handlers.
  */
 export function useJupyterRelay(mapControllerRef: RefObject<MapEngine | null>): void {
   useEffect(() => {
-    const handlers = createScriptingHandlers({
-      getController: () => mapControllerRef.current,
-    });
-    const stopJupyter = connectRelay(
-      subscribeJupyterServer,
-      relaySocketUrl,
-      handlers,
-      "Jupyter relay",
-    );
-    const stopDesktop = isDesktopRuntime() ? connectDesktopRelay(handlers, mapControllerRef) : null;
+    if (!isDesktopRuntime()) return;
+    let stopped = false;
+    let stop: (() => void) | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const start = async (attempt: number) => {
+      let api: Awaited<ReturnType<typeof loadScriptingApi>>;
+      try {
+        api = await loadScriptingApi();
+      } catch (error) {
+        console.error("Could not start the map command relays", error);
+        // Nothing else would connect them: a Jupyter server or a Live MCP
+        // consent that starts later only reaches relays that are subscribed.
+        if (!stopped) {
+          retryTimer = setTimeout(() => void start(attempt + 1), relayReconnectDelay(attempt));
+        }
+        return;
+      }
+      if (stopped) return;
+      const handlers = api.createScriptingHandlers({
+        getController: () => mapControllerRef.current,
+      });
+      const stopJupyter = connectRelay(
+        subscribeJupyterServer,
+        relaySocketUrl,
+        handlers,
+        "Jupyter relay",
+      );
+      const stopDesktop = connectDesktopRelay(handlers, mapControllerRef);
+      stop = () => {
+        void handlers.focusLocation?.({ clear: true });
+        stopJupyter();
+        stopDesktop();
+      };
+    };
+    void start(0);
     return () => {
-      stopJupyter();
-      stopDesktop?.();
+      stopped = true;
+      if (retryTimer !== null) clearTimeout(retryTimer);
+      stop?.();
     };
     // Mount-only: the ref is stable and read lazily inside the handlers.
   }, [mapControllerRef]);

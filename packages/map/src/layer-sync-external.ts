@@ -72,6 +72,24 @@ export function setExternalDeckLayerOrderHandler(
   externalDeckLayerOrderHandler = handler;
 }
 
+const mapDeckLayerOrderHandlers = new WeakMap<
+  maplibregl.Map,
+  (layerId: string, beforeId: string | undefined) => void
+>();
+
+/**
+ * Register (or clear with `null`) the deck-layer order handler of one map. A
+ * split-view pane draws its rasters with a control of its own, so its order
+ * must never reach the global handler, which drives the primary map's.
+ */
+export function setMapDeckLayerOrderHandler(
+  map: maplibregl.Map,
+  handler: ((layerId: string, beforeId: string | undefined) => void) | null,
+): void {
+  if (handler) mapDeckLayerOrderHandlers.set(map, handler);
+  else mapDeckLayerOrderHandlers.delete(map);
+}
+
 export function isExternalNativeLayer(layer: GeoLibreLayer): boolean {
   return getExternalNativeLayerIds(layer).length > 0;
 }
@@ -80,6 +98,7 @@ export function syncExternalNativeLayer(
   map: maplibregl.Map,
   layer: GeoLibreLayer,
   beforeId?: string,
+  allowExternalBridge = true,
 ): void {
   const nativeLayerIds = getExternalNativeLayerIds(layer);
   const arcgisStyle = arcgisVectorStyle(layer);
@@ -112,15 +131,22 @@ export function syncExternalNativeLayer(
   // properties to set, so the panel's opacity/visibility only reach it through
   // the setters the registration supplied. Forward them before the branches
   // below, which cover the native visibility/zoom/order work the custom layer
-  // still honors.
-  applyExternalNativePaintBridge(layer);
+  // still honors. When a full basemap style swap dropped the plugin's native
+  // layer(s), run the bridge's `restore` hook first so the visibility/order
+  // sync below finds the re-attached layer(s). Secondary panes and overview
+  // maps pass `allowExternalBridge = false` because the global bridge targets
+  // the primary map's plugin control.
+  if (allowExternalBridge) {
+    restoreExternalNativeLayer(map, layer, nativeLayerIds, beforeId);
+    applyExternalNativePaintBridge(layer);
+  }
 
   // Custom render layers (e.g. 3D Tiles) manage their own visibility, opacity,
   // and zoom behavior through the control that registered them, so the standard
   // visibility/paint/zoom-range sync below must be skipped — only ordering is
   // handled here.
   if (isExternalCustomLayer(layer)) {
-    syncExternalCustomLayer(map, layer, nativeLayerIds, beforeId);
+    syncExternalCustomLayer(map, layer, nativeLayerIds, beforeId, allowExternalBridge);
     return;
   }
 
@@ -217,6 +243,7 @@ function syncExternalCustomLayer(
   layer: GeoLibreLayer,
   nativeLayerIds: string[],
   beforeId?: string,
+  allowExternalBridge = true,
 ): void {
   // Controls whose native fills are ordinary vector polygons (e.g. Overture
   // Maps buildings) opt into GeoLibre-owned 3D extrusion. The Style panel
@@ -262,7 +289,10 @@ function syncExternalCustomLayer(
   // `deck-layer-group-*` keyed by its beforeId prop), so forward the computed
   // beforeId to the control that owns it.
   if (layer.metadata.externalDeckLayer === true) {
-    externalDeckLayerOrderHandler?.(layer.id, beforeId);
+    const handler =
+      mapDeckLayerOrderHandlers.get(map) ??
+      (allowExternalBridge ? externalDeckLayerOrderHandler : null);
+    handler?.(layer.id, beforeId);
   }
 }
 
@@ -429,6 +459,32 @@ export const appliedBridgeState = new Map<
   string,
   { bridge: ExternalNativePaintBridge; opacity: number; visible: boolean }
 >();
+
+// Re-attach a plugin-owned native layer (for example a Zarr custom WebGL layer)
+// when a full style swap dropped it from the map.
+function restoreExternalNativeLayer(
+  map: maplibregl.Map,
+  layer: GeoLibreLayer,
+  nativeLayerIds: string[],
+  beforeId?: string,
+): void {
+  if (nativeLayerIds.length === 0) return;
+  const bridge = getExternalNativePaintBridge(layer.id);
+  if (!bridge?.restore) return;
+  const missingIds = nativeLayerIds.filter((id) => !map.getLayer(id));
+  if (missingIds.length === 0) return;
+  try {
+    bridge.restore(beforeId);
+  } catch (error) {
+    console.warn(`[layer-sync] restore hook failed for layer "${layer.id}":`, error);
+  }
+  // A restored layer may have recreated its renderer or lost its last applied
+  // opacity/visibility, so clear the cache and let applyExternalNativePaintBridge
+  // push the current store state once. Check the map rather than the hook's
+  // outcome: a hook that re-attached a layer and then threw still needs the
+  // push, while one that restored nothing must not repeat it on every sync.
+  if (missingIds.some((id) => map.getLayer(id))) appliedBridgeState.delete(layer.id);
+}
 
 // Forward the panel's generic controls to a plugin-painted layer's own API. The
 // setters are optional, so a plugin can bridge opacity only (the common case:

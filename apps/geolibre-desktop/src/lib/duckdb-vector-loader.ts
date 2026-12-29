@@ -3,6 +3,7 @@ import {
   geoArrowToFeatureCollection,
   LARGE_VECTOR_FEATURE_THRESHOLD,
   registerVectorDataset,
+  type CrsTransformMetadataRecord,
   type GeoArrowBatch,
 } from "@geolibre/core";
 import type { FeatureCollection, Geometry, Position } from "geojson";
@@ -33,7 +34,11 @@ import {
 } from "./geoparquet-crs";
 import { parseGeoParquetMetadata } from "./geoparquet-metadata";
 import { parquetKeyValueMetadataOption } from "./parquet-kv-metadata";
-import { confirmLargeDataset, type DuckDbVectorLoadOptions } from "./duckdb-vector-guard";
+import {
+  confirmCrsTransformGuard,
+  confirmLargeDataset,
+  type DuckDbVectorLoadOptions,
+} from "./duckdb-vector-guard";
 import { readDxfCodepage, recodeCadFeatureCollection } from "./cad-encoding";
 import { featureCollectionFromBatches } from "./duckdb-feature-batches";
 import { ensureGpkgFeatureCount } from "./gpkg-ogr-contents";
@@ -262,17 +267,21 @@ export async function ensureSpatialExtension(
  */
 function createCommunityExtensionLoader(
   name: "h3" | "a5" | "duck_dggs",
-): (connection: duckdb.AsyncDuckDBConnection) => Promise<void> {
-  let promise: Promise<void> | null = null;
-  return async (connection) => {
-    promise ??= (async () => {
-      await connection.query(`INSTALL ${name} FROM community`);
-      await connection.query(`LOAD ${name}`);
-    })();
+): (db: duckdb.AsyncDuckDB, connection: duckdb.AsyncDuckDBConnection) => Promise<void> {
+  const byDb = new WeakMap<duckdb.AsyncDuckDB, Promise<void>>();
+  return async (db, connection) => {
+    let promise = byDb.get(db);
+    if (!promise) {
+      promise = (async () => {
+        await connection.query(`INSTALL ${name} FROM community`);
+        await connection.query(`LOAD ${name}`);
+      })();
+      byDb.set(db, promise);
+    }
     try {
       await promise;
     } catch (error) {
-      promise = null;
+      if (byDb.get(db) === promise) byDb.delete(db);
       throw error;
     }
   };
@@ -370,6 +379,22 @@ export { rowsFromResult };
 
 function isParquetExtension(extension: string): boolean {
   return extension === "parquet" || extension === "geoparquet";
+}
+
+// Monotonic suffix so concurrent loads/probes of same-named files register
+// distinct DuckDB VFS entries and never drop another call's active buffer.
+let vectorVfsSeq = 0;
+
+function scopeVectorFileForVfs(file: DuckDbVectorFile): DuckDbVectorFile {
+  const prefix = `__geolibre_vec_${++vectorVfsSeq}_`;
+  return {
+    ...file,
+    name: `${prefix}${file.name}`,
+    siblingFiles: file.siblingFiles?.map((sibling) => ({
+      ...sibling,
+      name: `${prefix}${sibling.name}`,
+    })),
+  };
 }
 
 /**
@@ -690,7 +715,7 @@ async function countFeatures(
 async function loadGeoPackageVector(
   file: DuckDbVectorFile,
   options: DuckDbVectorLoadOptions,
-): Promise<FeatureCollection> {
+): Promise<LoadedDuckDbVectorResult> {
   // Guard large datasets on the single GeoPackage open: the count is taken
   // before the rows are read, so the file is not parsed twice.
   const onBeforeRead = options.onLargeDataset
@@ -704,8 +729,14 @@ async function loadGeoPackageVector(
     options.layer,
   );
   if (epsgCode == null) {
-    return featureCollection as FeatureCollection;
+    return { geojson: featureCollection as FeatureCollection };
   }
+
+  const crsTransform = await confirmCrsTransformGuard(
+    `EPSG:${epsgCode}`,
+    file.name,
+    options.onCrsTransform,
+  );
 
   // Tag the collection with its source CRS and reproject to WGS84 through the
   // shared DuckDB ST_Transform path (the GeoJSON reader it uses is not affected
@@ -715,7 +746,10 @@ async function loadGeoPackageVector(
     ...tagRowIds(featureCollection as FeatureCollection),
     crs: { type: "name", properties: { name: `EPSG:${epsgCode}` } },
   } as FeatureCollection;
-  return liftRowIds(await reprojectFeatureCollectionToWgs84(tagged));
+  return {
+    geojson: liftRowIds(await reprojectFeatureCollectionToWgs84(tagged)),
+    ...(crsTransform ? { crsTransform } : {}),
+  };
 }
 
 async function queryGeoArrowBatch(
@@ -738,6 +772,7 @@ async function queryGeoArrowBatch(
 export interface LoadedDuckDbVectorResult {
   geojson: FeatureCollection;
   datasetId?: string;
+  crsTransform?: CrsTransformMetadataRecord;
 }
 
 export async function loadDuckDbVectorFile(
@@ -772,12 +807,13 @@ async function loadDuckDbVectorInternal(
   // crash in DuckDB's ST_Read (issue #393). A file mislabelled `.gpkg` that is
   // not actually SQLite falls through to the generic ST_Read path below.
   if (file.extension === "gpkg" && isLikelyGeoPackage(file.data)) {
-    return { geojson: await loadGeoPackageVector(file, options) };
+    return loadGeoPackageVector(file, options);
   }
 
   const db = await getDatabase();
   const connection = await db.connect();
   let fallbackConnection: duckdb.AsyncDuckDBConnection | null = null;
+  const scopedFile = scopeVectorFileForVfs(file);
 
   try {
     // Capture the `.prj` sidecar CRS before registering the file buffers, which
@@ -785,27 +821,27 @@ async function loadDuckDbVectorInternal(
     // leave the `.prj` unreadable by the reprojection fallback (issue #1148).
     // Inside the try so the finally still closes the connection if it throws.
     // `prjSidecarCrs` is `.shp`-scoped, so a non-shapefile's siblings are safe.
-    const prjCrs = prjSidecarCrs(file);
+    const prjCrs = prjSidecarCrs(scopedFile);
     // Read $DWGCODEPAGE / $ACADVER before registerFileBuffer transfers (and
     // detaches) the bytes. WASM GDAL has no iconv, so DXF TEXT is recoded
     // after ST_Read. Other formats skip this (null → no-op).
-    const dxfCodepage = file.extension === "dxf" ? readDxfCodepage(file.data) : null;
+    const dxfCodepage = scopedFile.extension === "dxf" ? readDxfCodepage(scopedFile.data) : null;
 
-    await registerVectorFileBuffers(db, file);
+    await registerVectorFileBuffers(db, scopedFile);
     await ensureSpatialExtension(
       db,
       connection,
-      parquetWarmUp(connection, file.extension, file.name),
+      parquetWarmUp(connection, scopedFile.extension, scopedFile.name),
     );
 
-    const sql = sourceSql(file.name, file.extension, options.layer);
+    const sql = sourceSql(scopedFile.name, scopedFile.extension, options.layer);
     const description = rowsFromResult(await connection.query(`DESCRIBE ${sql}`));
     // A GeoParquet's own `geo` block names the geometry column, which beats
     // guessing from column names when a file carries several binary columns.
     // The document is read once here and reused for the CRS below.
-    const isParquet = isParquetExtension(file.extension);
+    const isParquet = isParquetExtension(scopedFile.extension);
     const geoMetadataJson = isParquet
-      ? await readGeoParquetMetadataJson(connection, file.name)
+      ? await readGeoParquetMetadataJson(connection, scopedFile.name)
       : null;
     const detected = await validateDetectedGeometry(
       connection,
@@ -829,7 +865,14 @@ async function loadDuckDbVectorInternal(
     // surface-WKB fallback below can reuse it.
     const sourceCrs =
       options.overrideSourceCrs?.trim() ||
-      (await readSourceCrs(connection, file, prjCrs, detected.column, geoMetadataJson));
+      (await readSourceCrs(connection, scopedFile, prjCrs, detected.column, geoMetadataJson));
+
+    // Check CRS transformation accuracy/availability before materializing geometry (issue #4169).
+    const crsTransform = await confirmCrsTransformGuard(
+      sourceCrs,
+      file.name,
+      options.onCrsTransform,
+    );
 
     // Tracks whether the large-dataset guard already confirmed, so the
     // surface-WKB fallback does not prompt a second time (or skip it entirely
@@ -886,7 +929,7 @@ async function loadDuckDbVectorInternal(
           // error never leaves an unowned entry in the dataset registry.
           const geojson = geoArrowToFeatureCollection(batch) as FeatureCollection;
           const datasetId = registerVectorDataset(batch);
-          return { geojson, datasetId };
+          return { geojson, datasetId, ...(crsTransform ? { crsTransform } : {}) };
         }
         if (fastPathFailed) {
           // Re-running ST_Read on a connection after a failed scan can trip a
@@ -908,7 +951,10 @@ async function loadDuckDbVectorInternal(
       );
       // Features may carry a null geometry; the app's layer model treats them
       // as a regular FeatureCollection and the map ignores null geometries.
-      return { geojson: recodeCadFeatureCollection(collection as FeatureCollection, dxfCodepage) };
+      return {
+        geojson: recodeCadFeatureCollection(collection as FeatureCollection, dxfCodepage),
+        ...(crsTransform ? { crsTransform } : {}),
+      };
     } catch (error) {
       // DuckDB Spatial's WKB reader rejects surface geometries (TIN /
       // PolyhedralSurface), which its bundled GDAL emits for ESRI MultiPatch
@@ -933,13 +979,15 @@ async function loadDuckDbVectorInternal(
       return {
         geojson: await loadViaKeepWkbFallback(
           db,
-          file,
+          scopedFile,
+          file.name,
           options,
           sourceCrs,
           error,
           guardConfirmed,
           dxfCodepage,
         ),
+        ...(crsTransform ? { crsTransform } : {}),
       };
     }
   } finally {
@@ -957,6 +1005,10 @@ async function loadDuckDbVectorInternal(
       // load error from the try block is discarded.
       console.warn("[GeoLibre] Failed to close DuckDB connection", closeError);
     }
+    await dropFilesIfPresent(db, [
+      scopedFile.name,
+      ...(scopedFile.siblingFiles?.map((s) => s.name) ?? []),
+    ]);
   }
 }
 
@@ -984,6 +1036,7 @@ async function loadDuckDbVectorInternal(
 async function loadViaKeepWkbFallback(
   db: duckdb.AsyncDuckDB,
   file: DuckDbVectorFile,
+  displayName: string,
   options: DuckDbVectorLoadOptions,
   sourceCrs: string | null,
   originalError: unknown,
@@ -1018,7 +1071,7 @@ async function loadViaKeepWkbFallback(
     // it, so a huge MultiPatch file still prompts before every row is decoded.
     if (options.onLargeDataset && !guardConfirmed) {
       const featureCount = await countFeatures(connection, wkbSql);
-      await confirmLargeDataset({ name: file.name, featureCount }, options.onLargeDataset);
+      await confirmLargeDataset({ name: displayName, featureCount }, options.onLargeDataset);
     }
     const rows = rowsFromResult(await connection.query(wkbSql));
     // Null geometries are legal in a FeatureCollection; the map ignores them.
@@ -1072,8 +1125,9 @@ export interface CadLayerInfo {
 export async function readCadLayers(file: DuckDbVectorFile): Promise<CadLayerInfo[]> {
   const db = await getDatabase();
   const connection = await db.connect();
+  const scopedFile = scopeVectorFileForVfs(file);
   try {
-    await registerVectorFileBuffers(db, file);
+    await registerVectorFileBuffers(db, scopedFile);
     await ensureSpatialExtension(db, connection);
     const rows = rowsFromResult(
       await connection.query(
@@ -1083,7 +1137,7 @@ export async function readCadLayers(file: DuckDbVectorFile): Promise<CadLayerInf
            l.geometry_fields[1].type AS geom_type
          FROM (
            SELECT UNNEST(layers) AS l
-           FROM ST_Read_Meta(${quoteSqlString(file.name)})
+           FROM ST_Read_Meta(${quoteSqlString(scopedFile.name)})
          )`,
       ),
     );
@@ -1097,10 +1151,10 @@ export async function readCadLayers(file: DuckDbVectorFile): Promise<CadLayerInf
     }));
   } finally {
     // Release the probe's file buffer so the worker does not hold a second copy
-    // while the subsequent loadDuckDbVectorFile re-registers the same name.
+    // while the subsequent loadDuckDbVectorFile registers its own scoped name.
     await dropFilesIfPresent(db, [
-      file.name,
-      ...(file.siblingFiles?.map((sibling) => sibling.name) ?? []),
+      scopedFile.name,
+      ...(scopedFile.siblingFiles?.map((sibling) => sibling.name) ?? []),
     ]);
     await connection.close();
   }
@@ -1320,10 +1374,14 @@ export async function convertDuckDbVectorToGeoParquet(
   const db = await getDatabase();
   const connection = await db.connect();
   const outputFile = `${exportBaseName()}.${EXPORT_GEOPARQUET_EXTENSION}`;
-  const registeredFiles = [file.name, ...(file.siblingFiles ?? []).map((sibling) => sibling.name)];
+  const scopedFile = scopeVectorFileForVfs(file);
+  const registeredFiles = [
+    scopedFile.name,
+    ...(scopedFile.siblingFiles ?? []).map((sibling) => sibling.name),
+  ];
 
   try {
-    await registerVectorFileBuffers(db, file);
+    await registerVectorFileBuffers(db, scopedFile);
     // Warm up the Parquet read path before LOAD spatial (see `parquetWarmUp`).
     // CSV input uses `read_csv_auto` and non-Parquet vector files use `ST_Read`,
     // neither affected by the bug; `parquetWarmUp` returns undefined for both,
@@ -1331,7 +1389,7 @@ export async function convertDuckDbVectorToGeoParquet(
     await ensureSpatialExtension(
       db,
       connection,
-      options.csv ? undefined : parquetWarmUp(connection, file.extension, file.name),
+      options.csv ? undefined : parquetWarmUp(connection, scopedFile.extension, scopedFile.name),
     );
 
     let geometryColumn: string;
@@ -1344,9 +1402,9 @@ export async function convertDuckDbVectorToGeoParquet(
       const latSql = quoteIdentifier(options.csv.latColumn);
       source =
         `SELECT *, ST_Point(CAST(${lonSql} AS DOUBLE), CAST(${latSql} AS DOUBLE)) ` +
-        `AS ${geometrySql} FROM read_csv_auto(${quoteSqlString(file.name)}, header=true)`;
+        `AS ${geometrySql} FROM read_csv_auto(${quoteSqlString(scopedFile.name)}, header=true)`;
     } else {
-      const sql = sourceSql(file.name, file.extension);
+      const sql = sourceSql(scopedFile.name, scopedFile.extension);
       const description = rowsFromResult(await connection.query(`DESCRIBE ${sql}`));
       const detected = await validateDetectedGeometry(
         connection,

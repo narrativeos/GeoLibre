@@ -136,7 +136,10 @@ grids render on the globe, and regional layers with `source.minZoom` set
 views do not read chunks across the whole globe. Point time series read the
 repository directly, so they work for every dataset; the picked point is a
 GeoJSON circle the globe draws as an entity. A renderer swap restarts the
-panel, so a picked point does not carry over.
+panel, so a picked point does not carry over. Winds as arrows or moving lines
+stay on the 2D maps: the globe draws no derived geometry (`geometryGenerators`
+in `MapEngineCapabilities`), so the panel refuses to add them there, and an arrow
+layer that a project already has shows nothing and reads nothing.
 
 USGS LiDAR searches and draws its footprints through the facade too. Its
 deck.gl overlay has nothing to draw into, so each cloud it loads is listed as
@@ -192,7 +195,8 @@ The remaining built-in plugins also run on the globe:
   left/right split for imagery and 3D Tiles; GeoJSON overlays remain full-globe).
 - **Route Animation**: renders animated 2D ground-clamped and 3D Z-elevated
   trails and heading-rotated markers via a dedicated Cesium `CustomDataSource`
-  with `CallbackProperty` updates, 60 fps camera follow via `setCameraView`,
+  with `CallbackProperty` updates, 60 fps camera follow via `setCameraView`
+  (with `keepOnTerrain`, so a paused camera is corrected as terrain loads),
   and canvas video recording.
 - **Deck.gl Layer**: `CesiumLayerSync` draws all 14 deck.gl layer kinds
   natively on the globe (including Marching Squares `contour` isolines,

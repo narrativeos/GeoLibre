@@ -1,11 +1,12 @@
 import type { GeoLibreProject } from "@geolibre/core";
 import type { ArcgisProjectMapChoice } from "../../lib/arcgis-project-import";
 
-/** Keychain changes a save made early, undone unless the project is written. */
+/** Credential changes a save made early, undone unless the project is written. */
 export interface SaveCredentials {
   rollback: Record<string, string> | null;
+  writtenSecrets: Record<string, string> | null;
   written: boolean;
-  /** Every credential reached the keychain and was left out of the file. */
+  /** Every credential reached local storage/keychain and was left out of the file. */
   stripped: boolean;
   /** The user chose to keep the remaining credentials in the file. */
   keptPlaintext: boolean;
@@ -50,8 +51,8 @@ export type EmbedVectorDataPromptChoice =
   | "cancel";
 
 /**
- * A pending "embed local vector data?" prompt, shown on the web when saving a
- * project that has local-file Add Vector Layer layers whose data would
+ * A pending "embed local data?" prompt, shown on the web when saving a project
+ * that has local-file Add Vector Layer layers or local GeoTIFFs whose data would
  * otherwise be lost on reopen (the browser exposes no path to re-read them).
  */
 export interface EmbedVectorDataPrompt {
@@ -67,6 +68,10 @@ export interface EmbedVectorDataPrompt {
   editedExportableLayerIds: string[];
   /** Total embedded size in bytes, for the size warning. */
   bytes: number;
+  /** Number of local GeoTIFF layers that can be embedded. */
+  rasterCount: number;
+  /** Size embedding those GeoTIFFs adds to the file, in bytes. */
+  rasterBytes: number;
   /**
    * Non-sandboxed desktop hosts can save layers as file references (reloaded
    * from disk on reopen) instead of embedding. Mac App Store builds are desktop

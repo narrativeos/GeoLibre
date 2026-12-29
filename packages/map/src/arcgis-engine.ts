@@ -4,6 +4,7 @@ import { createArcgisScaleBar, type ArcgisScaleBar } from "./arcgis-scale-bar";
 import type * as maplibregl from "maplibre-gl";
 import type { Position } from "geojson";
 import {
+  normalizeArcgisWkid,
   type MapPreferences,
   type MapProjection,
   type StoryChapterAnimation,
@@ -30,7 +31,8 @@ import {
   type ArcgisView,
   type ArcgisWidget,
 } from "./arcgis-sdk";
-import { drawExtentOnCanvas } from "./extent-drawing";
+import { createExtentDrawingSlot, drawExtentOnCanvas } from "./extent-drawing";
+import { waitUntilRendered } from "./map-capture";
 import {
   type ArcgisEngineMessages,
   DEFAULT_ARCGIS_MESSAGES,
@@ -41,9 +43,9 @@ import { HIT_TOLERANCE_PX, geojsonToArcgisGeometry } from "./arcgis-engine-ident
 import { ArcgisEngineBasemap } from "./arcgis-engine-basemap";
 export { geojsonToArcgisGeometry } from "./arcgis-engine-identify";
 export { ARCGIS_WORLD_ELEVATION_URL } from "./arcgis-engine-terrain";
+export { arcgisSceneMode, type ArcgisSceneMode } from "./arcgis-scene-mode";
+export { ARCGIS_CAPABILITIES, ARCGIS_DECK_CAPABILITIES } from "./engine-capabilities";
 export {
-  ARCGIS_CAPABILITIES,
-  ARCGIS_DECK_CAPABILITIES,
   type ArcgisEngineMessages,
   arcgisPointLngLat,
   bearingToRotation,
@@ -83,33 +85,6 @@ const HOSTED_CONTROL_ORDER: readonly BuiltInMapControl[] = [
   "scale",
   "layer-control",
 ];
-
-/**
- * How an ArcGIS pane renders: a flat `MapView`, or a `SceneView` that is
- * either a globe (`global`) or a flat 3D map (`local`).
- */
-export type ArcgisSceneMode = "2d" | "global" | "local";
-
-/**
- * The view an ArcGIS pane needs for the project's map preferences.
- *
- * The SDK splits what MapLibre does in one map across two view classes: a
- * `MapView` cannot tilt, draw a globe or drape terrain, and a `SceneView`
- * does all three. So the globe projection selects a global scene, terrain on
- * a Mercator map selects a local (projected) scene, and only a Mercator map
- * without terrain stays a `MapView`. A flat map in a projection other than
- * Web Mercator (issue #2708) is always a `MapView`: a local scene cannot use
- * it, so terrain is set aside there. The canvas rebuilds the view when the
- * answer changes.
- */
-export function arcgisSceneMode(
-  projection: MapProjection,
-  terrainEnabled: boolean,
-  customProjection = false,
-): ArcgisSceneMode {
-  if (projection === "globe") return "global";
-  return terrainEnabled && !customProjection ? "local" : "2d";
-}
 
 /** Keys the SDK's keyboard navigation moves the camera with. */
 const CAMERA_KEYS = new Set([
@@ -343,6 +318,7 @@ export class ArcgisEngine extends ArcgisEngineBasemap implements MapEngine {
       () => {
         if (!this.view) return;
         this.constrainSettledView();
+        this.turnBearingSymbols();
         const zoom = Math.round(viewZoom(this.view));
         if (zoom === this.compiledZoom) return;
         this.compiledZoom = zoom;
@@ -487,6 +463,12 @@ export class ArcgisEngine extends ArcgisEngineBasemap implements MapEngine {
   readProjection(): MapProjection {
     return this.sceneView()?.viewingMode === "global" ? "globe" : "mercator";
   }
+  readDisplayWkid(): number | null {
+    if (this.readProjection() === "globe") return null;
+    const sr = this.view?.spatialReference;
+    if (!sr || sr.isWebMercator) return null;
+    return normalizeArcgisWkid(sr.latestWkid ?? sr.wkid) ?? null;
+  }
   applyMapPreferences(p: MapPreferences): void {
     this.preferences = p;
     if (!this.view) return;
@@ -598,18 +580,24 @@ export class ArcgisEngine extends ArcgisEngineBasemap implements MapEngine {
     this.disposers.add(dispose);
     return dispose;
   }
+  private readonly extentDrawingSlot = createExtentDrawingSlot();
   drawExtent(options: ExtentDrawingOptions): () => void {
     const view = this.view;
-    if (!view) return () => {};
-    const stop = drawExtentOnCanvas(
-      this.canvas(),
-      (p) => {
-        // A corner outside the projection's domain is no location; the
-        // drawing ignores it (or cancels, on release) rather than using one.
-        return this.lngLatOf(view.toMap({ x: p.x, y: p.y }));
-      },
-      () => this.suspendNavigation(),
-      options,
+    if (!view) {
+      this.extentDrawingSlot.dispose();
+      return () => {};
+    }
+    const stop = this.extentDrawingSlot.start(options, (wrappedOptions) =>
+      drawExtentOnCanvas(
+        this.canvas(),
+        (p) => {
+          // A corner outside the projection's domain is no location; the
+          // drawing ignores it (or cancels, on release) rather than using one.
+          return this.lngLatOf(view.toMap({ x: p.x, y: p.y }));
+        },
+        () => this.suspendNavigation(),
+        wrappedOptions,
+      ),
     );
     const dispose = () => {
       stop();
@@ -653,6 +641,7 @@ export class ArcgisEngine extends ArcgisEngineBasemap implements MapEngine {
   getRenderStatus(): { pending: string[]; errors: string[] } {
     const pending: string[] = [];
     if (!this.view?.ready || this.view.updating) pending.push("ArcGIS map loading");
+    if (this.bufferResync.pending) pending.push("Buffer geometry");
     for (const entry of this.natives.values())
       for (const native of entry.layers)
         if (native.loadStatus === "failed" && native.loadError && !isAbortError(native.loadError)) {
@@ -685,6 +674,14 @@ export class ArcgisEngine extends ArcgisEngineBasemap implements MapEngine {
   async captureImage(): Promise<Blob> {
     const view = this.view;
     if (!view) throw new Error("ArcGIS map is not available");
+    // The screenshot takes the view as it is, so buffers still to come are waited for.
+    if (this.bufferResync.pending) {
+      await waitUntilRendered(() => {
+        if (this.view !== view) throw new Error("The map was destroyed during capture");
+        return this.getRenderStatus().pending.length > 0;
+      });
+      if (this.view !== view) throw new Error("The map was destroyed during capture");
+    }
     const shot = await view.takeScreenshot({ format: "png", ignorePadding: true });
     const response = await fetch(shot.dataUrl);
     return response.blob();

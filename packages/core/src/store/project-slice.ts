@@ -250,6 +250,8 @@ export const createProjectSlice: SliceCreator<ProjectSlice> = (set, get) => ({
         loadEditorFeaturesLayerId: null,
         perFeatureExportOpen: false,
         perFeatureExportLayerId: null,
+        similarFeaturesOpen: false,
+        similarFeaturesReference: null,
         // A pending assistant-requested Model Builder load names a model in
         // the previous project's `savedModels`.
         modelBuilderRequestedModelId: null,
@@ -357,6 +359,8 @@ export const createProjectSlice: SliceCreator<ProjectSlice> = (set, get) => ({
         loadEditorFeaturesLayerId: null,
         perFeatureExportOpen: false,
         perFeatureExportLayerId: null,
+        similarFeaturesOpen: false,
+        similarFeaturesReference: null,
         // A pending assistant-requested Model Builder load names a model in
         // the previous project's `savedModels`.
         modelBuilderRequestedModelId: null,

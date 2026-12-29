@@ -2,8 +2,9 @@ import "./lib/symbol-dispose-polyfill";
 import "./lib/crypto-random-uuid-polyfill";
 // Must precede any Map construction (see the module docs).
 import "./lib/maplibre-worker";
+import { isEarthdataProxyUrl } from "@geolibre/plugins/earthdata-relay";
 import { installEarthdataFetchAuth } from "./lib/earthdata-fetch-auth";
-import { installGeocodingTokenProvider } from "./lib/geocoding-auth";
+import { installOpfsRangeCache } from "./lib/opfs-workspace";
 import React from "react";
 import ReactDOM from "react-dom/client";
 /* App typeface — see the --font-sans/--font-mono note in index.css.
@@ -34,12 +35,7 @@ import "maplibre-gl-time-slider/style.css";
 import "maplibre-gl-usgs-lidar/style.css";
 import "maplibre-gl-vector/style.css";
 import "./index.css";
-import "./lib/basemap-style";
-import "./lib/geoagent-style";
-import "./lib/lidar-style";
-import "./lib/swipe-style";
 import { registerSW } from "virtual:pwa-register";
-import { TooltipProvider } from "@geolibre/ui";
 import { I18nextProvider } from "react-i18next";
 import type { ReactNode } from "react";
 // Puts a deep link's query back after a sign-in redirect dropped it. This import
@@ -88,7 +84,11 @@ import { configureShareOAuthReadiness, markColdShareCallback } from "./lib/share
 // Adds the Earthdata Login token to Earthdata relay requests (NASA COG
 // layers). Before Diagnostics wraps `fetch`, so its restore keeps this wrapper.
 installEarthdataFetchAuth();
-installGeocodingTokenProvider();
+installOpfsRangeCache({
+  // Earthdata relay tokens are attached inside the global fetch wrapper, so
+  // never persist token-gated Earthdata proxy ranges in the shared OPFS cache.
+  shouldCache: (url) => !isEarthdataProxyUrl(url),
+});
 
 installDiagnosticsCapture();
 
@@ -424,6 +424,7 @@ void Promise.all([
   // policy has been.
   Promise.all([import("./App"), import("./hooks/usePlugins"), deploymentPolicyReady]).then(
     ([app, plugins]) => {
+      plugins.initBuiltInPluginPolicy();
       plugins.initGeoLensDefaultUrl();
       plugins.initOverpassEndpoint();
       return app;
@@ -457,9 +458,7 @@ void Promise.all([
     root.render(
       <React.StrictMode>
         <I18nextProvider i18n={i18n}>
-          <AppErrorBoundary>
-            <TooltipProvider delayDuration={200}>{authenticatedApp}</TooltipProvider>
-          </AppErrorBoundary>
+          <AppErrorBoundary>{authenticatedApp}</AppErrorBoundary>
         </I18nextProvider>
       </React.StrictMode>,
     );

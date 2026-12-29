@@ -1,5 +1,6 @@
 import type { GeoEditorSettings } from "../geo-editor-settings";
 import projectConstants from "../project-constants.json";
+import type { LayerQuickFilter } from "./layer";
 
 export interface MapViewState {
   center: [number, number];
@@ -26,6 +27,20 @@ export interface MapGridLayout {
   cols: number;
   /** When true, all panes share a synchronized camera. */
   syncView: boolean;
+  /**
+   * When true, layer visibility and styling stay synchronized across all panes
+   * (secondary panes ignore per-pane overrides and edits from any pane write
+   * through to the primary layer). Omitted / false means each secondary pane
+   * may diverge independently.
+   */
+  syncLayers?: boolean;
+  /**
+   * Trailing cells that hold no map, for a number of maps that fills no grid
+   * (five maps in a 2 x 3 grid). Omitted when there are none, so a file that
+   * just lists fewer panes than its grid has cells still opens with the rest
+   * filled by copies of the primary map.
+   */
+  emptyCells?: number;
 }
 
 /**
@@ -52,8 +67,22 @@ export type MapRendererKind = "maplibre" | "cesium" | "mapbox" | "arcgis";
 export const DEFAULT_PRIMARY_RENDERER: MapRendererKind = "maplibre";
 
 /**
+ * Per-pane styling overrides for a single layer in a secondary split-view map
+ * (issue #4139). Any omitted property inherits the primary layer's value.
+ */
+export interface SecondaryLayerStyleOverride {
+  /** Layer opacity override in `[0, 1]`. */
+  opacity?: number;
+  /** Primary fill color override (`#rgb` or `#rrggbb`). */
+  fillColor?: string;
+  /** Primary stroke / outline color override (`#rgb` or `#rrggbb`). */
+  strokeColor?: string;
+}
+
+/**
  * A non-primary map pane: shares the primary map's basemap and layers, with its
- * own camera and per-layer visibility overrides.
+ * own camera, per-layer visibility overrides, and optional per-layer styling
+ * overrides (opacity and color).
  */
 export interface SecondaryMapView {
   /** Stable id, used as the React key and the sync-group registration id. */
@@ -73,7 +102,73 @@ export interface SecondaryMapView {
    * the layer visible (`true`) or hidden (`false`) in this pane only.
    */
   layerVisibility: Record<string, boolean>;
+  /**
+   * Per-layer styling overrides (opacity, fill color, stroke color) keyed by
+   * layer id. Absent entries inherit the primary layer's style.
+   */
+  layerStyles?: Record<string, SecondaryLayerStyleOverride>;
+  /**
+   * Quick filters applied in this pane only, keyed by layer id, on top of the
+   * layer's own filters. Small multiples are panes that each narrow the same
+   * layer to one category or year. Unlike the overrides above, they still apply
+   * while {@link MapGridLayout.syncLayers} locks the panes: that locks how a
+   * layer looks, not which of its features a pane shows.
+   */
+  layerFilters?: Record<string, LayerQuickFilter[]>;
 }
+
+/** What data the on-map overview / minimap displays alongside its basemap. */
+export type OverviewMapDatasetMode = "same" | "custom" | "basemap";
+
+/** Map corner the overview / minimap docks to. */
+export type OverviewMapPosition = "top-left" | "top-right" | "bottom-left" | "bottom-right";
+
+/**
+ * State for the optional on-map overview map / minimap (issue #4139).
+ * Persisted in `.geolibre.json` only when modified from defaults.
+ */
+export interface OverviewMapConfig {
+  /** Whether the overview map control is mounted on the map. */
+  visible: boolean;
+  /** Whether the overview map is folded to its compact corner button. */
+  collapsed: boolean;
+  /** Corner the overview map docks to. */
+  position: OverviewMapPosition;
+  /** Overview canvas width in CSS pixels. */
+  width: number;
+  /** Overview canvas height in CSS pixels. */
+  height: number;
+  /** Zoom offset relative to the primary map (negative values zoom out). */
+  zoomOffset: number;
+  /**
+   * Which project layers the overview map displays:
+   * - `"same"`: mirrors the primary map's visible layers.
+   * - `"custom"`: displays only the layers listed in {@link layerIds} (even if
+   *   hidden on the primary map, so the overview can show a different dataset).
+   * - `"basemap"`: shows only the overview basemap without project layers.
+   */
+  datasetMode: OverviewMapDatasetMode;
+  /** Layer ids displayed when {@link datasetMode} is `"custom"`. */
+  layerIds: string[];
+  /** Optional basemap style URL override; absent follows the active project basemap. */
+  basemapStyleUrl?: string;
+}
+
+/** Shared bounds for the overview map dimensions and zoom offset. */
+export const OVERVIEW_MAP_WIDTH_BOUNDS = Object.freeze({ min: 140, max: 600 });
+export const OVERVIEW_MAP_HEIGHT_BOUNDS = Object.freeze({ min: 100, max: 480 });
+export const OVERVIEW_MAP_ZOOM_OFFSET_BOUNDS = Object.freeze({ min: -12, max: 4 });
+
+export const DEFAULT_OVERVIEW_MAP_CONFIG: OverviewMapConfig = Object.freeze({
+  visible: false,
+  collapsed: false,
+  position: "bottom-left",
+  width: 250,
+  height: 180,
+  zoomOffset: -4,
+  datasetMode: "same",
+  layerIds: Object.freeze([] as string[]) as string[],
+});
 
 /** The default single-map grid (one pane, sync enabled so it turns on cleanly). */
 export const DEFAULT_MAP_GRID_LAYOUT: MapGridLayout = {
@@ -84,6 +179,15 @@ export const DEFAULT_MAP_GRID_LAYOUT: MapGridLayout = {
 
 /** Maximum rows or columns in the map grid (so at most a 4x4 = 16-pane grid). */
 export const MAX_MAP_GRID_DIM = 4;
+
+/**
+ * Maximum maps in a small-multiples grid, counting the primary map: a year of
+ * months beside the map that shows them all. Chrome keeps at most 16 WebGL
+ * contexts alive per page and drops the oldest one, the primary map's, when a
+ * 17th is created, so this leaves room for the overview map and other canvases
+ * that need a context of their own.
+ */
+export const MAX_SMALL_MULTIPLES = 13;
 
 /**
  * Live multi-user collaboration (issue #307). These types describe the
@@ -309,6 +413,15 @@ export interface MapPreferences {
    */
   offscreenFeatureArrows: boolean;
   /**
+   * Accuracy threshold in metres for CRS transformation warnings before placing
+   * data (issue #4169). When a required transformation has worse accuracy than
+   * this threshold (or unknown/ballpark accuracy), the app warns and asks the
+   * user to cancel or explicitly continue. `0` requires exact transforms only;
+   * `null` disables warnings for approximate transforms (unavailable transforms
+   * still warn). Absent means the default threshold (1 m).
+   */
+  crsTransformAccuracyThresholdMeters?: number | null;
+  /**
    * Optional attribute field name used to include unselected features in the
    * same layer that share the selected feature's value when showing off-screen
    * feature arrows (for example, an owner or group column). Absent or empty
@@ -344,6 +457,8 @@ declare global {
  * endpoint overrides fall back to the provider's default endpoints.
  */
 export interface GeocodingPreferences {
+  /** Restrict geocoding requests to relative or loopback origins only. */
+  localOnly?: boolean;
   providerId: string;
   /** Per-provider API key / access token, keyed by provider id. */
   apiKeys: Record<string, string>;

@@ -5,6 +5,7 @@ import {
   type GeoLibreLayer,
   type GeoLibreProject,
 } from "@geolibre/core";
+import { withoutEmbeddedProjectRaster } from "@geolibre/plugins/raster-layer-sync";
 import type { RefObject } from "react";
 import type { MapEngine } from "@geolibre/map";
 import { getPluginManager } from "../hooks/usePlugins";
@@ -68,6 +69,7 @@ export function buildProjectSnapshot(
     secondaryMapViews: state.secondaryMapViews,
     primaryMapLabel: state.primaryMapLabel,
     primaryRenderer: state.primaryRenderer,
+    overviewMap: state.overviewMap,
     styleLibrary: state.projectStyleLibrary,
     comments: state.comments,
     interaction: state.projectInteraction,
@@ -83,7 +85,8 @@ export function buildProjectSnapshot(
 export function buildProjectEgressSnapshot(
   mapControllerRef: RefObject<MapEngine | null>,
 ): GeoLibreProject {
-  return redactCredentials(buildProjectSnapshot(mapControllerRef));
+  const layers = useAppStore.getState().layers.map(withoutEmbeddedProjectRaster);
+  return redactCredentials(buildProjectSnapshot(mapControllerRef, { layers }));
 }
 
 /** Build a self-contained public snapshot for a remote collaborator. */
@@ -107,7 +110,7 @@ export async function buildCollaborationSnapshot(
     source = useAppStore.getState().layers;
     materialized = await materializeEmbeddableVectorLayers(source);
   }
-  const layers = prepareCollaborationLayers(source, materialized);
+  const layers = prepareCollaborationLayers(source, materialized).map(withoutEmbeddedProjectRaster);
   // Pass the prepared layers only when portability actually rewrote one, so an
   // unaffected project still snapshots straight from the live store. Nothing
   // below awaits, so the override and every field `buildProjectSnapshot` reads

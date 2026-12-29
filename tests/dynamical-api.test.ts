@@ -3,6 +3,8 @@ import { describe, it } from "node:test";
 import {
   DYNAMICAL_CATALOG_URL,
   MAX_REGIONAL_CHUNK_BYTES,
+  arrowMinZoom,
+  arrowViewChunks,
   bboxCenter,
   bboxContains,
   chunkBytes,
@@ -35,7 +37,6 @@ import {
   timeTicks,
   wrapLongitude,
   sliceDimensions,
-  sliceSelectorValue,
   slicesPerChunk,
   stepForUtcDate,
   stepsOnUtcDate,
@@ -416,6 +417,20 @@ describe("regional views", () => {
     // A budget that holds the whole grid draws at any zoom.
     assert.equal(regionalMinZoom(dataset, variable, viewport, 29 * 15 * 14_400_000), 0);
   });
+
+  it("zooms in further for the arrows of a wind, which take two variables", () => {
+    const [forecast, analysis, virtual] = [gfsForecast, gfsAnalysis, gfsVirtual].map(parsed);
+    // 9 pairs of chunks fit in 256 MB, a 3 x 3 block at zoom 6.
+    assert.equal(arrowViewChunks(analysis.variables[0]), 9);
+    assert.equal(arrowMinZoom(analysis, analysis.variables[0], viewport), 6);
+    // Colors of a whole forecast draw at any zoom, its arrows do not.
+    assert.equal(regionalMinZoom(forecast, forecast.variables[0], viewport), 0);
+    assert.ok(arrowMinZoom(forecast, forecast.variables[0], viewport) > 0);
+    assert.equal(arrowMinZoom(virtual, virtual.variables[0], viewport), 0);
+    // A view on a corner of four chunks gets them all, however large they are.
+    const large = { ...analysis.variables[0], chunks: [1, 4000, 4000] };
+    assert.equal(arrowViewChunks(large), 4);
+  });
 });
 
 describe("slice dimensions", () => {
@@ -429,15 +444,6 @@ describe("slice dimensions", () => {
     assert.equal(defaultSliceIndex(dataset, "init_time", 7942), 7941);
     assert.equal(defaultSliceIndex(dataset, "lead_time", 209), 0);
     assert.equal(defaultSliceIndex(dataset, "init_time", 0), 0);
-  });
-
-  it("passes an index unless it names another step's coordinate", () => {
-    // Lead times in seconds never collide with an index.
-    assert.equal(sliceSelectorValue(3, [0, 3600, 7200, 10800]), 3);
-    // Members numbered from zero: the index is the value.
-    assert.equal(sliceSelectorValue(2, [0, 1, 2, 3]), 2);
-    // Numbered from one: index 2 would select member 2 at index 1, so pass the value.
-    assert.equal(sliceSelectorValue(2, [1, 2, 3, 4]), 3);
   });
 });
 
@@ -519,6 +525,24 @@ describe("defaultVariableStyle", () => {
       clim: [-25, 25],
       diverging: true,
     });
+  });
+
+  it("centers a wind component on zero wherever its name says so, and starts a speed at zero", () => {
+    for (const name of ["pressure_level/wind_v", "u_component_storm_motion_0_6000m"]) {
+      assert.equal(defaultVariableStyle(variable(name, "m s-1")).diverging, true, name);
+    }
+    for (const name of ["wind_speed_10m", "maximum_upward_vertical_velocity_100_1000mb"]) {
+      assert.deepEqual(defaultVariableStyle(variable(name, "m s-1")).clim, [0, 30], name);
+    }
+  });
+
+  it("leaves the range of a variable with levels to the data, but for a percentage", () => {
+    const temperature = defaultVariableStyle(variable("pressure_level/temperature", "K"));
+    assert.equal(temperature.colormap, "coolwarm");
+    assert.equal(temperature.clim, undefined);
+    assert.equal(defaultVariableStyle(variable("pressure_level/wind_u", "m s-1")).clim, undefined);
+    const humidity = variable("pressure_level/relative_humidity", "percent");
+    assert.deepEqual(defaultVariableStyle(humidity).clim, [0, 100]);
   });
 
   it("leaves the range to the data otherwise", () => {
@@ -605,6 +629,18 @@ describe("dataset boxes", () => {
     assert.equal(bboxContains(pacific, -170, 0), true);
     assert.equal(bboxContains(pacific, 190, 0), true);
     assert.equal(bboxContains(pacific, 0, 0), false);
+    // The same, as a map reports a view: with an edge past 180 degrees, or below -180.
+    for (const [west, east] of [
+      [160, 200],
+      [-200, -160],
+    ]) {
+      const view: [number, number, number, number] = [west, -10, east, 10];
+      assert.deepEqual(
+        [175, -170, 190, 0].map((lng) => bboxContains(view, lng, 0)),
+        [true, true, true, false],
+      );
+    }
+    assert.equal(bboxContains([-250, -80, 250, 80], 100, 0), true);
   });
 
   it("centres a box, across 180 degrees too", () => {

@@ -62,6 +62,7 @@ export {
   disposeVectorToolWorker,
   VECTOR_TOOL_WORKER_IDLE_MS,
   WORKER_VECTOR_TOOL_IDS,
+  type RunAlgorithmOptions,
 } from "./vector-tool-runner";
 export {
   NETWORK_TOOLS,
@@ -329,8 +330,11 @@ export {
 } from "./raster-warp";
 export {
   CLIENT_RASTER_TOOL_IDS,
+  DEFAULT_RASTER_STRIP_ROWS,
+  STRIP_STREAMABLE_RASTER_TOOLS,
   TERRAIN_NODATA,
   supportsClientRaster,
+  supportsStripStreamedRaster,
   readRasterData,
   estimateRasterDataBytes,
   MAX_CLIENT_RASTER_BYTES,
@@ -339,6 +343,7 @@ export {
   writeRasterBands,
   runRasterToolClient,
   runRasterToolClientAsync,
+  runRasterToolStripStreamed,
   rasterToolTakesVectorInput,
   hillshade,
   slope,
@@ -354,6 +359,7 @@ export {
   type ClientToolResult,
   type ClientToolProgress,
   type ClientToolRunOptions,
+  type StripStreamedRasterOptions,
   type HillshadeParams,
   type SlopeParams,
   type ClipExtentParams,
@@ -362,7 +368,11 @@ export {
   type FocalParams,
   type FocalStatistic,
 } from "./raster-client";
-export { runRasterToolInBackground, type RasterToolBackgroundOptions } from "./raster-tool-runner";
+export {
+  runRasterToolFromBytesInBackground,
+  runRasterToolInBackground,
+  type RasterToolBackgroundOptions,
+} from "./raster-tool-runner";
 export {
   LOCAL_SIDECAR_URL,
   checkSidecarHealth,
@@ -551,8 +561,25 @@ export {
   lidarOutputTargetExtension,
   outputTextFormatHint,
   prepareGeographicBufferInput,
+  alignVectorInputToRasterCrs,
+  readRasterCrsFromTiffBytes,
+  type RasterCrsInfo,
   isTiff,
 } from "./wasm-client";
+export {
+  MAX_WASM_RASTER_INPUT_BYTES,
+  MAX_WASM_BINARY_INPUT_BYTES,
+  MAX_WASM_RASTER_SAMPLES,
+  WasmInputTooLargeError,
+  inspectTiffDimensions,
+  readBoundedResponseBytes,
+  validateWasmBinaryInput,
+  wasmByteLimitError,
+  wasmByteLimitForKind,
+  wasmSampleLimitError,
+  type TiffDimensions,
+  type WasmBinaryInputKind,
+} from "./wasm-input-limits";
 export {
   initCogWasm,
   readGeoTiffInfo,
@@ -604,7 +631,7 @@ export {
   type SegmentMask,
   type SegmentEverythingOptions,
 } from "./segment-everything";
-export { isOrtAvailable } from "./ort";
+export { isOrtAvailable, loadOrt } from "./ort";
 export {
   extractCogSubset,
   extractWmsSubset,
@@ -615,10 +642,20 @@ export {
 } from "./raster-subset";
 
 export {
+  StaticRTree,
+  UnitSphereKdTree,
+  centralAngleToChordSq,
+  chordSqToCentralAngle,
+} from "./spatial-index";
+
+export {
   assembleTerrainDem,
   computeViewshed,
   computeViewshedAsync,
   decodeTerrariumElevation,
+  TERRARIUM_TILE_URL,
+  viewshedToCogBytes,
+  viewshedToRasterData,
   viewshedToRgba,
   MAX_VIEWSHED_RADIUS_METERS,
   MIN_VIEWSHED_RADIUS_METERS,
@@ -627,6 +664,30 @@ export {
   type ViewshedObserver,
   type ViewshedResult,
 } from "./terrain-viewshed";
+export {
+  compositeWmtsElevationTiles,
+  createTileTerrainProvider,
+  createWmtsLayerTerrainProvider,
+  decodeElevationRgba,
+  decodeElevationTileBytes,
+  decodeGeoTiffTileBytes,
+  decodeMapboxTerrainElevation,
+  decodeMapboxTerrainRgba,
+  decodeTerrariumRgba,
+  formatTerrainTileUrl,
+  TerrainSourceError,
+  wmtsEffectiveMaxZoom,
+  DEFAULT_TERRAIN_TILE_TIMEOUT_MS,
+  type DecodedElevationTile,
+  type TerrainElevationProvider,
+  type TerrainElevationSourceMetadata,
+  type TerrainSourceErrorCode,
+  type TerrainSourceErrorParams,
+  type TerrainTileBytesFetcher,
+  type TerrainTileEncoding,
+  type TileTerrainProviderOptions,
+  type WmtsLayerTerrainProviderOptions,
+} from "./terrain-source";
 export {
   curvatureDrop,
   horizonDistance,
@@ -657,6 +718,23 @@ export {
   type LngLat as LineOfSightPoint,
   type ProfileSample,
 } from "./line-of-sight";
+export {
+  analyzeSunObstruction,
+  destinationPoint,
+  evaluateSunObstruction,
+  DEFAULT_SUN_OBSERVER_HEIGHT_METERS,
+  DEFAULT_SUN_OBSTRUCTION_DISTANCE_METERS,
+  MAX_SUN_OBSTRUCTION_DISTANCE_METERS,
+  MIN_SUN_OBSTRUCTION_DISTANCE_METERS,
+  type AnalyzeSunObstructionOptions,
+  type EvaluateSunObstructionOptions,
+  type SunHorizonPoint,
+  type SunObstructionObserverInfo,
+  type SunObstructionResult,
+  type SunObstructionSamplingInfo,
+  type SunObstructionStatus,
+  type SunObstructionUndeterminedReason,
+} from "./sun-obstruction";
 export {
   INPUT_NODE_PORT,
   OUTPUT_NODE_PORT,

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import pathlib
+import re
 from typing import Any
 
 import pytest
@@ -115,6 +117,50 @@ def test_zarr_selector_rejects_nonfinite_values(value):
         _project.zarr_layer("Cube", "https://example.com/a.zarr", "tas", selector={"time": value})
 
 
+@pytest.mark.parametrize(
+    "value",
+    [{"selected": 6, "type": "index"}, {"selected": "prec", "type": "value"}, {"selected": 7.5}],
+)
+def test_zarr_selector_accepts_explicit_form(value):
+    """Save an explicit index or coordinate value as given."""
+    layer = _project.zarr_layer(
+        "Cube", "https://example.com/a.zarr", "tas", selector={"month": value}
+    )
+    assert layer["source"]["selector"] == {"month": value}
+
+
+def test_zarr_selector_is_copied():
+    """Keep a saved selector apart from the caller's own entries."""
+    entry = {"selected": 0, "type": "index"}
+    layer = _project.zarr_layer(
+        "Cube", "https://example.com/a.zarr", "tas", selector={"time": entry}
+    )
+    entry["selected"] = 5
+    for part in ("source", "metadata"):
+        assert layer[part]["selector"] == {"time": {"selected": 0, "type": "index"}}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {},
+        {"selected": -1, "type": "index"},
+        {"selected": "a", "type": "index"},
+        True,
+        {"selected": True, "type": "index"},
+        {"selected": True, "type": "value"},
+        {"selected": float("nan")},
+        {"selected": 1, "type": "nearest"},
+        {"selected": {"selected": 1}},
+        {"selected": 1, "extra": 2},
+    ],
+)
+def test_zarr_selector_rejects_malformed_explicit_form(value):
+    """Refuse an explicit entry the app cannot read."""
+    with pytest.raises(ValueError, match="selector"):
+        _project.zarr_layer("Cube", "https://example.com/a.zarr", "tas", selector={"month": value})
+
+
 def test_zarr_accepts_explicit_fill_opacity():
     """Allow caller style overrides of the default cube opacity."""
     layer = _project.zarr_layer("Cube", "https://example.com/a.zarr", "tas", fillOpacity=0.4)
@@ -199,6 +245,103 @@ def test_wfs_layer_is_a_reference_the_app_fetches_on_open():
     assert inlined["metadata"]["featureCount"] == 1
     with pytest.raises(ValueError, match="type_name"):
         _project.wfs_layer("x", "https://example.com/wfs", " ")
+
+
+def test_wfs_getfeature_infers_pasted_getcapabilities_version_unlike_desktop_form():
+    """Python infers a pasted WFS VERSION when omitted; the desktop form keeps 2.0.0."""
+    endpoint = "https://example.com/wfs?SERVICE=WFS&REQUEST=GetCapabilities&VERSION=1.1.0"
+    url = _project.wfs_getfeature_url(endpoint, "topp:states")
+    lowered = url.lower()
+    for key in ("service=", "request=", "version="):
+        assert lowered.count(key) == 1, key
+    assert "request=GetFeature" in url
+    assert "version=1.1.0" in url
+    assert "typeName=topp%3Astates" in url
+    assert "GetCapabilities" not in url
+
+    explicit_url = _project.wfs_getfeature_url(endpoint, "topp:states", version="2.0.0")
+    assert "version=2.0.0" in explicit_url
+    assert "typeNames=topp%3Astates" in explicit_url
+
+
+def test_wfs_getfeature_preserves_vendor_parameters_and_fragment_in_place():
+    url = _project.wfs_getfeature_url(
+        "https://example.com/wfs?map=%2Fsrv%2Fmap%20one&CQL_FILTER=name%3D%27A%27"
+        "&REQUEST=GetCapabilities#panel?tab=wfs",
+        "topp:states",
+    )
+    assert url.startswith(
+        "https://example.com/wfs?map=%2Fsrv%2Fmap%20one&CQL_FILTER=name%3D%27A%27"
+        "&service=WFS&request=GetFeature"
+    )
+    assert url.endswith("#panel?tab=wfs")
+
+
+def test_wfs_getfeature_drops_all_mixed_case_operation_parameters():
+    endpoint = (
+        "https://example.com/wfs?typeName=old&TyPeNaMeS=older&outputFormat=text%2Fxml"
+        "&srsName=EPSG%3A3857&maxFeatures=5&CoUnT=6&BBOX=1%2C2%2C3%2C4"
+        "&resultType=hits&vendor=kept"
+    )
+    url = _project.wfs_getfeature_url(endpoint, "topp:states", max_features=25)
+    lowered = url.lower()
+    assert "typename=old" not in lowered
+    assert "typenames=older" not in lowered
+    assert "text%2fxml" not in lowered
+    assert "epsg%3a3857" not in lowered
+    assert "maxfeatures=" not in lowered
+    assert "bbox=" not in lowered
+    assert "resulttype=" not in lowered
+    assert "vendor=kept" in url
+    assert lowered.count("typenames=") == 1
+    assert lowered.count("outputformat=") == 1
+    assert lowered.count("srsname=") == 1
+    assert lowered.count("count=") == 1
+
+
+def test_wfs_layer_replaces_endpoint_request_in_source_urls():
+    layer = _project.wfs_layer(
+        "States",
+        "https://example.com/wfs?REQUEST=GetCapabilities&vendor=kept",
+        "topp:states",
+    )
+    assert layer["sourcePath"] == layer["source"]["url"]
+    assert layer["sourcePath"].lower().count("request=") == 1
+    assert "request=GetFeature" in layer["sourcePath"]
+    assert "GetCapabilities" not in layer["sourcePath"]
+
+
+def test_wfs_getfeature_endpoint_without_query_is_unchanged():
+    assert _project.wfs_getfeature_url("https://example.com/wfs", "topp:states") == (
+        "https://example.com/wfs?service=WFS&request=GetFeature&version=2.0.0"
+        "&typeNames=topp%3Astates&outputFormat=application%2Fjson&srsName=EPSG%3A4326"
+    )
+
+
+def test_wfs_getfeature_drops_percent_and_plus_encoded_operation_keys():
+    url = _project.wfs_getfeature_url(
+        "https://example.com/wfs?%53ERVICE=WFS&%72equest=GetCapabilities&type+Name=x&vendor=kept",
+        "topp:states",
+    )
+    assert "%53ERVICE" not in url
+    assert "%72equest" not in url
+    assert "GetCapabilities" not in url
+    # "type Name" is not an operation key once decoded, so it is kept.
+    assert url.startswith("https://example.com/wfs?type+Name=x&vendor=kept&service=WFS")
+
+
+def test_wfs_operation_keys_match_the_desktop_app():
+    """``_WFS_OPERATION_KEYS`` mirrors ``WFS_OPERATION_PARAMS`` in helpers.ts."""
+    ts_path = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "apps/geolibre-desktop/src/components/layout/add-data/helpers.ts"
+    )
+    if not ts_path.exists():
+        pytest.skip("frontend source not present in this checkout")
+    source = ts_path.read_text(encoding="utf-8")
+    literal = re.search(r"const WFS_OPERATION_PARAMS\b[^=]*= new Set\(\[([^\]]*)\]\)", source)
+    assert literal, "WFS_OPERATION_PARAMS literal not found in helpers.ts"
+    assert set(re.findall(r'"([^"]+)"', literal.group(1))) == set(_project._WFS_OPERATION_KEYS)
 
 
 def test_arcgis_map_service_draws_export_tiles():
@@ -581,10 +724,15 @@ def test_print_layout_merges_validated_settings_and_resolves_layers():
     )
     assert layout == {"title": "Flood extent", "paperSize": "a3", "orientation": "portrait"}
     layout = authoring.set_print_layout(
-        project, atlasEnabled=True, atlas_layer_id="Parcels", extent_bbox=[-84, 35, -83, 36]
+        project,
+        atlasEnabled=True,
+        atlas_layer_id="Parcels",
+        atlas_booklet="right",
+        extent_bbox=[-84, 35, -83, 36],
     )
     assert layout["title"] == "Flood extent"
     assert layout["atlasLayerId"] == project["layers"][0]["id"]
+    assert layout["atlasBooklet"] == "right"
     assert layout["extentBbox"] == [-84.0, 35.0, -83.0, 36.0]
     assert authoring.set_print_layout(project, reset=True, show_legend=False) == {
         "showLegend": False
@@ -594,7 +742,8 @@ def test_print_layout_merges_validated_settings_and_resolves_layers():
 @pytest.mark.parametrize(
     ("settings", "match"),
     [
-        ({"paper_size": "a5"}, "paper_size"),
+        ({"paper_size": "a6"}, "paper_size"),
+        ({"atlas_booklet": "top"}, "atlas_booklet"),
         ({"export_dpi": 96}, "export_dpi"),
         ({"show_legend": "yes"}, "show_legend"),
         ({"table_max_rows": 0}, "table_max_rows"),

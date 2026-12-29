@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { getActiveEllipsoid, setActiveEllipsoidId } from "@geolibre/core";
 import { writeArrayBuffer } from "geotiff";
 import {
   aspect,
@@ -158,6 +159,112 @@ describe("raster-client compute", () => {
     const deg = slope(southUp, { units: "degrees" }).bands[0][4];
     assert.equal(deg, slope(northUp, { units: "degrees" }).bands[0][4]);
     assert.ok(Math.abs(deg - (Math.atan(5566 / 111320) * 180) / Math.PI) < 1e-4);
+  });
+
+  it("scales Web Mercator gradients to ground metres", () => {
+    // At 60 N a Web Mercator metre is half a ground metre: 10 m of rise per
+    // 20 m cell is a 1:1 slope, not 1:2.
+    const y60 = 6378137 * Math.asinh(Math.tan(Math.PI / 3));
+    const band = [0, 10, 20, 0, 10, 20, 0, 10, 20];
+    const grid = (originY: number, epsg: number, flipY = false) =>
+      makeRaster([band], 3, 3, {
+        resX: 20,
+        resY: 20,
+        originY,
+        flipY,
+        geoKeys: { GTModelTypeGeoKey: 1, ProjectedCSTypeGeoKey: epsg },
+      });
+    const centre = (raster: RasterData) => slope(raster, { units: "degrees" }).bands[0][4];
+    for (const epsg of [3857, 900913, 102100]) {
+      assert.ok(Math.abs(centre(grid(y60 + 30, epsg)) - 45) < 1e-3, `EPSG:${epsg}`);
+    }
+    assert.ok(Math.abs(centre(grid(-y60 + 30, 3857)) - 45) < 1e-3, "60 S");
+    assert.ok(Math.abs(centre(grid(y60 - 30, 3857, true)) - 45) < 1e-3, "south-up");
+    // Nothing changes at the equator or in another projection.
+    const plain = (Math.atan(0.5) * 180) / Math.PI;
+    assert.ok(Math.abs(centre(grid(30, 3857)) - plain) < 1e-3);
+    assert.ok(Math.abs(centre(grid(y60 + 30, 32633)) - plain) < 1e-3);
+    // Shading a DEM and shading the same ground in a metre grid agree.
+    const ground = { ...grid(y60 + 30, 32633), resX: 10, resY: 10 };
+    const shade = hillshade(grid(y60 + 30, 3857), {}).bands[0][4];
+    assert.ok(Math.abs(shade - hillshade(ground, {}).bands[0][4]) < 0.01);
+  });
+
+  it("uses the latitude of each row in a tall raster", async () => {
+    // 90 N to 50 S in 20 degree rows, rising 1000 km per 10 degrees eastwards.
+    // More of it is north of the equator, so rows in the wrong order show.
+    const lats = [80, 60, 40, 20, 0, -20, -40];
+    const band = lats.flatMap(() => [0, 1e6, 2e6]);
+    const grade = (lat: number) => (1e6 / (10 * 111320 * Math.cos((lat * Math.PI) / 180))) * 100;
+    const degrees = { resX: 10, resY: 20, originY: 90 };
+    for (const [name, grid] of Object.entries({
+      "north-up": degrees,
+      "south-up": { ...degrees, originY: -50, flipY: true },
+    })) {
+      const raster = makeRaster([band], 3, 7, grid);
+      const parameters = { units: "percent" as const };
+      // The dispatcher works out the cell sizes before the tool turns the
+      // raster north-up.
+      const { bytes } = runRasterToolClient(
+        "slope",
+        raster,
+        parameters,
+        undefined,
+        getActiveEllipsoid(),
+      );
+      for (const out of [slope(raster, parameters), await readRasterData(bytes)]) {
+        lats.forEach((lat, row) => {
+          // The outer rows have no complete window.
+          if (row === 0 || row === 6) return;
+          const actual = out.bands[0][row * 3 + 1];
+          assert.ok(Math.abs(actual - grade(lat)) < 1e-3, `${name}, ${lat}: ${actual}`);
+        });
+      }
+    }
+
+    // The same in Web Mercator: 100 km rows, rising half a map metre per metre
+    // eastwards or southwards, with the equator at row 100 of 161.
+    const height = 161;
+    const res = 1e5;
+    const rows = Array.from({ length: height }, (_, row) => row);
+    for (const [name, ramp] of Object.entries({
+      eastwards: rows.flatMap(() => [0, res / 2, res]),
+      southwards: rows.flatMap((row) => Array(3).fill((row * res) / 2)),
+    })) {
+      const mercator = makeRaster([ramp], 3, height, {
+        resX: res,
+        resY: res,
+        originY: 100.5 * res,
+        geoKeys: { GTModelTypeGeoKey: 1, ProjectedCSTypeGeoKey: 3857 },
+      });
+      const out = slope(mercator, { units: "percent" }).bands[0];
+      for (const row of [1, 40, 80, 120, 159]) {
+        const expected = 50 * Math.cosh(((100 - row) * res) / 6378137);
+        assert.ok(Math.abs(out[row * 3 + 1] - expected) < 1e-3, `${name}, row ${row}`);
+      }
+    }
+  });
+
+  it("scales Web Mercator gradients to the active body", () => {
+    // The map's metres are the Earth's, so a lunar cell is 1737.4 / 6378.137 as
+    // long on the ground, and a UTM cell is not rescaled.
+    const slopeOf = (epsg: number) =>
+      slope(
+        makeRaster([[0, 10, 20, 0, 10, 20, 0, 10, 20]], 3, 3, {
+          resX: 20,
+          resY: 20,
+          originY: 30,
+          geoKeys: { GTModelTypeGeoKey: 1, ProjectedCSTypeGeoKey: epsg },
+        }),
+        { units: "percent" },
+      ).bands[0][4];
+    setActiveEllipsoidId("moon");
+    try {
+      assert.ok(Math.abs(slopeOf(3857) - 50 * (6378137 / 1737400)) < 1e-3);
+      assert.ok(Math.abs(slopeOf(32633) - 50) < 1e-3);
+    } finally {
+      setActiveEllipsoidId("earth");
+    }
   });
 
   it("honours GeoTIFF angular unit codes before scaling", () => {
@@ -464,6 +571,99 @@ describe("raster-client compute", () => {
       balanced = `minimum(${balanced}, ${balanced})`;
     }
     assert.throws(() => rasterCalc(r, { expression: balanced }), /too complex/);
+  });
+
+  it("computes NumPy operators and functions as the sidecar does", () => {
+    const values = [-450, -90, -1.5, -0.5, 0, 0.5, 1.5, 2.5, 2.25, 370.125];
+    const r = makeRaster([values], values.length, 1);
+    // Expected values from NumPy 2 on the same array; the last two are computed in JS.
+    const expected: Record<string, number[]> = {
+      "A % 360": [270, 270, 358.5, 359.5, 0, 0.5, 1.5, 2.5, 2.25, 10.125],
+      "(A - 90) % 360": [180, 180, 268.5, 269.5, 270, 270.5, 271.5, 272.5, 272.25, 280.125],
+      "A % -7": [-2, -6, -1.5, -0.5, 0, -6.5, -5.5, -4.5, -4.75, -0.875],
+      "A // 2": [-225, -45, -1, -1, 0, 0, 0, 1, 1, 185],
+      "A // -2": [225, 45, 0, 0, 0, -1, -1, -2, -2, -186],
+      "round(A)": [-450, -90, -2, 0, 0, 0, 2, 2, 2, 370],
+      "round(A, 1)": [-450, -90, -1.5, -0.5, 0, 0.5, 1.5, 2.5, 2.2, 370.1],
+      "round(A, -1)": [-450, -90, 0, 0, 0, 0, 0, 0, 0, 370],
+      "log10(A + 460)": [
+        1, 2.568201724066995, 2.66133934000604, 2.66228551572213, 2.662757831681574,
+        2.663229634532868, 2.6641717053619307, 2.6651117370750512, 2.6648769198312108,
+        2.9191434932469007,
+      ],
+      "arctan(A / 2)": [
+        -1.566351911613937, -1.5485777614681775, -0.6435011087932844, -0.24497866312686414, 0,
+        0.24497866312686414, 0.6435011087932844, 0.8960553845713439, 0.844153986113171,
+        1.5653927995147685,
+      ],
+      "A * pi / 180": values.map((v) => (v * Math.PI) / 180),
+      "e ** (A / 100)": values.map((v) => Math.exp(v / 100)),
+    };
+    for (const [expression, want] of Object.entries(expected)) {
+      const got = [...rasterCalc(r, { expression }).bands[0]];
+      got.forEach((v, i) => {
+        const tolerance = 1e-7 * Math.max(1, Math.abs(want[i]));
+        assert.ok(
+          Math.abs(v - want[i]) <= tolerance,
+          `${expression} at ${values[i]}: ${v}, ${want[i]}`,
+        );
+      });
+    }
+    assert.throws(() => rasterCalc(r, { expression: "round(A, 1.5)" }), /whole number of decimals/);
+    assert.throws(() => rasterCalc(r, { expression: "round(A, B)" }), /whole number of decimals/);
+
+    const unit = makeRaster([[1]], 1, 1);
+    assert.deepEqual([...rasterCalc(unit, { expression: "A * 1e308 // -9e307" }).bands[0]], [-2]);
+    assert.deepEqual([...rasterCalc(unit, { expression: "-A // exp(1000)" }).bands[0]], [-1]);
+    assert.deepEqual([...rasterCalc(unit, { expression: "(A * 1e16 // 3) % 2" }).bands[0]], [1]);
+    assert.deepEqual(
+      [...rasterCalc(unit, { expression: "round(A * 1e-100, 100) * 1e100" }).bands[0]],
+      [1],
+    );
+    assert.deepEqual(
+      [...rasterCalc(makeRaster([[2.25]], 1, 1), { expression: "round(A, (1))" }).bands[0]],
+      [Math.fround(2.2)],
+    );
+    assert.deepEqual(
+      [...rasterCalc(makeRaster([[-4]], 1, 1), { expression: "arctan(1 / (A % 2))" }).bands[0]],
+      [Math.fround(Math.PI / 2)],
+    );
+    assert.deepEqual(
+      [...rasterCalc(makeRaster([[4]], 1, 1), { expression: "arctan(1 / (A % -2))" }).bands[0]],
+      [Math.fround(-Math.PI / 2)],
+    );
+    assert.deepEqual(
+      [
+        ...rasterCalc(makeRaster([[0]], 1, 1), {
+          expression: "(-A // 2 == 0) && (1 / (-A // 2) < 0)",
+        }).bands[0],
+      ],
+      [1],
+    );
+    assert.deepEqual(
+      [
+        ...rasterCalc(makeRaster([[-0.5]], 1, 1), {
+          expression: "(round(A) == 0) && (1 / round(A) < 0)",
+        }).bands[0],
+      ],
+      [1],
+    );
+    assert.deepEqual(
+      [
+        ...rasterCalc(makeRaster([[-0.5]], 1, 1), {
+          expression: "(round(A / 10, 1) == 0) && (1 / round(A / 10, 1) < 0)",
+        }).bands[0],
+      ],
+      [1],
+    );
+    assert.deepEqual(
+      [
+        ...rasterCalc(makeRaster([[-5]], 1, 1), {
+          expression: "(round(A, -1) == 0) && (1 / round(A, -1) < 0)",
+        }).bands[0],
+      ],
+      [1],
+    );
   });
 
   it("rejects expressions that reach browser globals", () => {
@@ -838,5 +1038,20 @@ describe("client-raster-inputs helper", () => {
     });
     assert.equal(compiled.evaluate(0), 3);
     assert.equal(compiled.evaluate(1), 0);
+  });
+
+  it("does not reuse nodata=0 as Float32 outNoData in rasterCalc or reclassify", () => {
+    const uint16Like = makeRaster([[0, 20, 80, 100]], 4, 1, { nodata: 0 });
+    const mask = rasterCalc(uint16Like, { expression: "where(A > 50, 1, 0)" });
+    assert.notEqual(mask.nodata, 0);
+    assert.equal(mask.bands[0][0], mask.nodata); // input 0 stays nodata
+    assert.equal(mask.bands[0][1], 0); // valid 0 is NOT equal to nodata
+    assert.equal(mask.bands[0][2], 1);
+
+    const recl = reclassify(uint16Like, { table: "1:50:0, 50:200:1", unmatched: "nodata" });
+    assert.notEqual(recl.nodata, 0);
+    assert.equal(recl.bands[0][0], recl.nodata);
+    assert.equal(recl.bands[0][1], 0);
+    assert.equal(recl.bands[0][2], 1);
   });
 });

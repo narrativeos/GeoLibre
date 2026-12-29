@@ -8,6 +8,7 @@ import {
   isGeoArrowBatch,
   resolveLayerGeoArrow,
   styleValue,
+  valueArrowSettings,
   type GeoArrowBatch,
   type GeoLibreLayer,
 } from "@geolibre/core";
@@ -17,6 +18,7 @@ import { flatExtrusionCutoff, hasTextMarkerFeatures } from "./symbology-shared";
 import { authoredClusterInput, resolveVectorRenderMode } from "./cluster-input";
 import type * as maplibregl from "maplibre-gl";
 import type { DataDrivenPropertyValueSpecification, PropertyValueSpecification } from "maplibre-gl";
+import { placeArrowAnimation } from "./arrow-animation";
 import {
   ensureGeoJsonVtProtocol,
   geojsonVtTileUrl,
@@ -33,6 +35,7 @@ import {
   detectGeometryProfile,
   fillExtrusionLayerId,
   fillLayerId,
+  generatorArrowLayerId,
   generatorCircleLayerId,
   generatorFillLayerId,
   generatorLineLayerId,
@@ -47,8 +50,8 @@ import {
   textLayerId,
 } from "./geojson-loader";
 import {
-  buildGeneratedGeometry,
   buildInvertedMask,
+  generatedGeometryForStyle,
   generatedGeometryKinds,
 } from "./derived-geometry";
 import { ensureGeneratedImageHandler } from "./generated-images";
@@ -60,6 +63,7 @@ import {
   markerIconSizeValue,
   prepareKmlFeatureIcons,
 } from "./markers";
+import { valueArrowSymbol } from "./value-arrows";
 import {
   circlePaint,
   clusterCirclePaint,
@@ -85,7 +89,9 @@ import {
   removeSourceIfExists,
   textFontForMapStyle,
   ensureLayer,
+  getRegisteredSymbolStackIds,
   removeIfExists,
+  setRegisteredSymbolStackIds,
   rememberGeoJsonSourceClusterState,
   forgetGeoJsonSourceClusterState,
   geojsonSourceClusterState,
@@ -213,10 +219,9 @@ export function syncGeoJsonVtLayer(
 
   ensureGeoJsonVtProtocol();
 
-  // (Re)build the tile index when the data or clustering config changed. A
-  // rebuild also means cached tiles are stale, so drop the source to force
-  // MapLibre to refetch them.
-  const rebuilt = registerGeoJsonVtSource(
+  // (Re)build the tile index when the data or clustering config changed. Cached
+  // tiles are stale then, so drop the source to force MapLibre to refetch them.
+  const stale = registerGeoJsonVtSource(
     layer.id,
     sourceData,
     {
@@ -229,8 +234,8 @@ export function syncGeoJsonVtLayer(
 
   const existing = map.getSource(src) as maplibregl.Source | undefined;
   // The source must be recreated when switching in from the inline geojson path
-  // (different source type) or when the index was rebuilt.
-  if (existing && (existing.type !== "vector" || rebuilt)) {
+  // (different source type) or when its tiles are stale.
+  if (existing && (existing.type !== "vector" || stale)) {
     removeGeoJsonRenderLayers(map, layer.id);
     map.removeSource(src);
     forgetGeoJsonSourceClusterState(map, src);
@@ -239,7 +244,7 @@ export function syncGeoJsonVtLayer(
   if (!map.getSource(src)) {
     map.addSource(src, {
       type: "vector",
-      tiles: [geojsonVtTileUrl(layer.id)],
+      tiles: [geojsonVtTileUrl(layer.id, map)],
       minzoom: 0,
       maxzoom: TILE_MAX_ZOOM,
     });
@@ -313,6 +318,7 @@ function applyVectorDataRenderLayers(
 
   applyPolygonRenderLayers(ctx, fillPatternId);
   applyLineRenderLayer(ctx);
+  applySymbolStackLayers(ctx);
   applyLineDecorationLayer(ctx);
   applyPointRenderLayers(ctx, markerImage, kmlIconImage);
   applyTextMarkerLayer(ctx);
@@ -540,6 +546,129 @@ function applyLineRenderLayer(ctx: VectorRenderContext): void {
 }
 
 /**
+ * Render compiled multi-pass cartographic symbol stacks persisted on
+ * `layer.metadata.symbolStack` (e.g. outer glow, casing, stroke, fill passes
+ * produced by `@geolibre/core`'s `compileSymbolStack`), and remove stale pass
+ * layers when cleared or changed.
+ */
+function applySymbolStackLayers(ctx: VectorRenderContext): void {
+  const { map, layer, sourceSpec, beforeId, visibility, opacity } = ctx;
+  const rawStack = layer.metadata?.symbolStack;
+  const previouslyRegistered = getRegisteredSymbolStackIds(map, layer.id);
+  if (!Array.isArray(rawStack) && (!previouslyRegistered || previouslyRegistered.size === 0)) {
+    return;
+  }
+
+  const prefix = `${layer.id}__stack_`;
+  const passes = Array.isArray(rawStack)
+    ? (
+        rawStack as Array<{
+          id?: unknown;
+          type?: unknown;
+          paint?: Record<string, unknown>;
+        }>
+      ).filter(
+        (p): p is { id: string; type: "fill" | "line"; paint: Record<string, unknown> } =>
+          typeof p?.id === "string" &&
+          p.id.startsWith(prefix) &&
+          (p.type === "fill" || p.type === "line") &&
+          Boolean(p.paint && typeof p.paint === "object"),
+      )
+    : [];
+
+  if (layer.style.extrusionEnabled || passes.length === 0) {
+    if (previouslyRegistered) {
+      for (const id of previouslyRegistered) removeIfExists(map, id);
+      setRegisteredSymbolStackIds(map, layer.id, new Set());
+    }
+    return;
+  }
+
+  const desiredIds = new Set(passes.map((p) => p.id));
+  if (previouslyRegistered) {
+    for (const id of previouslyRegistered) {
+      if (!desiredIds.has(id)) removeIfExists(map, id);
+    }
+  }
+
+  const activeIds = new Set<string>();
+  for (const pass of passes) {
+    const scaledPaint: Record<string, unknown> = { ...pass.paint };
+    // Ensure lazy styleimagemissing generation is wired and register the pass's
+    // own hatch factory even after reload when layer.style.fillPattern is none.
+    if (pass.type === "fill" && typeof scaledPaint["fill-pattern"] === "string") {
+      ensureGeneratedImageHandler(map);
+      const patId = scaledPaint["fill-pattern"];
+      const patMatch =
+        /^geolibre-pattern-(hatch|cross-hatch|horizontal|vertical|dots)-([0-9a-fA-F]{3,8})$/.exec(
+          patId,
+        );
+      if (patMatch) {
+        const lowerHex = patMatch[2].toLowerCase();
+        prepareFillPattern({
+          ...layer.style,
+          fillPattern: patMatch[1] as "hatch" | "cross-hatch" | "horizontal" | "vertical" | "dots",
+          fillPatternColor: `#${lowerHex}`,
+        });
+        scaledPaint["fill-pattern"] = `geolibre-pattern-${patMatch[1]}-${lowerHex}`;
+      } else {
+        prepareFillPattern(layer.style);
+      }
+    }
+    const opKey = pass.type === "fill" ? "fill-opacity" : "line-opacity";
+    if (typeof scaledPaint[opKey] === "number") {
+      scaledPaint[opKey] = Math.max(0, Math.min(1, scaledPaint[opKey] * opacity));
+    }
+    const common = {
+      id: pass.id,
+      ...sourceSpec,
+      ...styleLayerZoomRange(layer.style),
+      filter: withFeatureFilters(layer, [
+        "match",
+        ["geometry-type"],
+        pass.type === "fill"
+          ? ["Polygon", "MultiPolygon"]
+          : ["LineString", "MultiLineString", "Polygon", "MultiPolygon"],
+        true,
+        false,
+      ]),
+      layout: { visibility },
+    };
+    try {
+      if (pass.type === "fill") {
+        ensureLayer(
+          map,
+          pass.id,
+          {
+            ...common,
+            type: "fill",
+            paint: scaledPaint as maplibregl.FillLayerSpecification["paint"],
+          },
+          beforeId,
+        );
+      } else {
+        ensureLayer(
+          map,
+          pass.id,
+          {
+            ...common,
+            type: "line",
+            paint: scaledPaint as maplibregl.LineLayerSpecification["paint"],
+          },
+          beforeId,
+        );
+      }
+      activeIds.add(pass.id);
+    } catch {
+      // Skip malformed symbol-stack pass from a hand-edited project so sync
+      // continues cleanly for the rest of the map.
+      removeIfExists(map, pass.id);
+    }
+  }
+  setRegisteredSymbolStackIds(map, layer.id, activeIds);
+}
+
+/**
  * Line decorations (QGIS marker-line / arrow lines): a symbol layer that
  * repeats the generated decoration icon along line features and polygon
  * outlines. With line placement MapLibre rotates the icon to follow the
@@ -756,7 +885,11 @@ function applySinglePointLayers(
           "icon-ignore-placement": true,
           visibility,
         },
-        paint: { "icon-opacity": opacity },
+        paint: {
+          "icon-opacity": (styleValue(layer.style, "simpleStyleEnabled")
+            ? ["*", ["to-number", ["coalesce", ["get", "marker-opacity"], 1], 1], opacity]
+            : opacity) as DataDrivenPropertyValueSpecification<number>,
+        },
       },
       beforeId,
     );
@@ -843,8 +976,8 @@ function applyTextMarkerLayer(ctx: VectorRenderContext): void {
 
 /**
  * Geometry generator (QGIS geometry-generator symbol layers): renders each
- * feature's derived geometry — centroid, bounding box, convex hull, or buffer
- * — as extra symbology over the layer's normal rendering, through a companion
+ * feature's derived geometry — centroid, bounding box, convex hull, buffer, or
+ * arrow — as extra symbology over the layer's normal rendering, through a companion
  * GeoJSON source. Derived from the raw features (no MapLibre filter applies),
  * so, like dedup labels, it is suppressed while a time-slider /
  * rule-visibility filter is active rather than rendering hidden features.
@@ -861,23 +994,16 @@ function applyGeometryGeneratorLayers(
   // while the layer renders as a 3D extrusion. The Style Panel hides the
   // generator controls in extrusion mode without resetting the setting, so
   // this guard is what actually turns the layers off.
-  const generatorType =
-    layer.style.extrusionEnabled || hasFeatureFilter
-      ? "none"
-      : styleValue(layer.style, "geometryGenerator");
   const generated =
-    generatorType !== "none" && layer.geojson
-      ? buildGeneratedGeometry(
-          layer.geojson,
-          generatorType,
-          styleValue(layer.style, "geometryGeneratorBufferDistance"),
-          styleValue(layer.style, "geometryGeneratorBufferProperty"),
-        )
+    !layer.style.extrusionEnabled && !hasFeatureFilter && layer.geojson
+      ? generatedGeometryForStyle(layer.geojson, layer.style)
       : null;
   if (!generated || generated.features.length === 0) {
     removeIfExists(map, generatorFillLayerId(layer.id));
     removeIfExists(map, generatorLineLayerId(layer.id));
     removeIfExists(map, generatorCircleLayerId(layer.id));
+    removeIfExists(map, generatorArrowLayerId(layer.id));
+    placeArrowAnimation(map, layer.id);
     removeSourceIfExists(map, generatorSourceId(layer.id));
     return;
   }
@@ -937,7 +1063,30 @@ function applyGeometryGeneratorLayers(
     removeIfExists(map, generatorLineLayerId(layer.id));
   }
 
-  if (kinds.hasPoint) {
+  const arrows = valueArrowSettings(layer.style);
+  if (arrows) {
+    const symbol = valueArrowSymbol(arrows);
+    ensureLayer(
+      map,
+      generatorArrowLayerId(layer.id),
+      {
+        id: generatorArrowLayerId(layer.id),
+        type: "symbol",
+        source: genSrc,
+        ...styleLayerZoomRange(layer.style),
+        metadata: { "geolibre:internal": true },
+        filter: symbol.filter,
+        layout: { ...symbol.layout, visibility },
+        paint: { "icon-opacity": opacity },
+      },
+      beforeId,
+    );
+  } else {
+    removeIfExists(map, generatorArrowLayerId(layer.id));
+  }
+  placeArrowAnimation(map, layer.id);
+
+  if (kinds.hasPoint && !arrows) {
     ensureLayer(
       map,
       generatorCircleLayerId(layer.id),

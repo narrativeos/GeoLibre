@@ -1,4 +1,9 @@
-import { materializeLayerGeoJson, normalizeModelGraph, useAppStore } from "@geolibre/core";
+import {
+  contiguousGeometryBounds,
+  materializeLayerGeoJson,
+  normalizeModelGraph,
+  useAppStore,
+} from "@geolibre/core";
 import {
   ALGORITHMS,
   VECTOR_TOOLS,
@@ -20,12 +25,17 @@ import {
 } from "@geolibre/processing";
 import { SKETCHES_SOURCE_KIND } from "@geolibre/plugins/geo-editor-state";
 import { addRasterToMap } from "@geolibre/plugins/maplibre-raster";
-import type { Feature, FeatureCollection } from "geojson";
+import type { Feature, FeatureCollection, Point, Polygon } from "geojson";
 import type { RefObject } from "react";
-import type { MapEngine } from "@geolibre/map";
+import {
+  boundsCenter,
+  focusSearchResult,
+  imageBlobToDataUrl,
+  searchBounds,
+  type MapEngine,
+} from "@geolibre/map";
 import { isTiff } from "./binary-output";
 import { beginProcessingRun } from "../processing-history";
-import { imageBlobToDataUrl } from "@geolibre/map";
 import { styleParamPatch } from "./style-params";
 import {
   base64ToBytes,
@@ -34,24 +44,15 @@ import {
   tileOptionsFromParams,
 } from "./raster-params";
 import { parameterKind } from "../whitebox-param-kind";
+import { wasmByteLimitForKind } from "@geolibre/processing/wasm-input-limits";
 import { canUseLayerForParameter, fetchLayerBytes } from "../whitebox-layer-inputs";
 import { createAppAPI } from "../../hooks/usePlugins";
 import { buildModelToolCatalog } from "../model-tool-catalog";
 import { buildProjectSnapshot } from "../build-project-snapshot";
 import { withIdentifyTarget } from "../lightweight-html-export";
-import { buildProjectLightweightHtml } from "../lightweight-html-project";
 import { buildSelfContainedLayers } from "../self-contained-layers";
-import {
-  SCRIPT_MAP_CONTROL_EVENT,
-  SCRIPTABLE_MAP_CONTROLS,
-  SCRIPTABLE_PANELS,
-  getScriptIdentify,
-  isScriptableMapControl,
-  isScriptablePanel,
-  recordScriptMapControl,
-  setScriptIdentify,
-  type ScriptMapControlDetail,
-} from "./ui-controls";
+import { setControlVisible } from "./set-control-visible";
+import { getScriptIdentify, setScriptIdentify } from "./ui-controls";
 
 // The scripting command surface, shared by every programmatic entry point: the
 // Jupyter widget's postMessage bridge (useCommandBridge) and the in-app Python
@@ -156,6 +157,73 @@ function requireLayerId(params: Record<string, unknown>): string {
   return id;
 }
 
+function extractFocusGeometry(raw: unknown): Point | Polygon | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.type === "FeatureCollection" && Array.isArray(obj.features)) {
+    return obj.features.length > 0 ? extractFocusGeometry(obj.features[0]) : null;
+  }
+  if (obj.type === "Feature") {
+    return extractFocusGeometry(obj.geometry);
+  }
+  if (
+    obj.type === "Point" &&
+    Array.isArray(obj.coordinates) &&
+    obj.coordinates.length >= 2 &&
+    Number.isFinite(obj.coordinates[0]) &&
+    Number.isFinite(obj.coordinates[1])
+  ) {
+    return {
+      type: "Point",
+      coordinates: [Number(obj.coordinates[0]), Number(obj.coordinates[1])],
+    };
+  }
+  if (obj.type === "Polygon" && Array.isArray(obj.coordinates) && obj.coordinates.length > 0) {
+    for (const ring of obj.coordinates) {
+      if (
+        !Array.isArray(ring) ||
+        ring.length < 4 ||
+        !ring.every(
+          (pt) =>
+            Array.isArray(pt) &&
+            Number.isFinite(pt[0]) &&
+            Number.isFinite(pt[1]) &&
+            Math.abs(pt[0]) <= 180 &&
+            Math.abs(pt[1]) <= 90,
+        )
+      )
+        return null;
+      const last = ring.at(-1) as unknown[];
+      if (ring[0][0] !== last[0] || ring[0][1] !== last[1]) return null;
+    }
+    return obj as unknown as Polygon;
+  }
+  if (obj.type === "MultiPolygon" && Array.isArray(obj.coordinates) && obj.coordinates.length > 0) {
+    const firstPoly = obj.coordinates[0];
+    if (Array.isArray(firstPoly) && firstPoly.length > 0) {
+      return extractFocusGeometry({ type: "Polygon", coordinates: firstPoly });
+    }
+  }
+  return null;
+}
+
+function polygonBbox(polygon: Polygon): [number, number, number, number] | null {
+  const bounds = contiguousGeometryBounds(polygon);
+  if (bounds.invalid || bounds.count === 0) return null;
+  const east =
+    bounds.maxLon > 180 && bounds.maxLon - bounds.minLon < 360
+      ? bounds.maxLon - 360
+      : bounds.maxLon;
+  return searchBounds([bounds.minLon, bounds.minLat, east, bounds.maxLat]);
+}
+
+/**
+ * Shared focus-highlight disposer per live map engine so transports
+ * (command bridge, notebook bridge, Jupyter relay, Python console) replace
+ * and clear each other's highlight consistently without leaking across engines.
+ */
+const activeFocusDisposers = new WeakMap<MapEngine, () => void>();
+
 /**
  * Build the scripting command handlers over the live store + map controller.
  *
@@ -164,6 +232,16 @@ function requireLayerId(params: Record<string, unknown>): string {
  */
 export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers {
   const { getController } = deps;
+  let ownedFocusDispose: (() => void) | null = null;
+  const clearFocusHighlight = (engine: MapEngine | null): void => {
+    const active = engine ? activeFocusDisposers.get(engine) : undefined;
+    if (engine) activeFocusDisposers.delete(engine);
+    active?.();
+    if (ownedFocusDispose && ownedFocusDispose !== active) {
+      ownedFocusDispose();
+    }
+    ownedFocusDispose = null;
+  };
 
   const handlers: ScriptingHandlers = {
     // -- view / camera ------------------------------------------------------
@@ -183,6 +261,62 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
         .getState()
         .setMapView(params as Parameters<ReturnType<typeof useAppStore.getState>["setMapView"]>[0]);
       return null;
+    },
+    focusLocation: (params) => {
+      if (params.clear === true) {
+        clearFocusHighlight(getController());
+        return { cleared: true };
+      }
+
+      const engine = getController();
+      let lat = typeof params.lat === "number" && Number.isFinite(params.lat) ? params.lat : null;
+      let lon = typeof params.lon === "number" && Number.isFinite(params.lon) ? params.lon : null;
+      let bbox = searchBounds(params.bbox);
+      const geometry = extractFocusGeometry(params.geojson);
+      const label = typeof params.label === "string" ? params.label : undefined;
+
+      if (geometry?.type === "Polygon") {
+        const extent = polygonBbox(geometry);
+        if (!extent) throw new Error("Invalid focusLocation polygon");
+        bbox ??= extent;
+      }
+      if (geometry?.type === "Point") {
+        [lon, lat] = geometry.coordinates;
+      } else if (bbox && (lat === null || lon === null)) {
+        const [cx, cy] = boundsCenter(bbox);
+        lon ??= cx;
+        lat ??= cy;
+      }
+      if (lat === null || lon === null || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+        throw new Error("focusLocation requires valid coordinates, bbox, or geojson");
+      }
+      clearFocusHighlight(engine);
+      const rawDispose = focusSearchResult(
+        engine,
+        [lon, lat],
+        bbox,
+        geometry?.type === "Polygon" ? geometry : undefined,
+        typeof params.zoom === "number" ? params.zoom : undefined,
+        13,
+        typeof params.pitch === "number" ? params.pitch : undefined,
+      );
+      let disposed = false;
+      const nextDispose = rawDispose
+        ? () => {
+            if (disposed) return;
+            disposed = true;
+            rawDispose();
+          }
+        : null;
+      ownedFocusDispose = nextDispose;
+      if (engine && nextDispose) activeFocusDisposers.set(engine, nextDispose);
+
+      return {
+        focused: true,
+        ...(label ? { label } : {}),
+        center: [lon, lat] as [number, number],
+        ...(bbox ? { bbox } : {}),
+      };
     },
 
     // -- queries ------------------------------------------------------------
@@ -402,65 +536,7 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
     // -- UI state (not saved in the project) ---------------------------------
     setIdentify: (params) => setScriptIdentify(params.layerId),
     getIdentify: () => getScriptIdentify(),
-    setControlVisible: (params) => {
-      const control = params.control;
-      const visible = Boolean(params.visible);
-      const options = params.options;
-      if (
-        options !== undefined &&
-        (options === null || typeof options !== "object" || Array.isArray(options))
-      ) {
-        throw new Error("setControlVisible: options must be an object");
-      }
-      if (isScriptablePanel(control)) {
-        // The shared helpers make opens idempotent. Always forward a close
-        // so it can cancel initialization before a panel becomes visible.
-        // Options (Measure's collapsed state and units, Minimap's size) are
-        // validated by the panel itself (GeoLibre#3241).
-        const app = createAppAPI(controllerRefFrom(getController));
-        if (!visible) app.closeControlPanel(control);
-        else if (options === undefined) app.openControlPanel(control);
-        else app.openControlPanel(control, options);
-        return visible;
-      }
-      if (options !== undefined) {
-        throw new Error("setControlVisible: options are only supported for measure and minimap");
-      }
-      if (isScriptableMapControl(control)) {
-        // Record before applying. The controller is created asynchronously, so a
-        // command flushed right after `geolibre:ready` can find none, and a
-        // renderer swap or project load drops what the old one had mounted.
-        // `useScriptControlRestore` replays this record onto each new
-        // controller, which is also what makes this work in `?maponly` embeds
-        // where no toolbar is mounted to re-apply anything.
-        recordScriptMapControl(control, visible);
-        // The boolean this returns is deliberately not gated on. It is not a
-        // clean success flag: on the MapLibre engine `addNavigationControl` and
-        // friends return false when the control is *already* mounted, so an
-        // idempotent `show_control` on a shown control -- normal for an API that
-        // sets absolute state rather than toggling -- would report failure.
-        // `toggleMapControl` can check it only because it always flips, so it
-        // never asks for a state that already holds. Telling a real refusal
-        // (Mapbox declines to hide attribution) from that benign case needs a
-        // visibility getter on MapEngine, which does not exist yet.
-        getController()?.setBuiltInControlVisible(control, visible);
-        // The toolbar, when mounted, owns the checkmark state and re-applies it
-        // on a renderer swap, so it has to hear about the change or it would
-        // undo it.
-        window.dispatchEvent(
-          new CustomEvent<ScriptMapControlDetail>(SCRIPT_MAP_CONTROL_EVENT, {
-            detail: { control, visible },
-          }),
-        );
-        return visible;
-      }
-      throw new Error(
-        `setControlVisible: unknown control ${JSON.stringify(control)}; expected one of ${[
-          ...SCRIPTABLE_PANELS,
-          ...SCRIPTABLE_MAP_CONTROLS,
-        ].join(", ")}`,
-      );
-    },
+    setControlVisible: (params) => setControlVisible(controllerRefFrom(getController), params),
     zoomToLayer: (params) => {
       const layerId = requireLayerId(params);
       const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
@@ -592,7 +668,12 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
             }
             inputs.push({ name: layer.name, kind, geojson: materialized });
           } else {
-            const bytes = await fetchLayerBytes(layer);
+            const bytes = await fetchLayerBytes(layer, {
+              maxBytes: wasmByteLimitForKind(
+                kind === "raster_in" || kind === "lidar_in" ? kind : "file_in",
+              ),
+              inputName: param.name,
+            });
             if (!bytes) {
               throw new Error(`Layer "${layer.name}" is not fetchable for "${param.name}"`);
             }
@@ -869,12 +950,20 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
     // The lightweight HTML page of the current project (Project > Export >
     // Export as lightweight HTML), for Python's `to_html(mode="maplibre")`.
     toLightweightHtml: async (params) => {
+      // Capture the generation before the first await so a project switch
+      // while the builder chunk loads is rejected, then read live layers
+      // afterwards so a layer added during the load is not missed.
+      const { projectGeneration } = useAppStore.getState();
+      const { buildProjectLightweightHtml } = await import("../lightweight-html-project");
+      if (useAppStore.getState().projectGeneration !== projectGeneration) {
+        throw new Error("The project changed while the page was being built; export again.");
+      }
       // The same self-contained layers the menu exports: a plain snapshot
       // leaves out fetched URL GeoJSON and desktop file references, as a save
       // does, and the page would then skip layers the map shows.
-      const { layers: liveLayers, projectGeneration } = useAppStore.getState();
+      const { layers: liveLayers } = useAppStore.getState();
       const layers = await buildSelfContainedLayers(liveLayers);
-      // Reading a layer's data can take a while; a project opened meanwhile
+      // Loading the builder and a layer's data can take a while; a project opened meanwhile
       // would mix its view and groups with the old project's layers.
       if (useAppStore.getState().projectGeneration !== projectGeneration) {
         throw new Error("The project changed while the page was being built; export again.");

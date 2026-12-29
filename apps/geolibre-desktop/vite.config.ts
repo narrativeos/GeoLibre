@@ -17,7 +17,13 @@ import { wasmToolManifestsPlugin } from "./vite-plugins/wasm-tool-manifests";
 import { fastPathProxyPlugin } from "./vite-fast-path-proxy";
 import { ARCGIS_SDK_HOST, ARCGIS_SDK_VERSION } from "../../packages/map/src/arcgis-sdk";
 import { wmsProxyPlugin } from "./vite-dev-proxy";
-import { CODE_SPLITTING_GROUPS, bootBundleBudgetPlugin, onwarn } from "./vite-chunking";
+import {
+  CODE_SPLITTING_GROUPS,
+  bootBundleBudgetPlugin,
+  holdsEarthEngineSdk,
+  onwarn,
+} from "./vite-chunking";
+import { crsRegistryNoticeText, gdal3NoticeText } from "./src/lib/third-party-notice-text";
 const GIS_CHUNK_WARNING_LIMIT_KB = 14000;
 const APP_BASE = process.env.GEOLIBRE_APP_BASE;
 const APP_VERSION = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
@@ -261,6 +267,7 @@ const BUILD_ENV_KEYS = [
   "VITE_GEOCODER_API_KEY",
   "VITE_GEOCODER_EMAIL",
   "VITE_GEOCODER_ENDPOINT",
+  "VITE_GEOCODER_LOCAL_ONLY",
   "VITE_GEOCODER_PROVIDER",
   "VITE_GEOCODER_REVERSE_ENDPOINT",
   "VITE_GEOLENS_DEFAULT_URL",
@@ -278,6 +285,7 @@ const BUILD_ENV_KEYS = [
   "VITE_GEOLIBRE_DISABLE_REGIONAL_BASEMAPS",
   "VITE_GEOLIBRE_EMBED_ORIGINS",
   "VITE_GEOLIBRE_GA_MEASUREMENT_ID",
+  "VITE_GEOLIBRE_LAYER_LIBRARY_URL",
   "VITE_GEOLIBRE_OVERPASS_URL",
   "VITE_GEOLIBRE_PLUGIN_REGISTRY_URL",
   "VITE_GEOLIBRE_PROJECT_STORAGE",
@@ -543,7 +551,6 @@ const GDAL3_CDN_PATHS = gdal3CdnPaths();
 const DUCKDB_WORKER_PATH_PART = "/@duckdb/duckdb-wasm/dist/";
 const DUCKDB_WORKER_SOURCE_MAP_RE =
   /\n?\/\/# sourceMappingURL=duckdb-browser-(?:eh|mvp)\.worker\.js\.map\s*$/;
-const EARTH_ENGINE_PARAMETER_ERROR = "Failed to locate function parameters";
 const RADIX_OPTIMIZE_EXCLUDES = [
   "@developmentseed/geotiff",
   "@developmentseed/lzw-tiff-decoder",
@@ -633,12 +640,7 @@ function thirdPartyLicensePlugin(): Plugin {
       this.emitFile({
         type: "asset",
         fileName: "licenses/gdal3.js/NOTICE.txt",
-        source: [
-          `GeoLibre's Georeferencer export uses gdal3.js ${manifest.version}, unmodified.`,
-          "gdal3.js is licensed under the GNU Lesser General Public License, version 2.1 or later; see LICENSE in this directory.",
-          `Source code: https://github.com/bugra9/gdal3.js/tree/v${manifest.version}`,
-          "",
-        ].join("\n"),
+        source: gdal3NoticeText(manifest.version),
       });
       // The coordinate system registry holds a subset of EPSG (IOGP) and Esri data,
       // both reached through terrio-crs. IOGP asks for its attribution in any
@@ -648,18 +650,7 @@ function thirdPartyLicensePlugin(): Plugin {
       this.emitFile({
         type: "asset",
         fileName: "licenses/crs-registry/NOTICE.txt",
-        source: [
-          `The coordinate system explorer's registry is generated from terrio-crs ${terrio.manifest.version}.`,
-          "It holds a subset of the EPSG Geodetic Parameter Dataset (https://epsg.org), owned by the",
-          "International Association of Oil and Gas Producers (IOGP), redistributed under the EPSG Dataset",
-          "Terms of Use (https://epsg.org/terms-of-use.html). It is not the EPSG Dataset itself and is not",
-          "endorsed by IOGP.",
-          "It also holds a subset of Esri's projection engine documentation",
-          "(https://github.com/Esri/projection-engine-db-doc), Copyright (c) Esri, under the Apache License 2.0,",
-          "modified. The Apache License 2.0 text is in terrio-crs-LICENSE-THIRD-PARTY.md in this directory.",
-          "terrio-crs-NOTICE is terrio-crs's own notice for both datasets.",
-          "",
-        ].join("\n"),
+        source: crsRegistryNoticeText(terrio.manifest.version),
       });
       for (const [file, name] of [
         ["NOTICE", "terrio-crs-NOTICE"],
@@ -686,7 +677,7 @@ function selectiveJsMinifyPlugin(): Plugin {
       await Promise.all(
         Object.values(bundle).map(async (asset) => {
           if (asset.type !== "chunk") return;
-          if (shouldPreserveEarthEngineChunk(asset.fileName, asset.code)) {
+          if (holdsEarthEngineSdk(asset.moduleIds, asset.code)) {
             return;
           }
 
@@ -704,14 +695,6 @@ function selectiveJsMinifyPlugin(): Plugin {
       );
     },
   };
-}
-
-function shouldPreserveEarthEngineChunk(fileName: string, code: string): boolean {
-  return (
-    fileName.includes("earth-engine") ||
-    fileName.includes("maplibre-geoagent") ||
-    code.includes(EARTH_ENGINE_PARAMETER_ERROR)
-  );
 }
 
 function isDuckDbWorkerRequest(pathname: string): boolean {

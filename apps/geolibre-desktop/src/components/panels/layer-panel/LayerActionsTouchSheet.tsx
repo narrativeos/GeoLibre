@@ -14,25 +14,34 @@ import { isArcGISWritableLayer } from "@geolibre/plugins/arcgis-layer";
 import {
   ArrowDown,
   ArrowUp,
+  Database,
   Download,
   Folder,
   Info,
+  KeyRound,
   MousePointerClick,
   Palette,
   Pencil,
   PencilRuler,
   RefreshCw,
   Save,
+  ShieldCheck,
   SquareDashed,
   Table2,
+  Timer,
   Trash2,
   ZoomIn,
 } from "lucide-react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { canOpenLayerAttributeTable } from "../../../lib/attribute-table-source";
-import { isRefreshableLayer } from "../../../lib/layer-refresh";
+import {
+  getLayerRefreshConfig,
+  isRefreshableLayer,
+  supportsAutoRefresh,
+} from "../../../lib/layer-refresh";
 import { notify } from "../../../lib/notify";
+import { getWarehouseLayerLifecycleState } from "../../../lib/warehouse-client";
 import {
   activateLayerPreservingSelection,
   openLayerAttributeTable,
@@ -114,10 +123,15 @@ export function LayerActionsTouchSheet({
     selectedMoveIds,
     actions,
     handleRefreshLayer,
+    setRefreshSettingsLayerId,
     beginRename,
     onToggleGeometryEdit,
     onMaterializeDuckDBLayer,
     onOpenStylePanel,
+    warehouseRefreshingIds,
+    onRefreshWarehouseLayer,
+    onApproveWarehouseAutoRefresh,
+    onOpenWarehouseDialog,
   } = shared;
 
   const showOpacity =
@@ -257,7 +271,45 @@ export function LayerActionsTouchSheet({
       },
     });
   }
-  if (isRefreshableLayer(layer)) {
+  const warehouseLifecycle = getWarehouseLayerLifecycleState(layer);
+  if (warehouseLifecycle) {
+    const warehouseRefreshing = Boolean(warehouseRefreshingIds?.has(layer.id));
+    primaryActions.push({
+      kind: "action",
+      id: "warehouse-refresh",
+      label: t("layers.warehouse.refreshViewport"),
+      disabled: warehouseRefreshing || !warehouseLifecycle.endpointValid,
+      icon: <RefreshCw className={`h-4 w-4${warehouseRefreshing ? " animate-spin" : ""}`} />,
+      onSelect: () => void onRefreshWarehouseLayer?.(layer),
+    });
+    if (warehouseLifecycle.autoRefreshPendingApproval) {
+      primaryActions.push({
+        kind: "action",
+        id: "warehouse-approve-auto-refresh",
+        label: t("layers.warehouse.approveAutoRefresh"),
+        disabled: !warehouseLifecycle.endpointValid,
+        icon: <ShieldCheck className="h-4 w-4" />,
+        onSelect: () => onApproveWarehouseAutoRefresh?.(layer),
+      });
+    }
+    primaryActions.push({
+      kind: "action",
+      id: "warehouse-bearer-token",
+      label: warehouseLifecycle.hasSessionToken
+        ? t("layers.warehouse.manageBearerToken")
+        : t("layers.warehouse.setBearerToken"),
+      icon: <KeyRound className="h-4 w-4" />,
+      onSelect: () => onOpenWarehouseDialog?.(layer.id, "token"),
+    });
+    primaryActions.push({
+      kind: "action",
+      id: "warehouse-inspect-sql",
+      label: t("layers.warehouse.inspectQuery"),
+      icon: <Database className="h-4 w-4" />,
+      onSelect: () => onOpenWarehouseDialog?.(layer.id, "inspect"),
+    });
+  } else if (isRefreshableLayer(layer)) {
+    const refreshConfig = getLayerRefreshConfig(layer);
     primaryActions.push({
       kind: "action",
       id: "refresh-layer",
@@ -266,6 +318,15 @@ export function LayerActionsTouchSheet({
       icon: <RefreshCw className={`h-4 w-4${isRefreshing ? " animate-spin" : ""}`} />,
       onSelect: () => void handleRefreshLayer(layer),
     });
+    if (supportsAutoRefresh(layer)) {
+      primaryActions.push({
+        kind: "action",
+        id: "auto-refresh-layer",
+        label: refreshConfig.enabled ? t("layers.autoRefreshOn") : t("layers.autoRefresh"),
+        icon: <Timer className="h-4 w-4" />,
+        onSelect: () => setRefreshSettingsLayerId(layer.id),
+      });
+    }
   }
 
   const organizeActions: TouchMenuItem[] = [

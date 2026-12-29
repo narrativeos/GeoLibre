@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import math
+import numbers
 import re
+import sys
+from decimal import Decimal
 from typing import Any
 
 # -- popups, tooltips, and marker symbology ------------------------------
@@ -20,6 +24,11 @@ POPUP_FIELD_KINDS = frozenset({"auto", "text", "number", "date", "link", "image"
 
 #: Rendering choices for a ``"date"`` field.
 POPUP_DATE_FORMATS = frozenset({"date", "datetime", "time", "iso", "year"})
+
+
+#: Which end comes first when a ``"number"`` field is ranked among its layer's
+#: features. Mirrors ``PopupRankOrder`` in ``packages/core/src/types/layer.ts``.
+POPUP_RANK_ORDERS = frozenset({"highest", "lowest"})
 
 
 #: Inclusive bounds for a popup's ``max_width``, in CSS pixels. Mirrors
@@ -65,6 +74,7 @@ _POPUP_FIELD_KEYS = {
     "label": "label",
     "kind": "kind",
     "hover": "hover",
+    "rank": "rank",
     "format": "format",
     "decimals": "decimals",
     "thousands": "thousands",
@@ -153,6 +163,82 @@ def _popup_pixel_size(name: str, value: Any, bounds: tuple[int, int]) -> int:
     return size
 
 
+def _popup_boolean(name: str, value: Any) -> bool | None:
+    """Follow ``cli/run.py::_boolean_param`` spellings for an explicit popup option.
+
+    Unlike the CLI helper, ``None`` means unset and ``""`` is rejected (the CLI
+    reads both as false); finite real numbers and :class:`~decimal.Decimal`
+    values are accepted as zero or nonzero, not only ``int``/``float``; and
+    NumPy scalars are unwrapped, while arrays and temporal scalars are
+    rejected.
+    """
+    if value is None:
+        return None
+    # `bool` first: it is an `int` subclass, and returning early avoids looking
+    # up NumPy for ordinary Python booleans.
+    if isinstance(value, bool):
+        return value
+    np = sys.modules.get("numpy")
+    np_generic: type | None = None
+    if np is not None:
+        raw_generic = getattr(np, "generic", None)
+        raw_ndarray = getattr(np, "ndarray", None)
+        if isinstance(raw_ndarray, type) and isinstance(value, raw_ndarray):
+            raise ValueError(f"{name} must be true or false, got {value!r}")
+        if isinstance(raw_generic, type):
+            np_generic = raw_generic
+            if isinstance(value, np_generic):
+                temporal_types = tuple(
+                    t
+                    for t in (getattr(np, "datetime64", None), getattr(np, "timedelta64", None))
+                    if isinstance(t, type)
+                )
+                if temporal_types and isinstance(value, temporal_types):
+                    raise ValueError(f"{name} must be true or false, got {value!r}")
+                try:
+                    value = value.item()
+                except (ValueError, TypeError):
+                    # A failed unwrap is invalid even if the scalar is a real-number subclass.
+                    raise ValueError(f"{name} must be true or false, got {value!r}") from None
+                if isinstance(value, bool):
+                    return value
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"{name} must be true or false, got {value!r}")
+        return bool(value != 0)
+    if isinstance(value, numbers.Rational):
+        return bool(value != 0)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{name} must be true or false, got {value!r}")
+        return bool(value != 0)
+    if isinstance(value, numbers.Real):
+        if np is not None and np_generic is not None and isinstance(value, np_generic):
+            np_isfinite = getattr(np, "isfinite", None)
+            if callable(np_isfinite):
+                try:
+                    finite = bool(np_isfinite(value))
+                except (TypeError, ValueError):
+                    finite = False
+                if not finite:
+                    raise ValueError(f"{name} must be true or false, got {value!r}")
+                return bool(value != 0)
+        try:
+            finite = bool(value - value == 0)
+        except (TypeError, ValueError, OverflowError, ArithmeticError):
+            finite = False
+        if not finite:
+            raise ValueError(f"{name} must be true or false, got {value!r}")
+        return bool(value != 0)
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token in {"true", "1", "yes", "on"}:
+            return True
+        if token in {"false", "0", "no", "off"}:
+            return False
+    raise ValueError(f"{name} must be true or false, got {value!r}")
+
+
 def popup_field(
     field: str,
     *,
@@ -165,6 +251,7 @@ def popup_field(
     prefix: str | None = None,
     suffix: str | None = None,
     link_label: str | None = None,
+    rank: str | None = None,
 ) -> dict[str, Any]:
     """Build one entry of a layer popup's field list.
 
@@ -182,13 +269,22 @@ def popup_field(
         prefix: Text placed before the formatted value.
         suffix: Text placed after the formatted value, e.g. a unit.
         link_label: Anchor text for a ``"link"`` field; defaults to the value.
+        rank: One of :data:`POPUP_RANK_ORDERS` for a ``"number"`` field. The
+            click popup then says where the feature's value stands among the
+            layer's features, such as "12th highest of 67": ``"highest"`` makes
+            the largest value 1st, ``"lowest"`` the smallest. It shows on a
+            layer that holds its features (GeoJSON and other inlined vector
+            data); a tile layer, or one that loads only the features in view,
+            has no whole to rank against.
 
     Returns:
         A ``PopupFieldConfig`` dict.
 
     Raises:
-        ValueError: If ``field`` is blank, or ``kind``/``date_format``/
-            ``decimals`` is outside the range the app understands.
+        ValueError: If ``field`` is blank, a boolean option is ambiguous,
+            ``kind``/``date_format``/``decimals``/``rank`` is outside the range
+            the app understands, or ``rank`` is given for a field that is not a
+            ``"number"``.
     """
     name = str(field).strip()
     if not name:
@@ -199,14 +295,24 @@ def popup_field(
         raise ValueError(
             f"date_format must be one of {sorted(POPUP_DATE_FORMATS)}, got {date_format!r}"
         )
+    if rank is not None:
+        if not isinstance(rank, str) or rank not in POPUP_RANK_ORDERS:
+            raise ValueError(f"rank must be one of {sorted(POPUP_RANK_ORDERS)}, got {rank!r}")
+        # The app ranks number fields only and reads past the key on any other
+        # kind, so accepting it here would save a setting that shows nothing.
+        if kind != "number":
+            raise ValueError(f'rank needs kind="number", got kind={kind!r}')
 
     config: dict[str, Any] = {"field": name}
     if label is not None:
         config["label"] = str(label)
     if kind != "auto":
         config["kind"] = kind
-    if hover is not None:
-        config["hover"] = bool(hover)
+    parsed_hover = _popup_boolean("hover", hover)
+    if parsed_hover is not None:
+        config["hover"] = parsed_hover
+    if rank is not None:
+        config["rank"] = rank
 
     fmt: dict[str, Any] = {}
     if decimals is not None:
@@ -225,8 +331,9 @@ def popup_field(
         if not 0 <= digits <= 20:
             raise ValueError(f"decimals must be between 0 and 20, got {decimals!r}")
         fmt["decimals"] = digits
-    if thousands is not None:
-        fmt["thousands"] = bool(thousands)
+    parsed_thousands = _popup_boolean("thousands", thousands)
+    if parsed_thousands is not None:
+        fmt["thousands"] = parsed_thousands
     if date_format is not None:
         fmt["dateFormat"] = date_format
     if prefix is not None:
@@ -273,6 +380,7 @@ def _coerce_popup_field(entry: Any) -> dict[str, Any]:
                     "label",
                     "kind",
                     "hover",
+                    "rank",
                     "format",
                 ):
                     raise ValueError(f"unknown popup field format key {fmt_key!r}")
@@ -324,22 +432,26 @@ def popup_config(
         A ``LayerPopupConfig`` dict, empty when nothing was configured.
 
     Raises:
-        ValueError: If a field entry is not a name or a valid field mapping, or
-            a size falls outside the range the app renders.
+        ValueError: If a field entry is not a name or a valid field mapping, a
+            boolean option is ambiguous, or a size falls outside the range the
+            app renders.
     """
     config: dict[str, Any] = {}
-    if click is not None:
-        config["click"] = bool(click)
-    if hover is not None:
-        config["hover"] = bool(hover)
+    parsed_click = _popup_boolean("click", click)
+    if parsed_click is not None:
+        config["click"] = parsed_click
+    parsed_hover = _popup_boolean("hover", hover)
+    if parsed_hover is not None:
+        config["hover"] = parsed_hover
     if title is not None:
         config["titleField"] = str(title)
     if title_expression is not None:
         config["titleExpression"] = str(title_expression)
     if body_expression is not None:
         config["bodyExpression"] = str(body_expression)
-    if show_feature_id is not None:
-        config["showFeatureId"] = bool(show_feature_id)
+    parsed_show_feature_id = _popup_boolean("show_feature_id", show_feature_id)
+    if parsed_show_feature_id is not None:
+        config["showFeatureId"] = parsed_show_feature_id
     if max_width is not None:
         config["maxWidth"] = _popup_pixel_size("max_width", max_width, POPUP_MAX_WIDTH_RANGE)
     if image_height is not None:

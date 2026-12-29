@@ -1,11 +1,16 @@
 import type { JSONSchema, Tool } from "@strands-agents/sdk";
 import type {
+  CrsTransformMetadataRecord,
   ExternalNativePaintBridge,
   ExternalNativePaintMode,
   GeoLibreLayer,
   GeoLibreProject,
+  LayerCapabilityFlags,
+  LayerLibraryEntry,
+  LayerPopupConfig,
   LayerStyle,
   MapRendererKind,
+  ZarrLayerSelector,
 } from "@geolibre/core";
 import type {
   QueryGeometry as ZarrQueryGeometry,
@@ -54,6 +59,14 @@ export interface GeoLibreMinimapOptions {
   height?: number;
   /** Open as its on-map button only, with the overview hidden. Default false. */
   collapsed?: boolean;
+  /** Map corner the overview map docks to. Default `"bottom-left"`. */
+  position?: GeoLibreMapControlPosition;
+  /** Which layers the overview map shows: `"same"`, `"custom"`, or `"basemap"`. */
+  datasetMode?: "same" | "custom" | "basemap";
+  /** Layer ids displayed when `datasetMode` is `"custom"`. */
+  layerIds?: string[];
+  /** Optional alternate basemap style URL for the overview map. */
+  basemapStyleUrl?: string;
 }
 
 /** Distance units the host's Measure panel can report. */
@@ -133,7 +146,11 @@ export interface GeoLibreExternalNativeLayerRegistration {
    * Setters that forward GeoLibre's generic controls to a `paintMode: "plugin"`
    * layer's own API (e.g. `zarrLayer.setOpacity`). Supplying `setOpacity` keeps
    * the Style and Layers panel Opacity sliders live for the layer; without it
-   * they are hidden. Implies `paintMode: "plugin"`.
+   * they are hidden. Implies `paintMode: "plugin"`, even for a bridge that
+   * supplies only `restore`.
+   *
+   * `restore(beforeId)` is called during layer sync when a full style swap (a
+   * basemap change) has dropped a registered native layer from the map.
    *
    * The setters are called on change only, not on every layer sync. They are
    * held outside the layer record (functions cannot be serialized into a
@@ -251,6 +268,29 @@ export interface GeoLibrePMTilesLayerOptions {
    * GeoLibre's shared PMTiles reader. Nonempty headers are rejected for archives
    * GeoLibre signs for S3. Headers stay in memory for the session. Replace them
    * with {@link GeoLibreAppAPI.setLayerRequestHeaders} after a token refresh.
+   */
+  headers?: Record<string, string>;
+  /**
+   * Attribution string shown in the map's attribution control, as for
+   * {@link GeoLibreTileLayerOptions.attribution}. Saved with the project.
+   */
+  attribution?: string;
+}
+
+/** A Layer Library entry, with where it came from. */
+export interface GeoLibreLayerLibraryItem extends LayerLibraryEntry {
+  /** `"deployment"` for the policy's bundle, `"user"` for My Data. */
+  origin: "deployment" | "user";
+}
+
+/** Options for {@link GeoLibreAppAPI.addLayerFromLibrary}. */
+export interface GeoLibreAddLayerFromLibraryOptions {
+  /** Insert the new layer directly beneath the layer with this id. */
+  beforeLayerId?: string;
+  /**
+   * Request headers, as for {@link GeoLibrePMTilesLayerOptions.headers}.
+   * Held in memory for the session and never saved with the project. The entry's
+   * URL must be `https://`, or for tiles and archives `http://` on a loopback host.
    */
   headers?: Record<string, string>;
 }
@@ -477,8 +517,11 @@ export interface GeoLibreZarrLayerOptions {
    * the renderer guesses which array of a store to draw.
    */
   variable: string;
-  /** Dimension selector for the non-spatial dims, e.g. `{ time: 0 }`. */
-  selector?: Record<string, number | string>;
+  /**
+   * Slice of each non-spatial dimension: `{ time: { selected: 0, type: "index" } }`
+   * by array position, or a coordinate value such as `{ band: "prec" }`.
+   */
+  selector?: ZarrLayerSelector;
   /** Color limits `[min, max]` mapped to the colormap. */
   clim?: [number, number];
   /**
@@ -554,6 +597,33 @@ export interface GeoLibreFileDialogOptions {
   promptName?: boolean;
 }
 
+/** Options for {@link GeoLibreAppAPI.startMapRecording}. */
+export interface GeoLibreMapRecordingOptions {
+  /** Frames per second, 10 to 60. Default 30. */
+  fps?: number;
+  /** A title burned into the video. */
+  title?: string;
+  /** A subtitle or data source burned into the video, under the title. */
+  caption?: string;
+  /** The recording stops by itself after this many seconds, 1 to 120. Default 60. */
+  maxSeconds?: number;
+}
+
+/** A finished map recording. */
+export interface GeoLibreMapRecording {
+  blob: Blob;
+  mimeType: string;
+  extension: "mp4" | "webm";
+}
+
+/** A running map recording (see {@link GeoLibreAppAPI.startMapRecording}). */
+export interface GeoLibreMapRecordingHandle {
+  /** End the recording and get it. Also works after it has ended by itself. */
+  stop: () => Promise<GeoLibreMapRecording>;
+  /** Settles when the recording ends, whatever ended it, with the same result as `stop()`. */
+  finished: Promise<GeoLibreMapRecording>;
+}
+
 /** The Time Slider's position, as plain values (see {@link GeoLibreAppAPI.getTimelineState}). */
 export interface GeoLibreTimelineState {
   /** The marker position. */
@@ -613,6 +683,12 @@ export interface GeoLibrePickedVectorFile {
    * still persisting {@link sourcePath} for project restore.
    */
   nativeData?: FeatureCollection;
+  /** Recorded CRS transformation details when native vector loading reprojected the file. */
+  crsTransform?: CrsTransformMetadataRecord;
+  /** Optional pre-selected GeoPackage table names when chosen prior to CRS confirmation. */
+  sourceLayers?: string[];
+  /** Per-table CRS transformation records (keyed by lowercase table name) for multi-table containers. */
+  crsTransformByTable?: Record<string, CrsTransformMetadataRecord>;
 }
 
 export interface GeoLibreLayerSummary {
@@ -763,8 +839,12 @@ export interface GeoLibreWriteFileResult {
   size: number;
 }
 
-/** Where `app.credentials` keeps values: the OS credential store on desktop, localStorage elsewhere. */
-export type GeoLibreCredentialLocation = "keychain" | "browser";
+/**
+ * Where `app.credentials` keeps values: the OS credential store on desktop/native,
+ * browser localStorage on the web by default, or memory only for the current page
+ * session when browser session-only credential storage is selected.
+ */
+export type GeoLibreCredentialLocation = "keychain" | "browser" | "session";
 
 export interface GeoLibrePluginCredentials {
   /** The saved value for `name`, or "" when none. Synchronous. */
@@ -772,7 +852,8 @@ export interface GeoLibrePluginCredentials {
   /**
    * Saves `value` under `name`; "" deletes. Returns true when the value is
    * persisted (desktop: queued for the keychain; web: written to localStorage),
-   * false when it lasts only for this session. Throws TypeError for an invalid name.
+   * false when it lasts only for this session (including browser session-only
+   * mode or a failed write). Throws TypeError for an invalid name.
    */
   set(name: string, value: string): boolean;
   /** Where values are kept, for storage-accurate UI copy. */
@@ -780,6 +861,12 @@ export interface GeoLibrePluginCredentials {
 }
 
 export interface GeoLibreAppAPI {
+  /**
+   * The semantic version of the GeoLibre plugin API provided by this host
+   * (for example `"1.0.0"`), independent of the GeoLibre application version.
+   * Typed optional for compatibility with older hosts.
+   */
+  getPluginApiVersion?: () => string;
   /** Replace this plugin's declared URL parameters, removing omitted names.
    * Other plugins' parameters and host parameters are preserved. Web only;
    * inactive or stale plugin instances cannot write. Older hosts may omit it.
@@ -976,6 +1063,39 @@ export interface GeoLibreAppAPI {
    */
   setUrlRequestHeaders?: (urlPrefix: string, headers: Record<string, string> | null) => void;
   /**
+   * Set a layer's capability flags, such as `{ export: false }`. Each call
+   * replaces the flags set before, so pass every flag you want to keep; an unset
+   * flag goes back to the default for the layer's source. Only the boolean capability flags
+   * are accepted (never a server saved-view reference). Capabilities limit what
+   * the UI offers; they are not access control. Saved with the project. Returns
+   * false when there is no layer with that id. Typed optional for
+   * forward-compatibility, so call it with optional chaining.
+   */
+  setLayerCapabilities?: (layerId: string, capabilities: Partial<LayerCapabilityFlags>) => boolean;
+  /**
+   * Set or clear (`null`) a layer's popup, as the Popup section of the Style
+   * panel does. Saved with the project. Returns false when there is no layer
+   * with that id. Typed optional for forward-compatibility, so call it with
+   * optional chaining.
+   */
+  setLayerPopup?: (layerId: string, popup: LayerPopupConfig | null) => boolean;
+  /**
+   * Copies of the Layer Library's entries: the deployment's first, then the
+   * user's. Resolves once the deployment's bundle has loaded or failed. Typed
+   * optional for forward-compatibility, so call it with optional chaining.
+   */
+  listLayerLibrary?: () => Promise<GeoLibreLayerLibraryItem[]>;
+  /**
+   * Add the Layer Library entry with this id to the map, as the Browser panel
+   * does, and resolve with the new layer's id. Rejects on an unknown id, or on
+   * an entry whose features live only in a local file. Typed optional for
+   * forward-compatibility, so call it with optional chaining.
+   */
+  addLayerFromLibrary?: (
+    entryId: string,
+    options?: GeoLibreAddLayerFromLibraryOptions,
+  ) => Promise<string>;
+  /**
    * Add a native WMS raster layer and return its layer id. The host builds the
    * GetMap tile URL from {@link GeoLibreWmsLayerOptions.url} and
    * {@link GeoLibreWmsLayerOptions.layers}, so the plugin supplies the request
@@ -1029,14 +1149,11 @@ export interface GeoLibreAppAPI {
   /**
    * Re-select the non-spatial dimensions of a layer added by
    * {@link addZarrLayer}, e.g. to drive a plugin's own time slider with
-   * `{ time: n }`. The renderer keeps its fetched chunks, so this is much
-   * cheaper than removing and re-adding the layer. Resolves to false when there
-   * is no live Zarr layer with that id.
+   * `{ time: { selected: n, type: "index" } }`. The renderer keeps its fetched
+   * chunks, so this is much cheaper than removing and re-adding the layer.
+   * Resolves to false when there is no live Zarr layer with that id.
    */
-  setZarrLayerSelector?: (
-    layerId: string,
-    selector: Record<string, number | string>,
-  ) => Promise<boolean>;
+  setZarrLayerSelector?: (layerId: string, selector: ZarrLayerSelector) => Promise<boolean>;
   /**
    * Read the values of a layer added by {@link addZarrLayer} under a GeoJSON
    * geometry: a `Point` for click-to-value (Identify), a `Polygon` /
@@ -1395,8 +1512,18 @@ export interface GeoLibreAppAPI {
    * Move existing layers into a Layers-panel group (or out of one, with a null
    * group id). Lets a plugin append to a group it created earlier instead of
    * creating a second group with the same name. No-op if the group is gone.
+   *
+   * With `beforeLayerId`, the layers are placed directly beneath that layer, as
+   * dragging them there in the Layers panel does; the layer list (see
+   * {@link getLayers}) runs from the bottom of the map up, so naming its first
+   * id puts them below every other layer. Because every group stays a single
+   * contiguous block, placement beneath an anchor inside another group is only
+   * preserved when `beforeLayerId` is that group's bottom-most member; naming a
+   * higher member in another group lets group contiguity pull the moved layers
+   * above it. An omitted, empty, or unknown `beforeLayerId` places the layers
+   * at the end of the group (or the top of the map with a null group id).
    */
-  moveLayersToGroup?: (layerIds: string[], groupId: string | null) => void;
+  moveLayersToGroup?: (layerIds: string[], groupId: string | null, beforeLayerId?: string) => void;
   /**
    * Nest a Layers-panel group inside another one, or lift it back to the panel
    * root with a null parent id. The group-of-groups counterpart of
@@ -1694,6 +1821,23 @@ export interface GeoLibreAppAPI {
    */
   setDeckLayers?: (layers: import("@deck.gl/core").Layer[]) => void;
   /**
+   * Record the live map to a video, as the Record Video dialog does, including
+   * the layers drawn with {@link setDeckLayers}. Resolves once capture has begun,
+   * so start an animation after it.
+   *
+   * The recording ends when the plugin calls `stop()`, after `maxSeconds`, when
+   * the user presses Stop on the indicator GeoLibre shows, when the plugin
+   * deactivates, or when the map renderer changes. `finished` tells the plugin
+   * in every case. The host does not save the video: the plugin gets the `Blob`,
+   * which is empty when the recording ended before its first frame.
+   *
+   * Rejects when the browser cannot record the map, while another recording
+   * runs (the dialog's included), and for a plugin that is not active.
+   */
+  startMapRecording?: (
+    options?: GeoLibreMapRecordingOptions,
+  ) => Promise<GeoLibreMapRecordingHandle>;
+  /**
    * Resolve GeoLibre's own `maplibre-gl-raster` module so an external plugin can
    * render Cloud-Optimized GeoTIFFs through the host's instance instead of
    * bundling its own. maplibre-gl-raster pulls in deck.gl and luma.gl, which
@@ -1859,13 +2003,23 @@ export interface GeoLibreAppAPI {
    * callback is accepted only when its `state` matches. The plugin keeps its
    * PKCE verifier and exchanges the code itself. On the web, call it from a
    * click handler before any `await`, or the browser blocks the popup.
+   *
+   * `options.issuer` is the provider's issuer identifier, an absolute `https:`
+   * or `http:` URL (RFC 9207), for example the issuer a Keycloak realm
+   * publishes. When given, the callback must carry an `iss` parameter that
+   * equals it exactly; a missing or different `iss` rejects with
+   * `invalid-callback`. Providers that always send `iss` (Keycloak 23 and later)
+   * need it. When omitted, a callback that carries any `iss` is refused.
+   * `options.timeoutMs` is how long the user has to finish (default five
+   * minutes).
+   *
    * Rejects with an error whose `reason` is a {@link GeoLibreOAuthFailure}.
    * Typed optional for forward-compatibility with host variants, so call it
    * with optional chaining.
    */
   authorizeInPopup?: (
     authorizationUrl: string,
-    options?: { timeoutMs?: number },
+    options?: { timeoutMs?: number; issuer?: string },
   ) => Promise<string>;
   /**
    * Register a plugin-owned top-level toolbar menu shown in the GeoLibre banner
@@ -2236,6 +2390,13 @@ export interface GeoLibrePlugin {
   id: string;
   name: string;
   version: string;
+  /**
+   * Plugin API version or SemVer range this plugin supports (for example
+   * `"^1.0.0"` or `">=1.0.0 <2.0.0"`), checked separately from the GeoLibre
+   * application version before activation. Omit for backwards compatibility
+   * with legacy plugins.
+   */
+  pluginApiVersion?: string;
   activeByDefault?: boolean;
   /**
    * Renderers this plugin supports. Defaults to `["maplibre"]`.
@@ -2356,13 +2517,21 @@ export interface GeoLibreExternalPluginManifest {
   name: string;
   version: string;
   entry: string;
+  /**
+   * Plugin API version or SemVer range this plugin supports (for example
+   * `"^1.0.0"` or `">=1.0.0 <2.0.0"`), separate from the registry's
+   * `minGeoLibreVersion` application version check. Validated when loading the
+   * manifest and checked against the host plugin API version before activation.
+   */
+  pluginApiVersion?: string;
   description?: string;
   style?: string;
   /**
-   * Execution runtime isolation mode. `"worker"` runs the plugin inside an
-   * isolated Web Worker and `"iframe"` runs it inside a `<iframe sandbox="allow-scripts">`
-   * with strict CSP and declarative UI messaging instead of host-context `blob:`
-   * script execution. Defaults to `"host"` for legacy manifests.
+   * Execution runtime isolation mode. `"worker"` runs the plugin off the main
+   * thread inside an opaque-origin Web Worker bridged via `MessageChannel`
+   * (default when `permissions` are declared), `"iframe"` runs it inside a
+   * `<iframe sandbox="allow-scripts">` with strict CSP and declarative UI
+   * messaging, and `"host"` runs legacy manifests directly in the host context.
    */
   runtime?: GeoLibrePluginRuntimeMode;
   /**

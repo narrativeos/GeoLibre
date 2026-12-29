@@ -54,6 +54,7 @@ import {
   FolderMinus,
   FolderPlus,
   Images,
+  KeyRound,
   LassoSelect,
   Library,
   LineChart,
@@ -66,6 +67,7 @@ import {
   Pentagon,
   RefreshCw,
   Save,
+  ShieldCheck,
   Shuffle,
   Sparkles,
   SquareDashed,
@@ -92,6 +94,7 @@ import {
 } from "../../../lib/selection-actions";
 import {
   getLayerRefreshConfig,
+  isGeocodedTextLayer,
   isRefreshableLayer,
   supportsAutoRefresh,
 } from "../../../lib/layer-refresh";
@@ -104,6 +107,7 @@ import { canExportRasterLayer } from "../../../lib/raster-export";
 import { canExtractRasterSubset } from "../../../lib/raster-subset-export";
 import { layerSupportsPolylineExport } from "../../../lib/vector-export";
 import { isTauri } from "../../../lib/is-tauri";
+import { getWarehouseLayerLifecycleState } from "../../../lib/warehouse-client";
 import {
   canWriteEditsToSource,
   isMssqlEditableLayer,
@@ -112,6 +116,7 @@ import {
 import type { LayerActions } from "./useLayerActions";
 import type { LayerRefresh } from "./useLayerRefresh";
 import type { TimeSliderBinding } from "./useTimeSliderBinding";
+import type { WarehouseDialogSection } from "./WarehousePushdownDialog";
 
 /** The LiDAR layer Export submenu, in menu order. */
 const LIDAR_EXPORT_ITEMS = [
@@ -151,6 +156,10 @@ export interface LayerActionsMenuShared {
   onOpenRasterStylePanel: () => void;
   onOpenStylePanel?: () => void;
   onOpenRasterSubset: (layer: GeoLibreLayer) => void;
+  warehouseRefreshingIds?: ReadonlySet<string>;
+  onRefreshWarehouseLayer?: (layer: GeoLibreLayer) => Promise<void>;
+  onApproveWarehouseAutoRefresh?: (layer: GeoLibreLayer) => void;
+  onOpenWarehouseDialog?: (layerId: string, section?: WarehouseDialogSection) => void;
 }
 
 interface LayerActionsMenuItemsProps {
@@ -213,6 +222,10 @@ export function LayerActionsMenuItems({
     onOpenRasterStylePanel,
     onOpenStylePanel,
     onOpenRasterSubset,
+    warehouseRefreshingIds,
+    onRefreshWarehouseLayer,
+    onApproveWarehouseAutoRefresh,
+    onOpenWarehouseDialog,
   } = shared;
   const {
     quickBufferPresets,
@@ -251,6 +264,7 @@ export function LayerActionsMenuItems({
   const exportDataCapability = useAppCapability("export:data");
   const setSqlWorkspaceOpen = useAppStore((s) => s.setSqlWorkspaceOpen);
   const setVectorToolOpen = useAppStore((s) => s.setVectorToolOpen);
+  const setProcessingRerun = useAppStore((s) => s.setProcessingRerun);
   const canEditGeometry = canEditLayerGeometry(layer) && layerCaps.update;
   // A vector layer whose in-view features can be loaded into the
   // GeoEditor (a copy, not in-place): geojson and vector tile layers
@@ -271,6 +285,7 @@ export function LayerActionsMenuItems({
     layer.metadata.sourceKind !== SKETCHES_SOURCE_KIND &&
     layer.metadata.tileType !== "raster" &&
     (layer.type === "geojson" ||
+      layer.type === "streaming" ||
       layer.type === "vector-tiles" ||
       layer.type === "pmtiles" ||
       layer.type === "mbtiles");
@@ -292,7 +307,8 @@ export function LayerActionsMenuItems({
   const canExportSelection = holdsSelection && layerCaps.export;
   // Export writes the layer's GeoJSON features to disk; only
   // geojson-backed vector layers carry those features.
-  const canExportLayer = layerCaps.export && layer.type === "geojson";
+  const canExportLayer =
+    layerCaps.export && (layer.type === "geojson" || layer.type === "streaming");
   const canExportPolyline = canExportLayer && layerSupportsPolylineExport(layer);
   // A 3D model export needs the extrusion it meshes (discussion #2825). The
   // polygons are checked on export, which scans every feature (a menu-time
@@ -341,7 +357,10 @@ export function LayerActionsMenuItems({
   // property to pick: see handleBindTemporalLayer.
   const temporalAdapter = getTemporalLayerAdapter(layer.id);
   const canBindTimeSlider =
-    layer.type === "geojson" || isTileVectorLayer(layer) || Boolean(temporalAdapter);
+    layer.type === "geojson" ||
+    layer.type === "streaming" ||
+    isTileVectorLayer(layer) ||
+    Boolean(temporalAdapter);
   const timeBinding = getLayerTimeBinding(layer);
   // Raster/COG layers backed by a downloadable file (a retained
   // local-bytes blob URL or a source URL) export to GeoTIFF.
@@ -381,6 +400,8 @@ export function LayerActionsMenuItems({
   // and watched for changes instead of the URL-based refresh above.
   const canWatchLocalFile = isTauri() && isLocalFileLayer(layer);
   const watchConfig = getLayerWatchConfig(layer);
+  const warehouseLifecycle = getWarehouseLayerLifecycleState(layer);
+  const isWarehouseRefreshing = Boolean(warehouseRefreshingIds?.has(layer.id));
   const moveIds = selectedMoveIds(layer.id);
   return (
     <>
@@ -667,6 +688,14 @@ export function LayerActionsMenuItems({
             <DropdownMenuItem
               onSelect={() => {
                 activateLayerPreservingSelection(layer.id);
+                setProcessingRerun({
+                  kind: "vector",
+                  toolId: "buffer",
+                  parameters: { layer: layer.id },
+                  engine: "client",
+                  autoRun: false,
+                  carryLayerAcrossTools: true,
+                });
                 setVectorToolOpen("buffer");
               }}
             >
@@ -1148,7 +1177,54 @@ export function LayerActionsMenuItems({
           </DropdownMenuSubContent>
         </DropdownMenuSub>
       )}
-      {canWatchLocalFile ? (
+      {warehouseLifecycle ? (
+        <>
+          <DropdownMenuSeparator />
+          <DropdownMenuLabel className="text-xs text-muted-foreground">
+            {t("layers.warehouse.menuHeading")}
+          </DropdownMenuLabel>
+          <DropdownMenuItem
+            disabled={isWarehouseRefreshing || !warehouseLifecycle.endpointValid}
+            onSelect={() => {
+              void onRefreshWarehouseLayer?.(layer);
+            }}
+          >
+            <RefreshCw
+              className={`me-2 h-3.5 w-3.5 ${isWarehouseRefreshing ? "animate-spin" : ""}`}
+            />
+            {t("layers.warehouse.refreshViewport")}
+          </DropdownMenuItem>
+          {warehouseLifecycle.autoRefreshPendingApproval && (
+            <DropdownMenuItem
+              disabled={!warehouseLifecycle.endpointValid}
+              onSelect={() => {
+                onApproveWarehouseAutoRefresh?.(layer);
+              }}
+            >
+              <ShieldCheck className="me-2 h-3.5 w-3.5 text-amber-500" />
+              {t("layers.warehouse.approveAutoRefresh")}
+            </DropdownMenuItem>
+          )}
+          <DropdownMenuItem
+            onSelect={() => {
+              onOpenWarehouseDialog?.(layer.id, "token");
+            }}
+          >
+            <KeyRound className="me-2 h-3.5 w-3.5" />
+            {warehouseLifecycle.hasSessionToken
+              ? t("layers.warehouse.manageBearerToken")
+              : t("layers.warehouse.setBearerToken")}
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            onSelect={() => {
+              onOpenWarehouseDialog?.(layer.id, "inspect");
+            }}
+          >
+            <Database className="me-2 h-3.5 w-3.5" />
+            {t("layers.warehouse.inspectQuery")}
+          </DropdownMenuItem>
+        </>
+      ) : canWatchLocalFile ? (
         <>
           <DropdownMenuItem
             disabled={isRefreshing}
@@ -1209,7 +1285,11 @@ export function LayerActionsMenuItems({
           {!canRefresh && (
             <>
               <DropdownMenuSeparator />
-              <DropdownMenuItem disabled>{t("layers.refreshWfsGeojsonOnly")}</DropdownMenuItem>
+              <DropdownMenuItem disabled>
+                {isGeocodedTextLayer(layer)
+                  ? t("layers.refreshNotForAddresses")
+                  : t("layers.refreshDynamicSourcesOnly")}
+              </DropdownMenuItem>
             </>
           )}
         </>

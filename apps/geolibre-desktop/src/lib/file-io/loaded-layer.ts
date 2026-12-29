@@ -1,8 +1,13 @@
 /** The layer records a vector-file load produces, and their type guards. */
 
-import type { LayerLevelFilter, LayerStyle } from "@geolibre/core";
+import type {
+  CrsTransformMetadataRecord,
+  GeoLibreLayer,
+  LayerLevelFilter,
+  LayerStyle,
+} from "@geolibre/core";
 import type { FeatureCollection } from "geojson";
-import { unregisterKmlSuperOverlay } from "../kml-super-overlay";
+import { kmlSuperOverlayArchiveId, unregisterKmlSuperOverlay } from "../kml-super-overlay";
 
 export interface LoadedVectorLayer {
   data: FeatureCollection;
@@ -32,11 +37,14 @@ export interface LoadedVectorLayer {
   /** A persistent expression filter set when the layer is added. */
   filterExpression?: unknown[];
   /**
-   * Which part of a multi-layer file this is (an IMDF feature type), saved as
-   * `metadata.sourceEntry` so a reopened project re-reads the right layer even
-   * when its display name was translated or renamed.
+   * Which part of a multi-layer file this is (an IMDF feature type, a GPX
+   * feature kind, a KML Folder or placemark), saved as `metadata.sourceEntry`
+   * so a reopened project re-reads the right layer even when its display name
+   * was translated or renamed, or another layer has the same one.
    */
   sourceEntry?: string;
+  /** CRS transformation details recorded at import time (issue #4169). */
+  crsTransform?: CrsTransformMetadataRecord;
 }
 
 /**
@@ -132,16 +140,58 @@ export function isLoadedKmlSuperOverlay(layer: LoadedLayer): layer is LoadedKmlS
   return "kind" in layer && layer.kind === "kml-super-overlay";
 }
 
-/** Free protocol archives accumulated by a batch that ultimately rejects. */
-export function unregisterLoadedKmlSuperOverlays(layers: readonly LoadedLayer[]): void {
+/**
+ * Free protocol archives accumulated by a batch that ultimately rejects or is
+ * discarded on project switch, skipping any archive still referenced by a live
+ * layer in `liveLayers`.
+ */
+export function unregisterLoadedKmlSuperOverlays(
+  layers: readonly LoadedLayer[],
+  liveLayers: readonly Pick<GeoLibreLayer, "source">[] = [],
+): void {
+  const liveArchiveIds = new Set<string>();
+  for (const liveLayer of liveLayers) {
+    const tiles = liveLayer.source?.tiles;
+    if (!Array.isArray(tiles)) continue;
+    for (const tile of tiles) {
+      const id = typeof tile === "string" ? kmlSuperOverlayArchiveId(tile) : null;
+      if (id !== null) liveArchiveIds.add(id);
+    }
+  }
   for (const layer of layers) {
-    if (isLoadedKmlSuperOverlay(layer)) unregisterKmlSuperOverlay(layer.url);
+    if (!isLoadedKmlSuperOverlay(layer)) continue;
+    const id = kmlSuperOverlayArchiveId(layer.url);
+    if (id !== null && liveArchiveIds.has(id)) continue;
+    unregisterKmlSuperOverlay(layer.url);
   }
 }
 
 /** Narrow a {@link LoadedLayer} to its 3D-model variant. */
 export function isLoadedModel(layer: LoadedLayer): layer is LoadedModel {
   return "kind" in layer && layer.kind === "model";
+}
+
+/**
+ * Find the entry of a re-read multi-layer file that a layer was imported from:
+ * by its saved `metadata.sourceEntry`, or by display name for a layer saved
+ * without one. A saved key that matches nothing means the file has changed: the
+ * name then only counts when a single entry has it.
+ *
+ * @param loaded - The file's vector layers, as just read.
+ * @param layer - The layer to find.
+ * @returns The matching entry, or undefined when there is none or no telling which.
+ */
+export function findLoadedEntry(
+  loaded: LoadedVectorLayer[],
+  layer: Pick<GeoLibreLayer, "name" | "metadata">,
+): LoadedVectorLayer | undefined {
+  const entryKey = layer.metadata?.sourceEntry;
+  const named = loaded.filter((entry) => entry.name === layer.name);
+  if (typeof entryKey !== "string") return named[0];
+  return (
+    loaded.find((entry) => entry.sourceEntry === entryKey) ??
+    (named.length === 1 ? named[0] : undefined)
+  );
 }
 
 /** Narrow a {@link LoadedLayer} to its vector variant. */

@@ -262,6 +262,12 @@ export interface PopupFieldFormat {
   linkLabel?: string;
 }
 
+/**
+ * Which end of a ranked popup field comes first: `"highest"` makes the largest
+ * value 1st, `"lowest"` the smallest.
+ */
+export type PopupRankOrder = "highest" | "lowest";
+
 /** One field's entry in a layer's popup configuration. */
 export interface PopupFieldConfig {
   /** Feature property key. */
@@ -273,6 +279,12 @@ export interface PopupFieldConfig {
   format?: PopupFieldFormat;
   /** Include this field in the hover tooltip's short subset. */
   hover?: boolean;
+  /**
+   * Show where the value stands among the layer's features under it in the
+   * click popup ("12th highest of 67"). Read for a `"number"` field of a layer
+   * whose features GeoLibre holds; absent means no rank.
+   */
+  rank?: PopupRankOrder;
 }
 
 /**
@@ -857,6 +869,18 @@ export const SQL_QUERY_SOURCE_KIND = "sql-query";
  * readout, and the spectral profile) share one value.
  */
 export const NETCDF_IMAGE_SOURCE_KIND = "netcdf-image";
+
+/**
+ * Metadata key, set to `true` on an `image` layer whose rows are evenly spaced in
+ * Web Mercator y rather than in latitude, as MapLibre stretches an image source.
+ * NetCDF/HDF grids are baked that way so their values land at the right
+ * latitude. The 3-D globe reads it to place the image with a Web Mercator
+ * tiling scheme instead of a geographic one. Images without it, including
+ * NetCDF layers saved before the flag existed, are taken as evenly spaced in
+ * latitude. A grid added to a map in another CRS is baked with rows evenly spaced
+ * in latitude and records `false`, so changing its colormap keeps them.
+ */
+export const MERCATOR_ROWS_METADATA_KEY = "mercatorRows";
 
 /**
  * Metadata `sourceKind` marking an ArcGIS ImageServer drawn as a `raster` layer.

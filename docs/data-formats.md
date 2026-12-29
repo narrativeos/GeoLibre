@@ -26,6 +26,7 @@ workflow and [Projects](user-guide/projects.md) for saving and reopening data.
 | LandXML | `.xml`, `.landxml`, LandXML URL | LandXML Layer | Imports TIN surfaces, horizontal alignments, vertical profile metadata, and survey points; projected data requires a source CRS. |
 | Delimited text | CSV, TSV, and custom-delimited text | Delimited Text Layer | Map coordinate columns, specify their CRS, or geocode address columns. CSV without coordinates can also be loaded as a table. |
 | Excel | Excel workbooks | Delimited Text Layer | Select a worksheet and coordinate columns to create point features. |
+| Google Sheets | Link to a sheet shared with "Anyone with the link", or published to the web | Delimited Text Layer | Reads the tab the link points to; a refresh brings in later edits. See [Google Sheets](user-guide/adding-data.md#google-sheets). |
 | AutoCAD | `.dxf`, `.dwg` | CAD (DXF/DWG) Layer | Select drawing layers and the source CRS. Coordinate Z values are kept and rendered in 3D unless you turn that off. |
 | Esri File Geodatabase | `.gdb` folder | File Geodatabase (GDB) | Desktop folder access; select a feature class. |
 | OpenStreetMap PBF | `.osm.pbf` | OSM PBF Layer | Reads an extract in the browser and adds the selected features. |
@@ -45,7 +46,7 @@ see [vector import details](user-guide/adding-data.md#files).
 | PMTiles | `.pmtiles`, remote URL | PMTiles Layer | Vector and raster tile archives. Multiple vector source layers can be added separately. |
 | MBTiles | `.mbtiles` | MBTiles Layer | Local raster or vector tile archives; requires desktop filesystem access. |
 | Zarr | Remote store or local folder | Zarr Layer | Multidimensional arrays with variable and dimension selection; also supports Icechunk repositories. |
-| NetCDF-4 / HDF5 | Local scientific data files | NetCDF / HDF | Select variables and their spatial, time, and vertical dimensions. |
+| NetCDF / HDF5 | Local files or a remote URL; NetCDF-4, HDF5, or classic NetCDF-3 | NetCDF / HDF | Select variables and their spatial, time, and vertical dimensions. From a URL, NetCDF-4 and HDF5 files are read in place with range requests, and a classic NetCDF-3 file is downloaded whole, up to 256 MB. |
 | Cloud-Optimized NetCDF / HDF | Kerchunk references | NetCDF / HDF | Reads referenced chunks from remote data. |
 
 ## Web services and catalogs
@@ -83,7 +84,7 @@ are described in [Web Services](user-guide/web-services.md) and
 | LiDAR point clouds | LiDAR Layer | LAS/LAZ and cloud-optimized point-cloud data. The layer menu exports a cloud to LAS, LAZ or COPC, and Whitebox LiDAR tool outputs load as new point cloud layers. LAS, LAZ and COPC files can also be dropped on the map. |
 | Gaussian splats | Gaussian Splatting | Point-based scene rendering. |
 | OGC 3D Tiles | 3D Tiles Layer | Streamed 3D tilesets; authenticated tilesets can use request headers. |
-| ArcGIS I3S | 3D Tiles Layer (SceneServer URL) | Integrated Mesh and 3D Object scene layers, and Building Scene Layers (BIM): draw the Overview or the full model, and choose its disciplines and categories in the Style panel. Scene layers must be in WGS84 to draw on the 2D map. |
+| ArcGIS I3S | 3D Tiles Layer (SceneServer URL) | Integrated Mesh and 3D Object scene layers, and Building Scene Layers (BIM): draw the Overview or the full model, and choose its disciplines and categories in the Style panel. Scene layers must be in WGS84 to draw on the 2D map. A `?token=` in the URL goes with every request the layer makes and is saved with the layer's URL: saving the project locally asks whether to keep it, and sharing or exporting a project strips it (see [Credential redaction](project-format.md#credential-redaction)). |
 | Cesium ion assets | Cesium Ion Asset | 3D Tiles tilesets or imagery hosted on Cesium ion; requires the Cesium renderer. |
 | CZML | CZML Dynamic 3D Scene | Time-dependent scene descriptions; requires the Cesium renderer. |
 | glTF / GLB | 3D Model (glTF) | Place a local or remote model at coordinates with scale, rotation, and altitude. |

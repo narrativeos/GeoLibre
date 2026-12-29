@@ -493,6 +493,26 @@ def test_add_wfs_inlines_geojson(monkeypatch, m):
     assert layer["source"]["outputFormat"] == "application/json"
 
 
+def test_add_wfs_infers_endpoint_version(monkeypatch, m):
+    fake_fc = {
+        "type": "FeatureCollection",
+        "features": [{"type": "Feature", "properties": {}, "geometry": None}],
+    }
+    captured = {}
+
+    def fake_load(url):
+        captured["url"] = url
+        return fake_fc
+
+    monkeypatch.setattr(gmod._project, "load_featurecollection", fake_load)
+    m.add_wfs("https://e/wfs?SERVICE=WFS&VERSION=1.1.0", "topp:states", max_features=25)
+    layer = _last_layer(m)
+    assert layer["source"]["version"] == "1.1.0"
+    assert "version=1.1.0" in captured["url"]
+    assert "typeName=topp%3Astates" in captured["url"]
+    assert "maxFeatures=25" in captured["url"]
+
+
 def test_add_vector_local_file_inlined(monkeypatch, m):
     fake_fc = {"type": "FeatureCollection", "features": []}
     captured = {}
@@ -1027,6 +1047,27 @@ def test_add_xy_data_rejects_missing_or_invalid_coordinates(m):
         m.add_xy_data([{"longitude": 1, "latitude": float("inf")}])
 
 
+def test_add_csv_keeps_columns_named_like_coordinate_aliases(m):
+    # Only the chosen x/y columns are coordinates; x/y/lon/lat here are data.
+    m.add_csv("longitude,latitude,x,y,lon,lat,site\n-100,40,500000,4400000,E,N,A\n")
+    feature = _last_layer(m)["geojson"]["features"][0]
+    assert feature["geometry"]["coordinates"] == [-100.0, 40.0]
+    assert feature["properties"] == {
+        "x": "500000",
+        "y": "4400000",
+        "lon": "E",
+        "lat": "N",
+        "site": "A",
+    }
+
+
+def test_add_xy_data_strips_only_the_chosen_coordinate_columns(m):
+    m.add_xy_data([{"x": -100, "y": 40, "lng": 7, "lat": 99, "name": "B"}], x="x", y="y")
+    feature = _last_layer(m)["geojson"]["features"][0]
+    assert feature["geometry"]["coordinates"] == [-100.0, 40.0]
+    assert feature["properties"] == {"lng": 7, "lat": 99, "name": "B"}
+
+
 def test_add_csv_keeps_extra_fields_under_a_string_key(m):
     m.add_csv("longitude,latitude\n-100,40,spill\n")
     properties = _last_layer(m)["geojson"]["features"][0]["properties"]
@@ -1489,6 +1530,16 @@ def test_add_markers_popup_and_tooltip_land_on_the_layer(m):
 def test_add_geojson_also_accepts_a_popup(m):
     m.add_geojson({"type": "FeatureCollection", "features": []}, popup="name")
     assert _last_layer(m)["popup"] == {"fields": [{"field": "name"}]}
+
+
+def test_add_geojson_carries_a_ranked_popup_field(m):
+    m.add_geojson(
+        {"type": "FeatureCollection", "features": []},
+        popup=["name", {"field": "pop", "kind": "number", "rank": "highest"}],
+    )
+    assert _last_layer(m)["popup"] == {
+        "fields": [{"field": "name"}, {"field": "pop", "kind": "number", "rank": "highest"}]
+    }
 
 
 def test_add_markers_accepts_the_popup_size_shorthands(m):

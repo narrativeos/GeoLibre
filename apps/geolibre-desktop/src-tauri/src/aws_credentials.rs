@@ -1,8 +1,13 @@
 //! AWS credential resolution for reading private S3 data.
 //!
-//! The webview signs S3 requests itself (SigV4 presigning in
-//! `@geolibre/core`), so all this module does is turn a credential *source*
-//! into a set of keys, the way the AWS CLI would:
+//! Rust-resolved ambient credentials (`profile`, `environment`, `instance`, and
+//! STS `AssumeRole`) stay strictly inside Rust and never cross IPC into the
+//! webview: desktop object streaming uses the `geolibre-s3://` custom protocol
+//! and XML operations (`ListBuckets`, `ListObjectsV2`, bucket-region probing,
+//! connection tests) execute through native commands that return only data or
+//! non-secret hints. Explicit user-entered `keys` connections from Settings are
+//! passed from the frontend to Rust for signing. This module turns a
+//! credential *source* into a set of keys, the way the AWS CLI would:
 //!
 //! - `profile`: a named profile from the shared config files
 //!   (`~/.aws/credentials`, `~/.aws/config`, or the files named by
@@ -28,10 +33,11 @@ use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_PROFILE_NAME_BYTES: usize = 128;
 const HTTP_TIMEOUT_SECS: u64 = 20;
+const MAX_AWS_HTTP_BODY_BYTES: u64 = 1024 * 1024;
 /// Tokens this close to expiry are refreshed rather than used.
 const TOKEN_EXPIRY_SKEW_MS: i64 = 60_000;
 const MAX_PENDING_LOGINS: usize = 4;
@@ -39,20 +45,33 @@ const MAX_PENDING_LOGINS: usize = 4;
 const MAX_ROLE_CHAIN: usize = 5;
 const DEFAULT_STS_REGION: &str = "us-east-1";
 
-/// Resolved credentials returned to the webview or kept inside Rust.
-#[derive(Clone, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+/// Resolved credentials kept strictly inside Rust (never serialized back over IPC).
+#[derive(Clone, PartialEq)]
 pub struct AwsResolvedCredentials {
     pub(crate) access_key_id: String,
     pub(crate) secret_access_key: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) session_token: Option<String>,
     /// Epoch milliseconds, for temporary credentials.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) expiration: Option<i64>,
     /// The profile's (or environment's) default region.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) region: Option<String>,
+}
+
+/// Non-secret summary returned by `aws_test_credentials`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AwsCredentialsTestResult {
+    /// Trailing characters (up to 4) of the resolved access key ID.
+    pub access_key_hint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+}
+
+fn access_key_hint(access_key_id: &str) -> String {
+    let trimmed = access_key_id.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let start = chars.len().saturating_sub(4);
+    chars[start..].iter().collect()
 }
 
 impl std::fmt::Debug for AwsResolvedCredentials {
@@ -303,7 +322,14 @@ impl JsonBody for reqwest::blocking::RequestBuilder {
 fn read_json<T: serde::de::DeserializeOwned>(
     response: reqwest::blocking::Response,
 ) -> Result<T, String> {
-    let bytes = response.bytes().map_err(|error| error.to_string())?;
+    let content_length = response.content_length();
+    let deadline = Instant::now() + Duration::from_secs(HTTP_TIMEOUT_SECS);
+    let bytes = crate::http_body::read_limited_body_with_deadline(
+        response,
+        content_length,
+        MAX_AWS_HTTP_BODY_BYTES,
+        deadline,
+    )?;
     serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
@@ -1214,22 +1240,26 @@ pub(crate) fn resolve_credentials_blocking(
     .map(|assumed| AwsResolvedCredentials::from(assumed).with_region(base.region))
 }
 
-/// Resolves credentials from `source` (`profile`, `environment`, `instance`,
-/// or `keys` with `keys`), then assumes `role` on top when one is given. An
-/// empty profile name means `AWS_PROFILE`, else `default`.
+/// Verifies that credentials resolve for `source` (and optional `role`) inside
+/// Rust and returns only non-secret summary metadata (`accessKeyHint` and
+/// `region`), never exposing raw secret keys or session tokens over IPC.
 #[tauri::command]
-pub async fn aws_resolve_credentials(
+pub async fn aws_test_credentials(
     source: String,
     profile: Option<String>,
     keys: Option<AwsKeysInput>,
     role: Option<AwsRoleInput>,
     region: Option<String>,
-) -> Result<AwsResolvedCredentials, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+) -> Result<AwsCredentialsTestResult, String> {
+    let resolved = tauri::async_runtime::spawn_blocking(move || {
         resolve_credentials_blocking(&source, profile, keys, role, region)
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())??;
+    Ok(AwsCredentialsTestResult {
+        access_key_hint: access_key_hint(&resolved.access_key_id),
+        region: resolved.region,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1410,12 +1440,18 @@ pub async fn aws_sso_login_poll(
             let token: OidcTokenResponse = read_json(response)?;
             return Ok(Some(token));
         }
-        let error = response
-            .bytes()
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<OidcError>(&bytes).ok())
-            .and_then(|body| body.error)
-            .unwrap_or_default();
+        let content_length = response.content_length();
+        let deadline = Instant::now() + Duration::from_secs(HTTP_TIMEOUT_SECS);
+        let error = crate::http_body::read_limited_body_with_deadline(
+            response,
+            content_length,
+            MAX_AWS_HTTP_BODY_BYTES,
+            deadline,
+        )
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<OidcError>(&bytes).ok())
+        .and_then(|body| body.error)
+        .unwrap_or_default();
         match error.as_str() {
             "authorization_pending" => Ok(None),
             "slow_down" => Err("slow_down".to_string()),
@@ -1467,7 +1503,10 @@ pub async fn aws_sso_login_poll(
             .map(format_timestamp),
         refresh_token: token.refresh_token,
     };
-    write_sso_cache(&login.cache_path, &cache)?;
+    let cache_path = login.cache_path;
+    tauri::async_runtime::spawn_blocking(move || write_sso_cache(&cache_path, &cache))
+        .await
+        .map_err(|error| error.to_string())??;
     Ok("complete".to_string())
 }
 
@@ -1758,5 +1797,43 @@ aws_session_token=token-scratch
         ]);
         let err = run_process_with_limits(chatty_cmd, Duration::from_secs(5), 64).unwrap_err();
         assert!(err.contains("output exceeded"), "{err}");
+    }
+
+    #[test]
+    fn read_json_rejects_oversized_http_response_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let padding = "a".repeat((MAX_AWS_HTTP_BODY_BYTES as usize) + 64);
+        let oversized_body = format!(r#"{{"padding":"{padding}"}}"#);
+        let small_body = r#"{"ok":true}"#.to_string();
+
+        let server = std::thread::spawn(move || {
+            for body in [oversized_body, small_body] {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(headers.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                }
+            }
+        });
+
+        let client = http_client().unwrap();
+        let oversized_resp = client.get(format!("http://{addr}/big")).send().unwrap();
+        let err = read_json::<serde_json::Value>(oversized_resp)
+            .expect_err("oversized JSON response must be rejected");
+        assert!(err.contains("download limit"), "{err}");
+
+        let ok_resp = client.get(format!("http://{addr}/ok")).send().unwrap();
+        let val: serde_json::Value = read_json(ok_resp).unwrap();
+        assert_eq!(val["ok"], serde_json::json!(true));
+        server.join().unwrap();
     }
 }

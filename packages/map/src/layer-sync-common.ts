@@ -4,8 +4,11 @@ import { updateGeoJsonSourceData } from "./geojson-source-data";
 import {
   compileLayerFilters,
   DEFAULT_LAYER_STYLE,
+  nextSourceReloadRevision,
+  normalizeSourceReloadRevision,
   ruleBasedVisibilityFilter,
   styleValue,
+  useAppStore,
   type GeoLibreLayer,
   type LayerStyle,
 } from "@geolibre/core";
@@ -504,6 +507,32 @@ export function geojsonSourceClusterState(
   return state;
 }
 
+const registeredSymbolStackIds = new WeakMap<maplibregl.Map, Map<string, Set<string>>>();
+
+export function getRegisteredSymbolStackIds(
+  map: maplibregl.Map,
+  layerId: string,
+): ReadonlySet<string> | undefined {
+  return registeredSymbolStackIds.get(map)?.get(layerId);
+}
+
+export function setRegisteredSymbolStackIds(
+  map: maplibregl.Map,
+  layerId: string,
+  ids: ReadonlySet<string>,
+): void {
+  let byLayer = registeredSymbolStackIds.get(map);
+  if (ids.size === 0) {
+    byLayer?.delete(layerId);
+    return;
+  }
+  if (!byLayer) {
+    byLayer = new Map();
+    registeredSymbolStackIds.set(map, byLayer);
+  }
+  byLayer.set(layerId, new Set(ids));
+}
+
 /** Remove every style layer a GeoJSON layer can own (all renderer variants). */
 export function removeGeoJsonRenderLayers(map: maplibregl.Map, layerId: string): void {
   for (const id of [
@@ -520,6 +549,13 @@ export function removeGeoJsonRenderLayers(map: maplibregl.Map, layerId: string):
     labelLayerId(layerId),
   ]) {
     removeIfExists(map, id);
+  }
+  const trackedStackIds = getRegisteredSymbolStackIds(map, layerId);
+  if (trackedStackIds) {
+    for (const id of trackedStackIds) {
+      removeIfExists(map, id);
+    }
+    setRegisteredSymbolStackIds(map, layerId, new Set());
   }
 }
 
@@ -570,4 +606,59 @@ export function getExternalSourceIds(layer?: GeoLibreLayer): string[] {
   }
 
   return typeof layer?.metadata.sourceId === "string" ? [layer.metadata.sourceId] : [];
+}
+
+// Tracks per-map `metadata.sourceReloadRevision` counters already applied to
+// an existing MapLibre tile source so a store-driven reload request (such as
+// after desktop local-archive folder re-authorization) re-requests tiles once
+// through `MapController.syncLayers` instead of mutating MapLibre from UI hooks.
+// Scoped to `projectGeneration` so opening a new project that reuses the same
+// basemap and layer ID resets the ledger even when the underlying source survives.
+interface SourceReloadLedger {
+  generation: number;
+  revisions: Map<string, number>;
+}
+
+const appliedSourceReloadRevision = new WeakMap<maplibregl.Map, SourceReloadLedger>();
+
+function getProjectReloadRevisions(map: maplibregl.Map): Map<string, number> {
+  const generation = useAppStore.getState().projectGeneration;
+  let ledger = appliedSourceReloadRevision.get(map);
+  if (!ledger) {
+    ledger = { generation, revisions: new Map() };
+    appliedSourceReloadRevision.set(map, ledger);
+  } else if (ledger.generation !== generation) {
+    ledger.generation = generation;
+    ledger.revisions.clear();
+  }
+  return ledger.revisions;
+}
+
+export { nextSourceReloadRevision, normalizeSourceReloadRevision };
+
+/**
+ * Initialize or reset the applied reload revision for a newly mounted source
+ * lifetime so a later project reusing the same `layer.id` accepts a fresh
+ * `sourceReloadRevision: 1` while an initial mount with a pre-existing revision
+ * does not trigger an immediate redundant reload.
+ */
+export function resetSourceReloadRevision(map: maplibregl.Map, layer: GeoLibreLayer): void {
+  const rev = normalizeSourceReloadRevision(layer.metadata.sourceReloadRevision);
+  getProjectReloadRevisions(map).set(layer.id, rev);
+}
+
+/** Drop the tracked reload revision when a layer/source is removed from `map`. */
+export function forgetSourceReloadRevision(map: maplibregl.Map, layerId: string): void {
+  appliedSourceReloadRevision.get(map)?.revisions.delete(layerId);
+}
+
+export function consumeSourceReloadRevision(map: maplibregl.Map, layer: GeoLibreLayer): boolean {
+  const rev = normalizeSourceReloadRevision(layer.metadata.sourceReloadRevision);
+  if (rev <= 0) return false;
+  const perMap = getProjectReloadRevisions(map);
+  const prev = perMap.get(layer.id) ?? 0;
+  if (rev === prev) return false;
+  if (rev < prev && !(prev === Number.MAX_SAFE_INTEGER && rev === 1)) return false;
+  perMap.set(layer.id, rev);
+  return true;
 }

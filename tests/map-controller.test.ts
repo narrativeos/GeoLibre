@@ -6,10 +6,12 @@ import {
   DEFAULT_LAYER_STYLE,
   DEFAULT_PROJECT_PREFERENCES,
   BLANK_BASEMAP,
+  compileSymbolStack,
   setActiveEllipsoidId,
   type GeoLibreLayer,
   type LayerStyle,
 } from "@geolibre/core";
+import { loadGeometryBuffer } from "../packages/map/src/derived-geometry";
 import {
   createMapController,
   defaultBlankBackgroundColor,
@@ -129,6 +131,7 @@ function makeFakeMap(initialBasemapLayers: string[] = ["basemap-bg"]): {
     },
     getLayer: (id: string) => (layers.has(id) ? { id, ...layers.get(id) } : undefined),
     hasImage: (id: string) => images.has(id),
+    listImages: () => [...images],
     addImage: (id: string) => images.add(id),
     removeImage: (id: string) => images.delete(id),
     addLayer: (spec: Record<string, unknown>, beforeId?: string) => {
@@ -201,6 +204,7 @@ function makeFakeMap(initialBasemapLayers: string[] = ["basemap-bg"]): {
       getNorth: () => 50,
     }),
     getZoom: () => zoom,
+    triggerRepaint: () => {},
     getBearing: () => 0,
     getPitch: () => 0,
     getProjection: () => ({ type: "mercator" }),
@@ -222,6 +226,8 @@ function makeFakeMap(initialBasemapLayers: string[] = ["basemap-bg"]): {
     setTransformConstrain: record("setTransformConstrain"),
     setProjection: record("setProjection"),
     isMoving: () => moving,
+    loaded: () => true,
+    areTilesLoaded: () => true,
     flyTo: record("flyTo"),
     fitBounds: record("fitBounds"),
     cameraForBounds: (...args: unknown[]) => {
@@ -1179,6 +1185,64 @@ describe("MapController basemap controls", () => {
     }
   });
 
+  it("keeps shapes derived from a layer independent from basemap visibility and opacity", async () => {
+    const { map, fake } = makeFakeMap();
+    const controller = controllerWith(map);
+    const styles: Partial<LayerStyle>[] = [
+      { geometryGenerator: "arrow", geometryGeneratorArrowProperty: "change" },
+      { geometryGenerator: "buffer" },
+      { geometryGenerator: "centroid" },
+      { invertedFillEnabled: true },
+    ];
+    const ring = [
+      [0, 0],
+      [1, 0],
+      [1, 1],
+      [0, 0],
+    ];
+    const geojson: GeoLibreLayer["geojson"] = {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: { change: 5 },
+          geometry: { type: "Polygon", coordinates: [ring] },
+        },
+      ],
+    };
+    controller.syncLayers(
+      styles.map((style, index) => pointLayer(`l${index}`, { geojson }, style)),
+    );
+    // Buffers are drawn once their code is loaded, with no change to the layers.
+    assert.ok(!fake.layers.has("layer-l1-generator-fill"));
+    assert.ok(controller.getRenderStatus().pending.includes("Buffer geometry"));
+    await loadGeometryBuffer();
+    await new Promise(setImmediate);
+    assert.ok(!controller.getRenderStatus().pending.includes("Buffer geometry"));
+    const derived = [...fake.layers.keys()].filter((id) => /-generator-|-inverted-/.test(id));
+    assert.deepEqual(derived.sort(), [
+      "layer-l0-generator-arrow",
+      "layer-l1-generator-fill",
+      "layer-l1-generator-line",
+      "layer-l2-generator-circle",
+      "layer-l3-inverted-fill",
+    ]);
+    fake.calls.length = 0;
+
+    controller.setBasemapVisible(false);
+    controller.setBasemapOpacity(0.25);
+
+    assert.deepEqual(controller.getBasemapStyleLayerIds(), ["basemap-bg"]);
+    assert.deepEqual(
+      fake.calls.filter(
+        ({ method, args }) =>
+          derived.includes(args[0] as string) &&
+          (method === "setLayoutProperty" || method === "setPaintProperty"),
+      ),
+      [],
+    );
+  });
+
   it("keeps KML marker symbols independent from basemap visibility and opacity", () => {
     for (const type of ["geojson", "vector-tiles"] as const) {
       const { map, fake } = makeFakeMap();
@@ -1392,6 +1456,122 @@ describe("MapController basemap controls", () => {
     fake.setZoom(23);
     fake.emit("zoom");
     assert.equal(visibilityOf(fake, "building-3d"), "none");
+  });
+
+  // #781: with terrain on, MapLibre does not drape symbol, circle or heatmap
+  // layers, so at high zoom the basemap's labels render through an opaque
+  // raster above them. They must be hidden like the extrusions.
+  it("hides basemap labels, circles and heatmaps under an opaque raster basemap", () => {
+    const { map, fake } = makeFakeMap(["basemap-bg"]);
+    addStyleLayer(fake, "road-label", "symbol");
+    addStyleLayer(fake, "poi-dot", "circle");
+    addStyleLayer(fake, "poi-heat", "heatmap");
+    addStyleLayer(fake, "water", "fill");
+    const controller = controllerWith(map);
+    const raster = basemapRaster("usgs-topo");
+
+    controller.syncLayers([raster]);
+    for (const id of ["road-label", "poi-dot", "poi-heat"]) {
+      assert.equal(visibilityOf(fake, id), "none", `${id} hidden`);
+    }
+    // Draped types stay visible: the raster above covers them on terrain too.
+    assert.equal(visibilityOf(fake, "water"), "visible");
+    assert.equal(visibilityOf(fake, "basemap-bg"), "visible");
+
+    controller.syncLayers([{ ...raster, opacity: 0.5 }]);
+    for (const id of ["road-label", "poi-dot", "poi-heat"]) {
+      assert.equal(visibilityOf(fake, id), "visible", `${id} restored`);
+    }
+  });
+
+  it("keeps basemap labels above the raster basemap visible", () => {
+    const { map, fake } = makeFakeMap(["basemap-bg"]);
+    addStyleLayer(fake, "road-label", "symbol");
+    const controller = controllerWith(map);
+    const raster = basemapRaster("usgs-topo");
+    raster.beforeId = "road-label";
+
+    controller.syncLayers([raster]);
+
+    assert.ok(fake.order.indexOf("usgs-topo") < fake.order.indexOf("road-label"));
+    assert.equal(visibilityOf(fake, "road-label"), "visible");
+  });
+
+  const waybackRaster = (id: string): GeoLibreLayer =>
+    rasterLayer(id, {
+      metadata: {
+        sourceKind: "esri-wayback-persistent",
+        externalNativeLayer: true,
+        nativeLayerIds: [id],
+        sourceIds: [`${id}-source`],
+        waybackItemUrl:
+          "https://wayback.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/WMTS/1.0.0/default028mm/MapServer/tile/10/{level}/{row}/{col}",
+      },
+    });
+
+  const occludableBasemap = (): { fake: FakeMap; controller: MapController } => {
+    const { map, fake } = makeFakeMap(["basemap-bg"]);
+    addStyleLayer(fake, "building-3d", "fill-extrusion");
+    addStyleLayer(fake, "road-label", "symbol");
+    return { fake, controller: controllerWith(map) };
+  };
+
+  const assertBasemapShown = (fake: FakeMap, message: string) => {
+    assert.equal(visibilityOf(fake, "building-3d"), "visible", `${message}: building-3d`);
+    assert.equal(visibilityOf(fake, "road-label"), "visible", `${message}: road-label`);
+  };
+
+  it("keeps the basemap visible under a translucent, hidden or lower Wayback raster", () => {
+    {
+      const { fake, controller } = occludableBasemap();
+      controller.syncLayers([{ ...waybackRaster("wayback-2014"), opacity: 0.5 }]);
+      assertBasemapShown(fake, "translucent");
+    }
+    {
+      const { fake, controller } = occludableBasemap();
+      controller.syncLayers([{ ...waybackRaster("wayback-2014"), visible: false }]);
+      assertBasemapShown(fake, "hidden");
+    }
+    {
+      const { fake, controller } = occludableBasemap();
+      controller.syncLayers([{ ...waybackRaster("wayback-2014"), beforeId: "building-3d" }]);
+      assert.ok(fake.order.indexOf("wayback-2014") < fake.order.indexOf("building-3d"));
+      assertBasemapShown(fake, "below");
+    }
+  });
+
+  it("updates Wayback occlusion when story playback fades the raster", () => {
+    const { fake, controller } = occludableBasemap();
+    controller.syncLayers([waybackRaster("wayback-2014")]);
+    assert.equal(visibilityOf(fake, "road-label"), "none");
+
+    controller.setStoryLayerOpacity("wayback-2014", 0.5, 0);
+    assertBasemapShown(fake, "faded");
+
+    controller.setStoryLayerOpacity("wayback-2014", 1, 0);
+    assert.equal(visibilityOf(fake, "road-label"), "none");
+  });
+
+  it("keeps the basemap visible under an opaque raster with a blend mode", () => {
+    for (const raster of [waybackRaster("wayback-2014"), basemapRaster("usgs-topo")]) {
+      const { fake, controller } = occludableBasemap();
+      controller.syncLayers([{ ...raster, style: { ...raster.style, blendMode: "multiply" } }]);
+      assertBasemapShown(fake, `${raster.id} multiply`);
+    }
+  });
+
+  it("counts an opaque Esri Wayback raster as covering the basemap", () => {
+    const { fake, controller } = occludableBasemap();
+    const wayback = waybackRaster("wayback-2014");
+
+    controller.syncLayers([wayback]);
+    assert.equal(fake.order.at(-1), "wayback-2014");
+    assert.equal(visibilityOf(fake, "building-3d"), "none");
+    assert.equal(visibilityOf(fake, "road-label"), "none");
+
+    controller.syncLayers([{ ...wayback, visible: false }]);
+    assert.equal(visibilityOf(fake, "building-3d"), "visible");
+    assert.equal(visibilityOf(fake, "road-label"), "visible");
   });
 
   // The catalog's transparent overlays (labels, traffic, railways, trails)
@@ -1876,6 +2056,24 @@ describe("MapController camera and query helpers", () => {
     assert.equal(hits[0].layerId, "a");
     assert.equal(hits[0].featureId, "f1");
     assert.deepEqual(hits[0].properties, { name: "Site" });
+  });
+
+  it("identifies the nearest of the points that do not show, not the one on top", () => {
+    const { map, fake } = makeFakeMap();
+    const controller = controllerWith(map);
+    controller.syncLayers([pointLayer("a")]);
+    const paint = { "circle-opacity": 0, "circle-stroke-width": 0 };
+    fake.queueRenderedFeatures(
+      [3, 1].map((lng) => ({
+        id: `at ${lng}`,
+        layer: { id: circleId("a"), paint },
+        properties: {},
+        geometry: { type: "Point", coordinates: [lng, 0] },
+      })),
+    );
+    const found = (lng: number) => controller.identifyFeatures([lng, 0]).map((f) => f.featureId);
+    assert.deepEqual(found(0), ["at 1"]);
+    assert.deepEqual(found(4), ["at 3"]);
   });
 
   it("restricts identify to the requested layer and skips others", () => {
@@ -2368,6 +2566,151 @@ describe("MapController base-layer label", () => {
   });
 });
 
+describe("MapController style layer names", () => {
+  /** What the swipe panel calls each style layer a sync draws for `layers`. */
+  function drawnNames(...layers: GeoLibreLayer[]): Record<string, string | undefined> {
+    const { map, fake } = makeFakeMap([]);
+    const names: Record<string, string | undefined> = {};
+    withStubbedLabelWindow((win) => {
+      controllerWith(map).syncLayers(layers);
+      for (const id of fake.order) names[id] = win.__GEOLIBRE_LAYER_LABELS__?.[id];
+    });
+    return names;
+  }
+  const square: GeoLibreLayer["geojson"] = {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        properties: {},
+        geometry: {
+          type: "Polygon",
+          coordinates: [
+            [
+              [0, 0],
+              [2, 0],
+              [2, 2],
+              [0, 0],
+            ],
+          ],
+        },
+      },
+    ],
+  };
+
+  it("names the layers a style option adds beside a layer's own", async () => {
+    await loadGeometryBuffer();
+    assert.deepEqual(
+      drawnNames(
+        pointLayer("stations", { name: "Stations" }, { geometryGenerator: "buffer" }),
+        pointLayer(
+          "zones",
+          { name: "Zones", geojson: square },
+          { geometryGenerator: "centroid", invertedFillEnabled: true, lineDecoration: "arrow" },
+        ),
+        pointLayer(
+          "wind",
+          {
+            name: "Wind",
+            geojson: {
+              type: "FeatureCollection",
+              features: [
+                {
+                  type: "Feature",
+                  properties: { speed: 5 },
+                  geometry: { type: "Point", coordinates: [0, 0] },
+                },
+              ],
+            },
+          },
+          { geometryGenerator: "arrow", geometryGeneratorArrowProperty: "speed" },
+        ),
+      ),
+      {
+        "layer-stations-circle": "Stations Points",
+        "layer-stations-generator-fill": "Stations Derived polygons",
+        "layer-stations-generator-line": "Stations Derived lines",
+        "layer-zones-inverted-fill": "Zones Inverted fill",
+        "layer-zones-line": "Zones Lines",
+        "layer-zones-line-decoration": "Zones Line decorations",
+        "layer-zones-generator-circle": "Zones Derived points",
+        "layer-wind-circle": "Wind Points",
+        "layer-wind-generator-arrow": "Wind Derived arrows",
+      },
+    );
+    // Without one, a layer that draws through a single style layer keeps its bare name.
+    assert.deepEqual(drawnNames(pointLayer("stations", { name: "Stations" })), {
+      "layer-stations-circle": "Stations",
+    });
+  });
+
+  it("names the passes of a symbol stack", () => {
+    const passes = compileSymbolStack("roads", "source-roads", [
+      { kind: "casing", color: "#111827", width: 6 },
+      { kind: "fill", color: "#facc15" },
+    ]);
+    const layer = pointLayer("roads", {
+      name: "Roads",
+      geojson: square,
+      metadata: { symbolStack: passes },
+    });
+    const names = drawnNames(layer);
+    assert.equal(names["roads__stack_0_casing"], "Roads Casing");
+    // Told apart from the layer's own fill, which is "Polygons".
+    assert.equal(names["roads__stack_1_fill"], "Roads Fill");
+    assert.equal(names["layer-roads-fill"], "Roads Polygons");
+  });
+
+  const archive = (id: string, name: string, style: Partial<LayerStyle>) =>
+    createPMTilesStoreLayer({
+      id,
+      name,
+      url: `https://example.com/${id}.pmtiles`,
+      tileType: "vector",
+      sourceLayers: ["main"],
+      style,
+    });
+
+  it("names a tile archive's line decorations and extrusions", () => {
+    const names = drawnNames(
+      archive("flow", "Flow", { lineDecoration: "arrow" }),
+      archive("blocks", "Blocks", { extrusionEnabled: true }),
+    );
+    assert.equal(names["layer-flow-line-decoration-main"], "Flow Line decorations");
+    assert.equal(names["blocks-main-fill-geolibre-extrusion"], "Blocks Extrusions");
+    assert.ok(Object.values(names).every(Boolean), JSON.stringify(names));
+  });
+
+  it("names a tile archive from the Python package, which lists no real layer ids", () => {
+    const rivers = archive("rivers", "Rivers", { lineDecoration: "arrow" });
+    // What `pmtiles_layer` writes for a vector archive: the source id alone.
+    rivers.metadata.nativeLayerIds = ["rivers"];
+    assert.deepEqual(drawnNames(rivers), {
+      "rivers-main-fill": "Rivers Polygons",
+      "rivers-main-line": "Rivers Lines",
+      "rivers-main-circle": "Rivers Points",
+      "layer-rivers-line-decoration-main": "Rivers Line decorations",
+    });
+  });
+
+  it("does not claim another layer's style layers when ids share a companion prefix", () => {
+    const generatorNamed = pointLayer("foo-generator", {
+      name: "Generator Layer",
+      geojson: square,
+    });
+    const rasterSibling: GeoLibreLayer = {
+      ...pointLayer("foo", { name: "Foo Raster" }),
+      type: "raster",
+      source: { type: "raster", tiles: ["https://tiles.test/{z}/{x}/{y}.png"] },
+      geojson: undefined,
+    };
+    const names = drawnNames(generatorNamed, rasterSibling);
+    assert.equal(names["layer-foo-generator-fill"], "Generator Layer Polygons");
+    assert.equal(names["layer-foo-generator-line"], "Generator Layer Lines");
+    assert.equal(names["layer-foo-raster"], "Foo Raster");
+  });
+});
+
 describe("MapController story camera handoff", () => {
   function setup() {
     const { map, fake } = makeFakeMap();
@@ -2703,6 +3046,37 @@ describe("MapController story-map layer helpers", () => {
     assert.equal(fill["fill-opacity"], 0);
   });
 
+  it("setStoryLayerOpacity fades a layer's value arrows with it", () => {
+    const { map, fake } = makeFakeMap();
+    const controller = controllerWith(map);
+    const layer = centroidPolygonLayer("a", {
+      geometryGenerator: "arrow",
+      geometryGeneratorArrowProperty: "change",
+    });
+    layer.geojson!.features[0].properties = { change: 5 };
+    controller.syncLayers([layer]);
+    assert.ok(fake.layers.get("layer-a-generator-arrow"), "arrow layer synced");
+
+    controller.setStoryLayerOpacity("a", 0, 400);
+
+    const paint = fake.layers.get("layer-a-generator-arrow")?.paint as Record<string, unknown>;
+    assert.equal(paint["icon-opacity"], 0);
+    assert.deepEqual(paint["icon-opacity-transition"], { duration: 400 });
+  });
+
+  it("drops the value arrow images of colors a layer no longer has", () => {
+    const { map } = makeFakeMap();
+    const { addImage, listImages } = map as {
+      addImage: (id: string) => void;
+      listImages: () => string[];
+    };
+    for (let index = 0; index < 300; index += 1) {
+      addImage(`geolibre-value-arrow-${index.toString(16).padStart(6, "0")}-48-3-32`);
+    }
+    controllerWith(map).syncLayers([centroidPolygonLayer("a", {})]);
+    assert.deepEqual(listImages(), []);
+  });
+
   it("setStoryLayerOpacity fades a PMTiles archive's line decorations with it", () => {
     const { map, fake } = makeFakeMap();
     const controller = controllerWith(map);
@@ -2915,6 +3289,63 @@ describe("MapController terrain auto-enable", () => {
       const enabled = terrain as maplibregl.TerrainSpecification | null;
       assert.equal(enabled?.source, "geolibre-terrain-dem");
       assert.equal(internal.terrainEnablePending, false);
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  });
+
+  it("turns the Terrain control off while a basemap style loads without throwing (#4138)", () => {
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = makeTerrainDomStub();
+    try {
+      let terrain = null as maplibregl.TerrainSpecification | null;
+      const sources = new Set<string>();
+      const internal = createMapController() as unknown as {
+        map: unknown;
+        styleReady: boolean;
+        setBuiltInControlVisible(control: "terrain", visible: boolean): boolean;
+        removeTerrainControl(): void;
+      };
+      const map = {
+        addControl: (control: maplibregl.IControl) =>
+          control.onAdd(map as unknown as maplibregl.Map),
+        removeControl: (control: maplibregl.IControl) => control.onRemove(map as never),
+        getSource: (id: string) => (sources.has(id) ? {} : undefined),
+        addSource: (id: string) => {
+          sources.add(id);
+        },
+        getTerrain: () => terrain,
+        // MapLibre's Style._checkLoaded.
+        setTerrain: (spec: maplibregl.TerrainSpecification | null) => {
+          if (!internal.styleReady) throw new Error("Style is not done loading.");
+          terrain = spec;
+        },
+        on() {},
+        off() {},
+      };
+      internal.map = map;
+      internal.styleReady = true;
+      internal.setBuiltInControlVisible("terrain", true);
+      assert.equal(terrain?.source, "geolibre-terrain-dem");
+
+      // A map recipe swaps the basemap and turns terrain off in the same commit:
+      // the new style is still loading when the terrain effect runs.
+      internal.styleReady = false;
+      // An enable deferred to the style load must not outlive the removal.
+      (internal as unknown as { terrainEnablePending: boolean }).terrainEnablePending = true;
+      // The hide path, minus its window event: removing the control.
+      assert.doesNotThrow(() => internal.removeTerrainControl());
+
+      // MapLibre's Style._load then resets terrain to the new style's own
+      // (none); nothing of ours turns it back on.
+      terrain = null;
+      internal.styleReady = true;
+      assert.equal((internal as unknown as MapController).isTerrainEnabled(), false);
+      assert.equal(
+        (internal as unknown as { terrainEnablePending: boolean }).terrainEnablePending,
+        false,
+      );
     } finally {
       if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
       else (globalThis as { document?: unknown }).document = prevDoc;
@@ -3700,5 +4131,321 @@ describe("MapController basemap label language", () => {
     assert.equal(internal.basemapOriginalTextFields.size, 2);
     internal.beginStyleSwap();
     assert.equal(internal.basemapOriginalTextFields.size, 0);
+  });
+});
+
+describe("MapController offline basemap fallback and reconnect recovery (#4141)", () => {
+  type RecoveryInternals = MapControllerInternals & {
+    pendingBasemapRecoveryUrl: string | null;
+    usingOfflineBasemapFallback: boolean;
+    awaitingDeferredMapboxStyle: boolean;
+    failedBasemapSources: Set<string>;
+    failedBasemapMetadataSources: Set<string>;
+    basemapStyleAssetFailed: boolean;
+    basemapRecoveryRetryTimer: ReturnType<typeof setTimeout> | null;
+    onBasemapStyleRecovered: (() => void) | null;
+    handleBasemapMapError(event: maplibregl.ErrorEvent): void;
+    recoverBasemapAfterReconnect(): void;
+    markBasemapStyleLoaded(): boolean;
+    clearBasemapRecoveryState(): void;
+  };
+
+  const cleanupControllers: RecoveryInternals[] = [];
+  afterEach(() => {
+    while (cleanupControllers.length > 0) {
+      cleanupControllers.pop()!.clearBasemapRecoveryState();
+    }
+  });
+
+  function makeRecoveryMap(styleExtras: Record<string, unknown> = {}) {
+    const { map, fake } = makeFakeMap();
+    const setStyleCalls: unknown[] = [];
+    const refreshedSources: string[] = [];
+    const mapRec = map as Record<string, unknown>;
+    const origGetStyle = mapRec.getStyle as () => Record<string, unknown>;
+    mapRec.getStyle = () => ({ ...origGetStyle(), ...styleExtras });
+    mapRec.setStyle = (style: unknown) => {
+      setStyleCalls.push(style);
+    };
+    mapRec.refreshTiles = (sourceId: string) => {
+      refreshedSources.push(sourceId);
+    };
+    return { map, fake, setStyleCalls, refreshedSources };
+  }
+
+  function trackedController(map: unknown) {
+    const controller = controllerWith(map);
+    const internal = controller as unknown as RecoveryInternals;
+    cleanupControllers.push(internal);
+    return { controller, internal };
+  }
+
+  it("verifies MapLibre Map exposes refreshTiles for tile-only reconnect recovery", () => {
+    assert.equal(typeof maplibregl.Map.prototype.refreshTiles, "function");
+  });
+
+  it("falls back to a local blank style when a remote basemap fails while loading and recovers on reconnect", () => {
+    const { map, setStyleCalls } = makeRecoveryMap();
+    const { internal } = trackedController(map);
+    const remoteUrl = "https://tiles.openfreemap.org/styles/liberty";
+    internal.basemapStyleUrl = remoteUrl;
+    internal.styleReady = false;
+
+    let recoveredCalls = 0;
+    internal.onBasemapStyleRecovered = () => {
+      recoveredCalls += 1;
+    };
+
+    // Style-level network failure before styleReady triggers the local blank fallback
+    // and arms a bounded retry while online.
+    internal.handleBasemapMapError({
+      error: new TypeError("Failed to fetch"),
+    } as unknown as maplibregl.ErrorEvent);
+
+    assert.equal(internal.usingOfflineBasemapFallback, true);
+    assert.equal(internal.pendingBasemapRecoveryUrl, remoteUrl);
+    assert.equal(internal.basemapStyleUrl, remoteUrl, "preserves the configured basemap URL");
+    assert.ok(internal.basemapRecoveryRetryTimer !== null, "arms a bounded retry when online");
+    assert.equal(setStyleCalls.length, 1);
+    assert.equal(typeof setStyleCalls[0], "object", "applies an inline blank fallback style");
+
+    // Blank fallback style finishing keeps recovery pending and does not signal recovery yet.
+    internal.styleReady = true;
+    assert.equal(internal.markBasemapStyleLoaded(), false);
+    assert.equal(internal.pendingBasemapRecoveryUrl, remoteUrl);
+    assert.equal(recoveredCalls, 0);
+
+    // Reconnect retries the remote basemap URL.
+    internal.recoverBasemapAfterReconnect();
+    assert.equal(setStyleCalls.length, 2);
+    assert.equal(setStyleCalls[1], remoteUrl);
+    assert.equal(internal.usingOfflineBasemapFallback, false);
+
+    // Once the recovered remote style loads, recovery state clears and host callback triggers.
+    internal.styleReady = true;
+    const recovered = internal.markBasemapStyleLoaded();
+    assert.equal(recovered, true);
+    if (recovered) internal.onBasemapStyleRecovered?.();
+    assert.equal(internal.pendingBasemapRecoveryUrl, null);
+    assert.equal(recoveredCalls, 1);
+  });
+
+  it("preserves Mapbox descriptor recovery when the startup blank placeholder loads afterwards", () => {
+    const { map } = makeRecoveryMap();
+    const { internal } = trackedController(map);
+    const mapboxUrl = "mapbox://styles/mapbox/streets-v12";
+    internal.basemapStyleUrl = mapboxUrl;
+    internal.awaitingDeferredMapboxStyle = true;
+    internal.pendingBasemapRecoveryUrl = mapboxUrl;
+
+    // Startup placeholder blank style finishing must not wipe out the failed descriptor URL.
+    internal.styleReady = true;
+    assert.equal(internal.markBasemapStyleLoaded(), false);
+    assert.equal(internal.pendingBasemapRecoveryUrl, mapboxUrl);
+
+    // Once the real descriptor succeeds, awaitingDeferredMapboxStyle clears and style.load resets recovery.
+    internal.awaitingDeferredMapboxStyle = false;
+    internal.markBasemapStyleLoaded();
+    assert.equal(internal.pendingBasemapRecoveryUrl, null);
+  });
+
+  it("ignores AbortError and source/tile errors before styleReady", () => {
+    const { map, setStyleCalls } = makeRecoveryMap();
+    const { internal } = trackedController(map);
+    internal.basemapStyleUrl = "https://tiles.openfreemap.org/styles/liberty";
+    internal.styleReady = false;
+
+    const abortErr = Object.assign(new Error("Aborted"), { name: "AbortError" });
+    internal.handleBasemapMapError({ error: abortErr } as unknown as maplibregl.ErrorEvent);
+    internal.handleBasemapMapError({
+      error: new TypeError("Failed to fetch"),
+      sourceId: "openmaptiles",
+    } as unknown as maplibregl.ErrorEvent);
+
+    assert.equal(setStyleCalls.length, 0);
+    assert.equal(internal.usingOfflineBasemapFallback, false);
+    assert.equal(internal.pendingBasemapRecoveryUrl, null);
+  });
+
+  it("refreshes failed basemap tile sources on reconnect and schedules a retry if refreshed tiles fail again", () => {
+    const { map, fake, setStyleCalls, refreshedSources } = makeRecoveryMap();
+    fake.sources.set("openmaptiles", {
+      type: "vector",
+      tiles: ["https://tiles.example/{z}/{x}/{y}.pbf"],
+    });
+    fake.sources.set("source-user-1", {
+      type: "geojson",
+      data: { type: "FeatureCollection", features: [] },
+    });
+    const { internal } = trackedController(map);
+    internal.basemapStyleUrl = "https://tiles.openfreemap.org/styles/liberty";
+    internal.styleReady = true;
+    internal.syncedLayers = [
+      {
+        id: "user-1",
+        name: "Local points",
+        type: "geojson",
+        visible: true,
+        opacity: 1,
+        source: { type: "geojson", data: { type: "FeatureCollection", features: [] } },
+        style: DEFAULT_LAYER_STYLE,
+        metadata: {},
+      },
+    ];
+
+    internal.handleBasemapMapError({
+      error: new TypeError("Failed to fetch"),
+      sourceId: "openmaptiles",
+      tile: { tileID: { canonical: { z: 2, x: 1, y: 1 } } },
+    } as unknown as maplibregl.ErrorEvent);
+    internal.handleBasemapMapError({
+      error: new TypeError("Failed to fetch"),
+      sourceId: "source-user-1",
+      tile: { tileID: { canonical: { z: 2, x: 1, y: 1 } } },
+    } as unknown as maplibregl.ErrorEvent);
+
+    assert.deepEqual([...internal.failedBasemapSources], ["openmaptiles"]);
+
+    internal.recoverBasemapAfterReconnect();
+    assert.deepEqual(refreshedSources, ["openmaptiles"]);
+    assert.equal(
+      setStyleCalls.length,
+      0,
+      "does not tear down the loaded style for tile-only failures",
+    );
+    assert.equal(internal.failedBasemapSources.size, 0);
+
+    // If a refreshed tile fails asynchronously before DNS settles, a bounded retry is scheduled.
+    internal.handleBasemapMapError({
+      error: new TypeError("Failed to fetch"),
+      sourceId: "openmaptiles",
+      tile: { tileID: { canonical: { z: 2, x: 1, y: 1 } } },
+    } as unknown as maplibregl.ErrorEvent);
+    assert.deepEqual([...internal.failedBasemapSources], ["openmaptiles"]);
+    assert.ok(internal.basemapRecoveryRetryTimer !== null);
+  });
+
+  it("reloads the basemap style on reconnect when a basemap source fails TileJSON metadata even with loaded() true", () => {
+    const { map, fake, setStyleCalls, refreshedSources } = makeRecoveryMap();
+    fake.sources.set("openmaptiles", {
+      type: "vector",
+      url: "https://tiles.example/tilejson.json",
+    });
+    const { internal } = trackedController(map);
+    const remoteUrl = "https://tiles.openfreemap.org/styles/liberty";
+    internal.basemapStyleUrl = remoteUrl;
+    internal.styleReady = true;
+
+    // MapLibre emits a source error without `tile` when TileJSON fails, while
+    // setting `source._loaded = true` in the catch block.
+    internal.handleBasemapMapError({
+      error: new TypeError("Failed to fetch"),
+      sourceId: "openmaptiles",
+    } as unknown as maplibregl.ErrorEvent);
+
+    assert.deepEqual([...internal.failedBasemapMetadataSources], ["openmaptiles"]);
+    internal.recoverBasemapAfterReconnect();
+    assert.deepEqual(refreshedSources, []);
+    assert.deepEqual(setStyleCalls, [remoteUrl]);
+  });
+
+  it("attributes post-styleReady asset failures only to the basemap's own remote assets", () => {
+    const { map } = makeRecoveryMap({
+      sprite: "https://tiles.openfreemap.org/sprites/liberty",
+      glyphs: "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
+    });
+    const { internal } = trackedController(map);
+    internal.basemapStyleUrl = "https://tiles.openfreemap.org/styles/liberty";
+    internal.styleReady = true;
+
+    // Unrelated user icon / third-party error must not force a full basemap reload.
+    internal.handleBasemapMapError({
+      error: Object.assign(new Error("404"), { url: "https://user.example/icon.png" }),
+    } as unknown as maplibregl.ErrorEvent);
+    internal.handleBasemapMapError({
+      error: new Error('Image "custom-pin" has invalid "stretchX" value'),
+    } as unknown as maplibregl.ErrorEvent);
+    assert.equal(internal.basemapStyleAssetFailed, false);
+
+    // A failure on the basemap's sprite/glyph origin does mark the basemap asset failed.
+    internal.handleBasemapMapError({
+      error: Object.assign(new Error("503"), {
+        url: "https://tiles.openfreemap.org/sprites/liberty.json",
+      }),
+    } as unknown as maplibregl.ErrorEvent);
+    assert.equal(internal.basemapStyleAssetFailed, true);
+  });
+
+  it("clears pending offline recovery when the user explicitly switches basemaps", () => {
+    const { map, setStyleCalls } = makeRecoveryMap();
+    const { controller, internal } = trackedController(map);
+    internal.basemapStyleUrl = "https://tiles.openfreemap.org/styles/liberty";
+    internal.styleReady = false;
+
+    internal.handleBasemapMapError({
+      error: new TypeError("Failed to fetch"),
+    } as unknown as maplibregl.ErrorEvent);
+    assert.equal(
+      internal.pendingBasemapRecoveryUrl,
+      "https://tiles.openfreemap.org/styles/liberty",
+    );
+
+    controller.setStyle(BLANK_BASEMAP);
+    assert.equal(internal.pendingBasemapRecoveryUrl, null);
+    assert.equal(internal.usingOfflineBasemapFallback, false);
+    assert.equal(internal.basemapRecoveryRetryTimer, null);
+    assert.equal(setStyleCalls.length, 2);
+  });
+
+  it("keeps the recovery cycle armed after a recovered style loads so late TileJSON or sprite errors retry, and ignores plugin sources", () => {
+    const { map, fake } = makeRecoveryMap({
+      sprite: "https://tiles.openfreemap.org/sprites/liberty",
+    });
+    fake.sources.set("openmaptiles", {
+      type: "vector",
+      url: "https://tiles.openfreemap.org/planet",
+    });
+    const { internal } = trackedController(map);
+    const remoteUrl = "https://tiles.openfreemap.org/styles/liberty";
+    internal.basemapStyleUrl = remoteUrl;
+    internal.styleReady = false;
+
+    // Initial failure -> fallback -> reconnect -> style.load succeeds.
+    internal.handleBasemapMapError({
+      error: new TypeError("Failed to fetch"),
+    } as unknown as maplibregl.ErrorEvent);
+    internal.recoverBasemapAfterReconnect();
+    internal.styleReady = true;
+    assert.equal(internal.markBasemapStyleLoaded(), true);
+
+    // A plugin source added after style.load must not be classified as a basemap source.
+    fake.sources.set("plugin-cogo-preview", {
+      type: "geojson",
+      data: { type: "FeatureCollection", features: [] },
+    });
+    internal.handleBasemapMapError({
+      error: new TypeError("Failed to fetch"),
+      sourceId: "plugin-cogo-preview",
+    } as unknown as maplibregl.ErrorEvent);
+    assert.equal(internal.failedBasemapMetadataSources.size, 0);
+    assert.equal(internal.basemapRecoveryRetryTimer, null);
+
+    // A late sprite 503 on the recovered style schedules a bounded retry.
+    internal.handleBasemapMapError({
+      error: Object.assign(new Error("503"), {
+        url: "https://tiles.openfreemap.org/sprites/liberty.json",
+      }),
+    } as unknown as maplibregl.ErrorEvent);
+    assert.equal(internal.basemapStyleAssetFailed, true);
+    const firstTimer = internal.basemapRecoveryRetryTimer;
+    assert.ok(firstTimer !== null);
+
+    // Subsequent tile errors in a burst keep the same armed timer rather than starving it.
+    internal.handleBasemapMapError({
+      error: new TypeError("Failed to fetch"),
+      sourceId: "openmaptiles",
+      tile: { tileID: { canonical: { z: 2, x: 1, y: 1 } } },
+    } as unknown as maplibregl.ErrorEvent);
+    assert.equal(internal.basemapRecoveryRetryTimer, firstTimer);
   });
 });

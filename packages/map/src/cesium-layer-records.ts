@@ -8,14 +8,18 @@ import {
   compileLayerFilters,
   czmlSource,
   isCzmlLayer,
+  isStandardCesiumWmtsTms,
+  isWmtsLayerConfig,
+  NETCDF_IMAGE_SOURCE_KIND,
   ruleBasedVisibilityFilter,
   type GeoLibreLayer,
+  type WmtsLayerConfig,
 } from "@geolibre/core";
 import { cogSourceUrl } from "./cesium-cog-imagery";
 import { isDrapedLayer } from "./cesium-drape";
-import { DECK_VIZ_GLOBE_METADATA_KEY, isGlobeDeckVizLayer } from "./cesium-deck-viz";
+import { DECK_VIZ_GLOBE_METADATA_KEY, isGlobeDeckVizLayer } from "./cesium-deck-viz-record";
 import { getZarrStore } from "./zarr-source";
-import { isSplatTilesetUrl, pointCloudSourceKind } from "./cesium-point-cloud";
+import { isSplatTilesetUrl, pointCloudSourceKind } from "./cesium-point-cloud-source";
 import {
   classifyLayer,
   hasLayerKindSupport,
@@ -343,7 +347,11 @@ export function imageBounds(layer: GeoLibreLayer): [number, number, number, numb
     const lats = c.map((pt) => pt[1]);
     let minLng = Math.min(...lngs);
     let maxLng = Math.max(...lngs);
-    if (maxLng - minLng > 180) {
+    // A NetCDF image's corners always run west to east, past ±180 where the grid
+    // crosses the antimeridian, so a wide one is just wide: a global grid's -180 and
+    // 180 would swap into a rectangle with no width.
+    const inOrder = layer.metadata?.sourceKind === NETCDF_IMAGE_SOURCE_KIND;
+    if (!inOrder && maxLng - minLng > 180) {
       const eastOfZero = lngs.filter((lng) => lng > 0);
       const westOfZero = lngs.filter((lng) => lng < 0);
       // In-range longitudes spanning more than 180° always straddle zero, so
@@ -359,6 +367,23 @@ export function imageBounds(layer: GeoLibreLayer): [number, number, number, numb
     return [minLng, Math.min(...lats), maxLng, Math.max(...lats)];
   }
   return boundsFromMetadata(layer);
+}
+
+/**
+ * Returns the parsed {@link WmtsLayerConfig} if the layer carries one and its
+ * TileMatrixSet geometry matches Cesium's built-in `WebMercatorTilingScheme`
+ * or `GeographicTilingScheme`.
+ */
+export function cesiumSupportedWmtsConfig(layer: GeoLibreLayer): WmtsLayerConfig | undefined {
+  if (layer.type !== "wmts" || !isWmtsLayerConfig(layer.source.wmts)) return undefined;
+  const wmts = layer.source.wmts;
+  const tms = {
+    identifier: wmts.tileMatrixSetId,
+    supportedCrs: wmts.crs,
+    epsgCode: wmts.epsgCode,
+    tileMatrices: wmts.tileMatrices,
+  };
+  return isStandardCesiumWmtsTms(tms) ? wmts : undefined;
 }
 
 /**
@@ -532,6 +557,9 @@ export function isSupported(layer: GeoLibreLayer): boolean {
   // has no branch to take and would register an entry that renders nothing.
   if (layer.type === "wms") return Boolean(str(layer.source.url)) || Boolean(firstTile(layer));
   if (layer.type === "wmts") {
+    if (isWmtsLayerConfig(layer.source.wmts)) {
+      return Boolean(cesiumSupportedWmtsConfig(layer));
+    }
     return Boolean(wmtsCapabilities(layer)) || Boolean(firstTile(layer));
   }
   if (isCogLayer(layer)) return Boolean(cogSourceUrl(layer));

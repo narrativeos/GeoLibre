@@ -12,7 +12,7 @@ The toolbar across the top of the window groups every action into nine menus:
 | --- | --- |
 | **Project** | Create, open, save, share, import, and print projects. See [Projects](projects.md). |
 | **Edit** | Undo and redo, and the feature-selection tools: Select by Expression, Select by Location, zoom to / invert / clear the selection, and Export Selected Features as Layer. |
-| **View** | Choose one of the [four rendering engines](rendering-engines.md), zoom in and out, step through viewport history, reset the camera orientation, set an exact view, create a split view, preview the map under color vision deficiency, or open the location in Google Maps / Google Earth. |
+| **View** | Choose one of the [four rendering engines](rendering-engines.md), zoom in and out, step through viewport history, reset the camera orientation, set an exact view, create a split view or [small multiples](styling.md#small-multiples), preview the map under color vision deficiency, or open the location in Google Maps / Google Earth. |
 | **Add Data** | Add layers from files, web services, cloud formats, 3D data, and databases. See [Adding Data](adding-data.md). |
 | **Processing** | Run vector, raster, conversion, Whitebox, and SQL tools, plus the [AI Assistant](ai-assistant.md). The menu holds [two separate toolboxes](processing.md#two-toolboxes-in-one-menu), so some category names appear twice. See [Processing Tools](processing.md) and [SQL Workspace](sql-workspace.md). |
 | **Controls** | Toggle map controls and component panels (Measure, Bookmark, Minimap, and more). See [Map Controls & Tools](map-controls.md). |
@@ -115,6 +115,7 @@ The status bar along the bottom reports the live state of the map, from left to 
 | **Eye alt** | The camera's altitude above sea level — the same quantity Google Earth Pro calls *Eye alt*. |
 | **Bearing** / **Pitch** | The camera rotation and tilt, in degrees. |
 | **BBox** | The bounding box of the current view (hidden on narrow windows). |
+| **Map CRS** | The coordinate reference system the map is drawn in, distinct from the coordinate readout format (hidden in compact mode). |
 
 It also holds a **Diagnostics: N** button (also under **Help → Diagnostics**) that counts the errors and warnings captured this session and opens the [Diagnostics dialog](troubleshooting.md#the-diagnostics-dialog). It turns red when there are errors and amber when there are only warnings. While autosave is paused for a very large project, an **Autosave paused** notice appears here too.
 

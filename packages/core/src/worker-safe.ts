@@ -14,7 +14,10 @@ export {
   getActiveBodyRadiusRatio,
   getActiveEllipsoid,
   getActiveMeanRadiusMeters,
+  getEllipsoid,
+  latLonBoxArea,
   setActiveEllipsoidId,
+  type Ellipsoid,
 } from "./ellipsoids";
 export { decodePolyline, decodePolylineDetailed, encodePolyline } from "./polyline";
 export { horizontalBbox } from "./geojson-z";
@@ -54,4 +57,14 @@ export {
   type SunPosition,
 } from "./solar-position";
 // CRS helpers the browser raster tools run in their worker (issue #3701).
-export { normalizeProj4Definition, withGeoKeysDatumShift } from "./datum-shift";
+export {
+  datumShiftInfoFor,
+  datumShiftInfoForWkt,
+  normalizeProj4Definition,
+  withGeoKeysDatumShift,
+  withWktDatumShift,
+  type DatumShiftInfo,
+  type DatumShiftMethod,
+} from "./datum-shift";
+export * from "./crs-transform";
+export { readZipCentralDirectoryInfo, type ZipCentralDirectoryInfo } from "./zip-directory";

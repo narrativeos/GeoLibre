@@ -383,6 +383,14 @@ export class SessionStore {
     };
   }
 
+  /** Check whether a session already has persisted CRDT document chunks. */
+  hasDoc(sessionId: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 FROM collab_doc_chunks WHERE session_id = ? LIMIT 1")
+      .get(sessionId);
+    return row !== undefined;
+  }
+
   /**
    * Read persisted document size and checkpoint telemetry from SQLite metadata
    * without hydrating the Yjs document or loading chunk BLOBs into memory.
@@ -534,6 +542,14 @@ export class SessionStore {
     this.db
       .prepare("UPDATE collab_invites SET revoked = 1 WHERE session_id = ? AND token = ?")
       .run(sessionId, token);
+  }
+
+  pruneInactiveInvites(sessionId: string): void {
+    this.db
+      .prepare(
+        "DELETE FROM collab_invites WHERE session_id = ? AND (revoked = 1 OR (max_uses IS NOT NULL AND use_count >= max_uses))",
+      )
+      .run(sessionId);
   }
 
   getDurableOverride(sessionId: string, participantKey: string | null): boolean | undefined {

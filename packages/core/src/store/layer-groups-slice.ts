@@ -6,9 +6,11 @@
 import { v4 as uuidv4 } from "uuid";
 import {
   DEFAULT_LAYER_GROUP_OPACITY,
+  moveLayerGroupsInPanel,
   normalizeGroupContiguity,
   reorderLayerGroupInPanel,
   sortLayerGroupInPanel,
+  wouldCreateLayerGroupCycle,
   type LayerGroupSortOrder,
 } from "../layer-groups";
 import {
@@ -21,6 +23,7 @@ import { comparePinWithoutLayers, identifyStateWithoutLayers } from "./session-s
 import type { LayerGroup } from "../types";
 import {
   cascadeJoinRefreshForRemoved,
+  scrubOverviewMapLayerRefs,
   scrubSecondaryPaneLayerVisibility,
   scrubStorymapLayerRefs,
   scrubAttributeTableDrafts,
@@ -60,6 +63,7 @@ export interface LayerGroupsSlice {
     beforeLayerId?: string | null,
   ) => void;
   moveLayerGroupToGroup: (id: string, parentId: string | null) => void;
+  moveLayerGroupsToGroup: (ids: string[], parentId: string | null) => void;
   reorderLayerGroup: (id: string, direction: "up" | "down") => void;
   /**
    * Sort a group's direct children by name, A to Z or Z to A (top of panel
@@ -137,6 +141,9 @@ export const createLayerGroupsSlice: SliceCreator<LayerGroupsSlice> = (set, get)
         secondaryMapViews: removeChildren
           ? scrubSecondaryPaneLayerVisibility(s.secondaryMapViews, removedIds)
           : s.secondaryMapViews,
+        overviewMap: removeChildren
+          ? scrubOverviewMapLayerRefs(s.overviewMap, removedIds)
+          : s.overviewMap,
         storymap: removeChildren ? scrubStorymapLayerRefs(s.storymap, removedIds) : s.storymap,
         widgets: removeChildren ? scrubWidgetsForRemovedLayers(s.widgets, removedIds) : s.widgets,
         comments: removeChildren
@@ -184,6 +191,11 @@ export const createLayerGroupsSlice: SliceCreator<LayerGroupsSlice> = (set, get)
                 removedIds.has(s.ui.perFeatureExportLayerId)
                   ? null
                   : s.ui.perFeatureExportLayerId,
+              similarFeaturesReference:
+                s.ui.similarFeaturesReference !== null &&
+                removedIds.has(s.ui.similarFeaturesReference.layerId)
+                  ? null
+                  : s.ui.similarFeaturesReference,
             }
           : s.ui,
         isDirty: true,
@@ -265,26 +277,27 @@ export const createLayerGroupsSlice: SliceCreator<LayerGroupsSlice> = (set, get)
 
   moveLayerGroupToGroup: (id, parentId) =>
     set((s) => {
-      if (parentId === id) return s;
-      const group = s.layerGroups.find((g) => g.id === id);
-      if (!group) return s;
-      if (parentId && !s.layerGroups.some((g) => g.id === parentId)) return s;
-      // Walking upward from the proposed parent must never reach the group
-      // being moved, otherwise the assignment would create a cycle.
-      const byId = new Map(s.layerGroups.map((g) => [g.id, g]));
-      let ancestorId = parentId ?? undefined;
-      const visited = new Set<string>();
-      while (ancestorId && !visited.has(ancestorId)) {
-        if (ancestorId === id) return s;
-        visited.add(ancestorId);
-        ancestorId = byId.get(ancestorId)?.parentId;
+      if (id === parentId) return s;
+      const target = s.layerGroups.find((g) => g.id === id);
+      if (!target) return s;
+      if (parentId !== null) {
+        const byId = new Map(s.layerGroups.map((g) => [g.id, g]));
+        if (!byId.has(parentId)) return s;
+        if (wouldCreateLayerGroupCycle(new Set([id]), parentId, byId)) return s;
       }
-      const nextParentId = parentId ?? undefined;
-      if (group.parentId === nextParentId) return s;
+      const nextParent = parentId ?? undefined;
+      if (target.parentId === nextParent) return s;
       return {
-        layerGroups: s.layerGroups.map((g) => (g.id === id ? { ...g, parentId: nextParentId } : g)),
+        layerGroups: s.layerGroups.map((g) => (g.id === id ? { ...g, parentId: nextParent } : g)),
         isDirty: true,
       };
+    }),
+
+  moveLayerGroupsToGroup: (ids, parentId) =>
+    set((s) => {
+      const moved = moveLayerGroupsInPanel(s.layers, s.layerGroups, ids, parentId);
+      if (!moved) return s;
+      return { layers: moved.layers, layerGroups: moved.groups, isDirty: true };
     }),
 
   // A folder that owns no layers has no position in `layers` to move, so

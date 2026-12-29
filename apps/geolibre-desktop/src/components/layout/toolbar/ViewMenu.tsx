@@ -13,7 +13,7 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@geolibre/ui";
-import { useAppStore } from "@geolibre/core";
+import { hasSecondaryPaneOverrides, useAppStore } from "@geolibre/core";
 import {
   ArrowLeft,
   ArrowRight,
@@ -22,8 +22,11 @@ import {
   Crosshair,
   Earth,
   Eye,
+  Grid3x3,
   LayoutGrid,
   Link2,
+  Lock,
+  Map as MapOverviewIcon,
   MapIcon,
   Mountain,
   Palette,
@@ -41,6 +44,7 @@ import {
   useDesktopSettingsStore,
 } from "../../../hooks/useDesktopSettings";
 import type { ViewportHistory } from "../../../hooks/useViewportHistory";
+import { closeOverviewMapPanel } from "../../../lib/overview-map-control";
 import { isMenuItemVisible, isMenuVisible } from "../../../lib/ui-profile";
 import type { ToolbarChrome } from "./constants";
 import { CVD_MODE_LABEL_KEYS, useCvdPreviewStore } from "../../../lib/cvd-preview-store";
@@ -86,6 +90,8 @@ interface ViewMenuProps {
   onResetPitchBearing: () => void;
   /** Open the dialog for typing an exact camera (center/zoom/pitch/bearing). */
   onSetView: () => void;
+  /** Open the dialog that splits a layer into one small map per value. */
+  onSmallMultiples: () => void;
   /** Open the current map view in Google Earth in the system browser. */
   onViewInGoogleEarth: () => void;
   /** Open the current map view in Google Maps in the system browser. */
@@ -109,6 +115,7 @@ export function ViewMenu({
   onResetPitch,
   onResetPitchBearing,
   onSetView,
+  onSmallMultiples,
   onViewInGoogleEarth,
   onViewInGoogleMaps,
   onZoomIn,
@@ -120,6 +127,13 @@ export function ViewMenu({
   const mapLayout = useAppStore((s) => s.mapLayout);
   const setMapGrid = useAppStore((s) => s.setMapGrid);
   const setSyncView = useAppStore((s) => s.setSyncView);
+  const setSyncLayers = useAppStore((s) => s.setSyncLayers);
+  const mirrorPrimaryLayersToAllPanes = useAppStore((s) => s.mirrorPrimaryLayersToAllPanes);
+  const hasAnySecondaryOverrides = useAppStore((s) =>
+    s.secondaryMapViews.some((pane) => hasSecondaryPaneOverrides(pane)),
+  );
+  const overviewMapVisible = useAppStore((s) => s.overviewMap.visible);
+  const setOverviewMap = useAppStore((s) => s.setOverviewMap);
   const primaryRenderer = useAppStore((s) => s.primaryRenderer);
   const setPrimaryRenderer = useAppStore((s) => s.setPrimaryRenderer);
   const offscreenFeatureArrows = useAppStore((s) => s.preferences.map.offscreenFeatureArrows);
@@ -157,6 +171,7 @@ export function ViewMenu({
     (!showResetPitchBearing || (bearingIsNorth && pitchIsFlat));
   const showSetView = show("view.setView");
   const showSplitView = show("view.splitView");
+  const showOverviewMap = !menuHiddenByProfile && isMenuItemVisible(uiProfile, "controls.minimap");
   // A CSS filter on the map canvases, so it works on every renderer.
   const showColorVision = show("view.colorVision");
   const showOffscreenArrows = show("view.offscreenFeatureArrows");
@@ -188,6 +203,7 @@ export function ViewMenu({
     !showReset &&
     !showSetView &&
     !showSplitView &&
+    !showOverviewMap &&
     !showColorVision &&
     !showOffscreenArrows &&
     !showRenderingEngine &&
@@ -330,6 +346,11 @@ export function ViewMenu({
                 )}
               </DropdownMenuRadioGroup>
               <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={onSmallMultiples}>
+                <Grid3x3 className="me-2 h-3.5 w-3.5 shrink-0" />
+                <span className="whitespace-nowrap">{t("toolbar.item.smallMultiples")}</span>
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
               <DropdownMenuCheckboxItem
                 checked={mapLayout.syncView}
                 disabled={paneCount <= 1}
@@ -341,10 +362,47 @@ export function ViewMenu({
                 <Link2 className="me-2 h-3.5 w-3.5 shrink-0" />
                 <span className="whitespace-nowrap">{t("toolbar.item.splitViewSync")}</span>
               </DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem
+                checked={Boolean(mapLayout.syncLayers)}
+                disabled={paneCount <= 1}
+                onCheckedChange={(checked: boolean) => setSyncLayers(Boolean(checked))}
+                onSelect={(event: Event) => event.preventDefault()}
+              >
+                <Lock className="me-2 h-3.5 w-3.5 shrink-0" />
+                <span className="whitespace-nowrap">{t("toolbar.item.splitViewSyncLayers")}</span>
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuItem
+                disabled={
+                  paneCount <= 1 || Boolean(mapLayout.syncLayers) || !hasAnySecondaryOverrides
+                }
+                onSelect={() => mirrorPrimaryLayersToAllPanes()}
+              >
+                <RotateCcw className="me-2 h-3.5 w-3.5 shrink-0" />
+                <span className="whitespace-nowrap">{t("toolbar.item.splitViewMirrorLayers")}</span>
+              </DropdownMenuItem>
             </DropdownMenuSubContent>
           </DropdownMenuSub>
         )}
-        {(showZoom || showNavigation || showReset || showSetView || showSplitView) &&
+        {showOverviewMap && (
+          <DropdownMenuCheckboxItem
+            checked={overviewMapVisible}
+            onCheckedChange={(checked: boolean) => {
+              if (checked) setOverviewMap({ visible: true, collapsed: false });
+              // Closing resets overview options to match docs/plugin-api.md;
+              // use the overview's Collapse button to hide it while keeping settings.
+              else closeOverviewMapPanel(true);
+            }}
+          >
+            <MapOverviewIcon className="me-2 h-3.5 w-3.5 shrink-0" />
+            <span className="whitespace-nowrap">{t("toolbar.item.overviewMap")}</span>
+          </DropdownMenuCheckboxItem>
+        )}
+        {(showZoom ||
+          showNavigation ||
+          showReset ||
+          showSetView ||
+          showSplitView ||
+          showOverviewMap) &&
           showColorVision && <DropdownMenuSeparator />}
         {showColorVision && (
           <DropdownMenuSub>
@@ -388,6 +446,7 @@ export function ViewMenu({
           showReset ||
           showSetView ||
           showSplitView ||
+          showOverviewMap ||
           showColorVision ||
           showOffscreenArrows) &&
           showRenderingEngine && <DropdownMenuSeparator />}

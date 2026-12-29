@@ -2,6 +2,7 @@
 //
 // The worker (raster-tool.worker.ts) only wires `handleRasterToolRequest` to
 // its global scope, so the protocol is tested here without a real Worker.
+import { setActiveEllipsoidId } from "@geolibre/core/worker-safe";
 import {
   runRasterToolClientAsync,
   type ClientToolInputs,
@@ -15,6 +16,14 @@ export interface RasterToolWorkerRequest {
   toolId: string;
   inputs: ClientToolInputs;
   parameters: Record<string, unknown>;
+  /**
+   * The active planetary body, which sets the ground size of a degree. It is
+   * module state in `@geolibre/core`, and the worker's copy starts at Earth, so
+   * it is set from this before the run.
+   */
+  ellipsoidId: string;
+  /** Optional strip height (in rows) forwarded to strip-streamed runs. */
+  stripRows?: number;
 }
 
 /**
@@ -57,8 +66,17 @@ export function rasterTransferables(rasters: Iterable<RasterData | undefined>): 
  * @returns The buffers to transfer.
  */
 export function requestTransferables(request: RasterToolWorkerRequest): ArrayBuffer[] {
-  const { raster, rasters } = request.inputs;
-  return rasterTransferables([raster, ...Object.values(rasters ?? {})]);
+  const { raster, rasters, primaryBytes } = request.inputs;
+  const buffers = rasterTransferables([raster, ...Object.values(rasters ?? {})]);
+  if (
+    !raster &&
+    primaryBytes instanceof ArrayBuffer &&
+    primaryBytes.byteLength > 0 &&
+    !buffers.includes(primaryBytes)
+  ) {
+    buffers.push(primaryBytes);
+  }
+  return buffers;
 }
 
 /**
@@ -88,11 +106,16 @@ export async function handleRasterToolRequest(
   post: RasterToolPost,
 ): Promise<void> {
   try {
+    setActiveEllipsoidId(request.ellipsoidId);
     const result = await runRasterToolClientAsync(
       request.toolId,
       request.inputs,
       request.parameters,
-      { onProgress: (progress) => post({ type: "progress", progress }, []) },
+      {
+        onProgress: (progress) => post({ type: "progress", progress }, []),
+        ellipsoidId: request.ellipsoidId,
+        ...(request.stripRows !== undefined ? { stripRows: request.stripRows } : {}),
+      },
     );
     post({ type: "result", result }, resultTransferables(result));
   } catch (error) {

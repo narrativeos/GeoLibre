@@ -620,3 +620,335 @@ def test_build_broker_transport_ignores_oidc_allowed_networks(monkeypatch):
         assert transport._pool._network_backend._allowed == ()
     finally:
         transport.close()
+
+
+def test_minute_rate_limiter_isolates_per_credential_scopes():
+    from geolibre_server_api.broker import _MinuteRateLimiter
+
+    limiter = _MinuteRateLimiter(max_keys=10, max_keys_per_scope=2)
+    now = 1_700_000_000
+    assert limiter.allow("ip:1.1.1.1:credA", 5, now, scope="cred-ip:credA") == (True, 0)
+    assert limiter.allow("ip:2.2.2.2:credA", 5, now, scope="cred-ip:credA") == (True, 0)
+    # Third distinct IP on credA hits credA's scope cap and fails closed.
+    assert limiter.allow("ip:3.3.3.3:credA", 5, now, scope="cred-ip:credA") == (False, 60)
+    # Unrelated credential B is unaffected.
+    assert limiter.allow("ip:9.9.9.9:credB", 5, now, scope="cred-ip:credB") == (True, 0)
+    assert limiter.allow("cred:credB", 5, now) == (True, 0)
+
+    # Re-hitting an expired key that gets pruned during global cleanup keeps _total_keys exact.
+    limiter2 = _MinuteRateLimiter(max_keys=3000, max_keys_per_scope=3000)
+    for i in range(2050):
+        assert limiter2.allow(f"k:{i}", 5, now) == (True, 0)
+    assert limiter2.allow("k:0", 5, now + 120) == (True, 0)
+    assert limiter2._total_keys == sum(len(b) for b in limiter2._hits.values()) == 1
+
+
+def test_broker_proxy_enforces_total_wall_clock_deadline(tmp_path, monkeypatch):
+    import types
+    import zlib
+
+    from geolibre_server_api import broker as broker_mod
+
+    monotonic_now = [1000.0]
+    monkeypatch.setattr(
+        broker_mod,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: monotonic_now[0]),
+    )
+    monkeypatch.setattr(broker_mod, "UPSTREAM_TOTAL_DEADLINE_SECONDS", 10.0)
+    monkeypatch.setattr(broker_mod, "UPSTREAM_TIMEOUT_SECONDS", 10.0)
+
+    slow_chunks_read = 0
+    gzip_chunks_read = 0
+    redirect_timeouts: list[float] = []
+    redirect_hops = 0
+
+    class _SlowStream(httpx.SyncByteStream):
+        def __iter__(self):
+            nonlocal slow_chunks_read
+            for _ in range(10):
+                slow_chunks_read += 1
+                monotonic_now[0] += 4.0
+                yield b"chunk"
+
+    class _SlowEofStream(httpx.SyncByteStream):
+        def __iter__(self):
+            monotonic_now[0] += 5.0
+            yield b"final-chunk"
+            # Simulates a delayed EOF arriving after the total deadline passed.
+            monotonic_now[0] += 8.0
+
+    class _SlowGzipStream(httpx.SyncByteStream):
+        def __init__(self) -> None:
+            comp = zlib.compressobj(wbits=16 + zlib.MAX_WBITS)
+            raw = comp.compress(b"a" * 4000) + comp.flush()
+            self._parts = [raw[i : i + 10] for i in range(0, len(raw), 10)]
+
+        def __iter__(self):
+            nonlocal gzip_chunks_read
+            for part in self._parts:
+                gzip_chunks_read += 1
+                monotonic_now[0] += 6.0
+                yield part
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal redirect_hops
+        if req.url.path.endswith("/delayed-headers"):
+            monotonic_now[0] += 12.0
+            return httpx.Response(200, text="too-late")
+        if req.url.path.endswith("/slow-eof"):
+            return httpx.Response(200, stream=_SlowEofStream())
+        if req.url.path.endswith("/slow-stream"):
+            return httpx.Response(200, stream=_SlowStream())
+        if req.url.path.endswith("/slow-gzip"):
+            return httpx.Response(
+                200,
+                headers={"Content-Encoding": "gzip"},
+                stream=_SlowGzipStream(),
+            )
+        if req.url.path.endswith("/timeout-exc"):
+            raise httpx.ReadTimeout("upstream timed out", request=req)
+        if req.url.path.endswith("/pool-timeout-exc"):
+            raise httpx.PoolTimeout("pool saturated", request=req)
+        if req.url.path.endswith("/redir-1"):
+            redirect_hops += 1
+            timeout_ext = req.extensions.get("timeout", {})
+            redirect_timeouts.append(timeout_ext.get("read"))
+            monotonic_now[0] += 6.0
+            return httpx.Response(
+                302, headers={"Location": "https://api.mapbox.com/styles/v1/demo/redir-2"}
+            )
+        if req.url.path.endswith("/redir-2"):
+            redirect_hops += 1
+            timeout_ext = req.extensions.get("timeout", {})
+            redirect_timeouts.append(timeout_ext.get("read"))
+            monotonic_now[0] += 6.0
+            return httpx.Response(
+                302, headers={"Location": "https://api.mapbox.com/styles/v1/demo/redir-3"}
+            )
+        if req.url.path.endswith("/redir-3"):
+            redirect_hops += 1
+            return httpx.Response(200, text="should-never-reach")
+        return httpx.Response(200, text="ok")
+
+    clock = TestClock(1_760_000_000)
+    app = _make_broker_app(tmp_path, clock, handler)
+    origin = {"Origin": "https://web.geolibre.app"}
+
+    with TestClient(app, base_url=PUBLIC_URL) as client:
+        token = create_account_and_token(client, "alice")
+        cred = client.post(
+            "/api/broker/credentials",
+            headers=auth_header(token),
+            json=_register_payload(rateLimitPerMinute=50, monthlyCap=50),
+        ).json()
+        cid = cred["id"]
+
+        # 1) Delayed headers past the deadline return 504 for both GET and HEAD.
+        late_get = client.get(f"/broker/{cid}/delayed-headers", headers=origin)
+        assert late_get.status_code == 504
+        assert late_get.headers["x-geolibre-broker-status"] == "upstream-timeout"
+        late_head = client.head(f"/broker/{cid}/delayed-headers", headers=origin)
+        assert late_head.status_code == 504
+        assert late_head.headers["x-geolibre-broker-status"] == "upstream-timeout"
+
+        # 2) Delayed end-of-stream past the deadline returns 504 instead of 200.
+        late_eof = client.get(f"/broker/{cid}/slow-eof", headers=origin)
+        assert late_eof.status_code == 504
+        assert late_eof.headers["x-geolibre-broker-status"] == "upstream-timeout"
+
+        # 3) Slow streaming response aborts once total deadline is exceeded.
+        slow = client.get(f"/broker/{cid}/slow-stream", headers=origin)
+        assert slow.status_code == 504
+        assert slow.headers["x-geolibre-broker-status"] == "upstream-timeout"
+        assert slow.headers["access-control-allow-origin"] == "https://web.geolibre.app"
+        assert slow_chunks_read < 10
+
+        # 4) Slow gzip streaming response also aborts once total deadline is exceeded.
+        slow_gz = client.get(f"/broker/{cid}/slow-gzip", headers=origin)
+        assert slow_gz.status_code == 504
+        assert slow_gz.headers["x-geolibre-broker-status"] == "upstream-timeout"
+        assert gzip_chunks_read <= 3
+
+        # 5) Upstream timeouts map to 504, while local PoolTimeout stays 502.
+        timed = client.get(f"/broker/{cid}/timeout-exc", headers=origin)
+        assert timed.status_code == 504
+        assert timed.headers["x-geolibre-broker-status"] == "upstream-timeout"
+        pool_timed = client.get(f"/broker/{cid}/pool-timeout-exc", headers=origin)
+        assert pool_timed.status_code == 502
+        assert pool_timed.headers["x-geolibre-broker-status"] == "upstream-error"
+
+        # 6) Redirect chain clamps per-hop timeout and stops once total deadline expires.
+        redir = client.get(f"/broker/{cid}/redir-1", headers=origin)
+        assert redir.status_code == 504
+        assert redir.headers["x-geolibre-broker-status"] == "upstream-timeout"
+        assert redirect_hops == 2
+        assert redirect_timeouts[0] == pytest.approx(10.0)
+        assert redirect_timeouts[1] == pytest.approx(4.0)
+
+
+@pytest.mark.anyio
+async def test_build_async_broker_transport_ignores_oidc_allowed_networks(monkeypatch):
+    from geolibre_server_api.broker import build_async_broker_transport
+    from geolibre_server_api.egress import AsyncGuardedBackend, AsyncGuardedTransport
+
+    monkeypatch.setenv("GEOLIBRE_OIDC_ALLOWED_NETWORKS", "127.0.0.0/8,10.0.0.0/8")
+    transport = build_async_broker_transport()
+    try:
+        assert isinstance(transport, AsyncGuardedTransport)
+        assert isinstance(transport._pool._network_backend, AsyncGuardedBackend)
+        assert transport._pool._network_backend._allowed == ()
+    finally:
+        await transport.aclose()
+
+
+@pytest.mark.anyio
+async def test_broker_proxy_streams_natively_on_event_loop_with_async_client(tmp_path, monkeypatch):
+    """Broker proxying uses httpx.AsyncClient on the event loop without threadpool workers."""
+    import threading
+    import zlib
+
+    from geolibre_server_api import broker as broker_mod
+
+    loop_thread_id = threading.get_ident()
+    transport_thread_ids: list[int] = []
+    chunks_emitted = 0
+
+    class _AsyncChunkedStream(httpx.AsyncByteStream):
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = chunks
+
+        async def __aiter__(self):
+            nonlocal chunks_emitted
+            for chunk in self._chunks:
+                chunks_emitted += 1
+                yield chunk
+
+    class _RecordingAsyncTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            transport_thread_ids.append(threading.get_ident())
+            if request.url.path.endswith("/gzip"):
+                compressed = zlib.compress(b"hello-async-gzip")
+                return httpx.Response(
+                    200,
+                    headers={"Content-Encoding": "deflate", "Content-Type": "text/plain"},
+                    stream=_AsyncChunkedStream([compressed[:6], compressed[6:]]),
+                )
+            if request.url.path.endswith("/oversized"):
+                return httpx.Response(
+                    200,
+                    stream=_AsyncChunkedStream([b"x" * 100 for _ in range(10)]),
+                )
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/octet-stream"},
+                stream=_AsyncChunkedStream([b"part1-", b"part2"]),
+            )
+
+    clock = TestClock(1_760_000_000)
+    app = create_app(
+        f"sqlite:///{tmp_path / 'async-broker.db'}",
+        public_url=PUBLIC_URL,
+        storage=FileStorage(str(tmp_path / "objects")),
+        clock=clock.now,
+        broker_transport=_RecordingAsyncTransport(),
+    )
+    assert isinstance(app.state.broker_http, httpx.AsyncClient)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url=PUBLIC_URL,
+    ) as client:
+        acct = await client.post(
+            "/api/accounts", json={"username": "alice", "password": "Password123!"}
+        )
+        assert acct.status_code == 201
+        token = acct.json()["token"]
+
+        cred = await client.post(
+            "/api/broker/credentials",
+            headers=auth_header(token),
+            json=_register_payload(rateLimitPerMinute=50, monthlyCap=50),
+        )
+        assert cred.status_code == 201
+        cid = cred.json()["id"]
+        origin = {"Origin": "https://web.geolibre.app"}
+
+        resp = await client.get(f"/broker/{cid}/tile", headers=origin)
+        assert resp.status_code == 200
+        assert resp.content == b"part1-part2"
+
+        gz_resp = await client.get(f"/broker/{cid}/gzip", headers=origin)
+        assert gz_resp.status_code == 200
+        assert gz_resp.content == b"hello-async-gzip"
+
+        chunks_emitted = 0
+        monkeypatch.setattr(broker_mod, "MAX_PROXY_RESPONSE_BODY_BYTES", 250)
+        too_big = await client.get(f"/broker/{cid}/oversized", headers=origin)
+        assert too_big.status_code == 502
+        assert chunks_emitted < 10
+
+    # Every upstream call executed on the asyncio event-loop thread, never a sync worker thread.
+    assert transport_thread_ids == [loop_thread_id, loop_thread_id, loop_thread_id]
+
+
+@pytest.mark.anyio
+async def test_sync_mock_transport_dispatches_and_closes_off_event_loop(tmp_path):
+    """Injected sync MockTransport handlers, streams, and close() stay off the event loop."""
+    import threading
+
+    loop_thread_id = threading.get_ident()
+    threads: dict[str, int] = {}
+    closed = {"sync_close": False}
+
+    class _SyncStream(httpx.SyncByteStream):
+        def __iter__(self):
+            threads["read"] = threading.get_ident()
+            yield b"hello-sync"
+
+        def close(self) -> None:
+            threads["stream_close"] = threading.get_ident()
+
+    class _ClosingMockTransport(httpx.MockTransport):
+        def close(self) -> None:
+            closed["sync_close"] = True
+            threads["transport_close"] = threading.get_ident()
+            super().close()
+
+    def _sync_handler(_req: httpx.Request) -> httpx.Response:
+        threads["handler"] = threading.get_ident()
+        return httpx.Response(200, stream=_SyncStream())
+
+    clock = TestClock(1_760_000_000)
+    transport = _ClosingMockTransport(_sync_handler)
+    app = create_app(
+        f"sqlite:///{tmp_path / 'sync-mock-broker.db'}",
+        public_url=PUBLIC_URL,
+        storage=FileStorage(str(tmp_path / "objects")),
+        clock=clock.now,
+        broker_transport=transport,
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url=PUBLIC_URL,
+        ) as client:
+            acct = await client.post(
+                "/api/accounts", json={"username": "alice", "password": "Password123!"}
+            )
+            token = acct.json()["token"]
+            cred = await client.post(
+                "/api/broker/credentials",
+                headers=auth_header(token),
+                json=_register_payload(rateLimitPerMinute=50, monthlyCap=50),
+            )
+            cid = cred.json()["id"]
+            resp = await client.get(
+                f"/broker/{cid}/tile", headers={"Origin": "https://web.geolibre.app"}
+            )
+            assert resp.status_code == 200
+            assert resp.content == b"hello-sync"
+
+    assert closed["sync_close"] is True
+    for phase in ("handler", "read", "stream_close", "transport_close"):
+        assert threads[phase] != loop_thread_id, (phase, threads)

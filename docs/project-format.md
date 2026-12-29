@@ -50,9 +50,10 @@ file contents do not change.
 | `widgets`         | array   | Optional Dashboard panel chart widgets (see below); omitted when there are none                              |
 | `appParameters`   | array   | Optional project-level reactive controls (`number`, `select`, `boolean`, `date-range`, `aoi`) driving derived layers in both authoring and `layout=viewer` modes; omitted when empty |
 | `dashboardColumns`| number  | Optional Dashboard widget-grid column count (1-6, default 2); omitted when default                          |
-| `mapLayout`       | object  | Optional multi-map grid (`rows`, `cols`, `syncView`); omitted for a single map                               |
-| `secondaryMapViews` | array | Optional panes past the primary one, each with its own camera and layer visibility; omitted for a single map |
+| `mapLayout`       | object  | Optional multi-map grid (`rows`, `cols`, `syncView`, optional `syncLayers`, optional `emptyCells`: how many of the last cells have no pane); omitted for a single map |
+| `secondaryMapViews` | array | Optional panes past the primary one, each with its own camera, `layerVisibility`, optional `layerStyles` (`opacity`, `fillColor`, `strokeColor`), and optional `layerFilters` (layer id → [quick filters](#layer-object) that pane applies on top of the layer's own, as small multiples do); omitted for a single map |
 | `primaryMapLabel` | string  | Optional label for the primary pane of a multi-map grid                                                      |
+| `overviewMap`     | object  | Optional on-map overview / minimap config (`visible`, `collapsed`, `position`, `width`, `height`, `zoomOffset`, `datasetMode`, `layerIds`, optional `basemapStyleUrl`); omitted when default |
 | `bookmarks`       | array   | Optional saved map views from the Bookmarks panel (see below); omitted when there are none                   |
 | `bookmarkGroups`  | array   | Optional folders the bookmarks are organized into; omitted when there are none                               |
 | `styleLibrary`    | array   | Optional project-scoped Style Manager entries (name, tags, kind, `LayerStyle` subset); omitted when empty    |
@@ -173,18 +174,20 @@ carries no `printLayout` key.
 
 - Title block: `title`, `subtitle`, `titlePlacement`, `titleAlign`. A blank
   `title` follows the project name rather than freezing a copy of it.
-- Page: `paperSize` (`a4`, `a3`, `letter`, `legal`, `tabloid`, `fullhd`, `hd`,
-  `uhd4k`, `square`, `custom`), `orientation`, `customWidth` / `customHeight` /
-  `customUnit` for `custom`, `pageMargin`, `pageBackground`, `panelTheme`
-  (`light` or `dark`), `exportDpi` (`72`, `150` or `300`; the resolution PNG
-  and PDF exports render a paper page at), and the page/map frame colours.
+- Page: `paperSize` (`a4`, `a3`, `a5`, `letter`, `legal`, `tabloid`,
+  `halfletter`, `fullhd`, `hd`, `uhd4k`, `square`, `custom`), `orientation`,
+  `customWidth` / `customHeight` / `customUnit` for `custom`, `pageMargin`,
+  `pageBackground`, `panelTheme` (`light` or `dark`), `exportDpi` (`72`, `150`
+  or `300`; the resolution PNG and PDF exports render a paper page at), and the
+  page/map frame colours.
 - Elements: the `show*` toggles for legend, scale bar, north arrow, footer,
   date, attribution, colorbar, custom legend and info block, with their
   per-element settings.
 - Data blocks: `tableLayerId` / `chartLayerId` name a project layer; a block
   whose layer is missing from the project opens cleared rather than blank.
 - Atlas: `atlasEnabled` plus the coverage layer, extent mode, sorting, filter
-  and filename pattern for the map series.
+  and filename pattern for the map series, and `atlasBooklet` (`none`, or the
+  edge a booklet PDF is bound on: `left` or `right`).
 - Overview map: `showInset`, `insetBasemap` (`positron`, `liberty`, `bright`,
   `dark`, `fiord` or `osm`), `insetZoomOffset` (zoom levels out from the main
   frame's extent, `-12` to `0`), `insetExtentColor`, and `insetBox` (see
@@ -484,11 +487,13 @@ names, as tile and service layers already do. A layer whose data cannot be
 fetched, or whose reference is in neither form, stays in the project, empty,
 with a warning. Saving the project keeps the URL reference rather than
 embedding the downloaded features, unless they were edited in the app, in
-which case the edited features are embedded. Autosave, Project History and
-collaboration snapshots keep the reference the same way, and fetch the data
-again when they are restored. Share and the standalone HTML export, which must work on
-their own, embed the downloaded features. When a layer has both an inline
-`geojson` and a URL, the inline copy is drawn and the URL is not fetched.
+which case the edited features are embedded. Joined and virtual columns do not
+count as edits: they are derived again when the project opens. Autosave, Project
+History and collaboration snapshots keep the reference the same way, and fetch
+the data again when they are restored. Share and the standalone HTML export,
+which must work on their own, embed the downloaded features. When a layer has
+both an inline `geojson` and a URL, the inline copy is drawn and the URL is not
+fetched.
 
 A layer can carry an optional `beforeId`: the id of a style layer to draw it
 below, intended for basemap style layers such as `"highway_minor"` to keep
@@ -527,6 +532,26 @@ shared with a reachable URL and re-fetches the same data when the project is
 opened. For that class of layer the flag hides the copy in the file, not the
 data itself.
 
+A raster opened from a local GeoTIFF has no URL to reload from. When the user
+chooses to embed it, a file save stores the whole file, unchanged, as a base64
+string in the layer's `metadata.embeddedGeoTiff`. `metadata.rasterSource` is
+`"file"` for these layers, and `sourcePath` holds the original file name. On
+open the app decodes the string and restores the raster with its saved settings.
+
+- The embedded GeoTIFFs of one project may total 64 MiB before encoding. They
+  count in layer order, and a layer past the limit opens without its data.
+- A value that is not valid base64, or does not start with a TIFF or BigTIFF
+  header, is ignored and reported like any local raster that cannot be reopened.
+- The key is optional. Older versions of the app and other readers can ignore
+  it: the layer then behaves as a local raster whose file is missing.
+- A project opened from a URL may be at most 25 MiB, so one with larger embedded
+  rasters has to be opened as a file.
+- Shared projects, collaboration sessions, HTML exports made in the app,
+  templates, offline packages and Layer Library entries never carry it. An
+  embedding page (including the Jupyter widget) gets back only the embedded
+  rasters that it supplied itself. A project file sent directly does, so
+  opening one hands its bytes to the same decoder that reads remote COGs.
+
 `capabilities` describes the layer, and the app enforces it in the UI; it is not
 an access-control mechanism on its own. For PostGIS tables served through the
 sidecar, `capabilities.view` can reference a server-stored **saved view
@@ -550,9 +575,9 @@ authentication, and use database roles/grants whenever a user holds a direct
 libpq DSN (the sidecar accepts the connection string from the client and holds
 no database credentials of its own).
 
-For WFS GetFeature and GeoJSON URL layers, `metadata.refresh` can persist an
-optional auto-refresh interval. `intervalMs` can be any positive interval in
-milliseconds:
+For WFS GetFeature, GeoJSON URL, and delimited text URL layers,
+`metadata.refresh` can persist an optional auto-refresh interval. `intervalMs`
+can be any positive interval in milliseconds:
 
 ```json
 {
@@ -617,6 +642,32 @@ the file changes on disk:
 
 The key is omitted when watching is off, and it has no effect off the desktop
 host (the browser cannot watch a local filesystem path).
+
+A layer of wind arrows from the Dynamical plugin is a `geojson` point layer.
+`metadata.dynamicalArrows` says which wind its arrows show:
+
+```json
+{
+  "metadata": {
+    "viewportLoading": true,
+    "bounds": [-180, -90, 180, 90],
+    "dynamicalArrows": {
+      "dataset": "noaa-gfs-forecast",
+      "variable": "wind_u_10m",
+      "slice": { "init_time": 1766577600000, "lead_time": 21600 }
+    }
+  }
+}
+```
+
+`dataset` is an id from dynamical.org's catalog and `variable` the wind's first
+component. `slice` has the step along each dimension besides the two of the map,
+as the archive's own value: milliseconds since 1970 for a time, seconds for a lead
+time. As the map moves, GeoLibre replaces the layer's `geojson` with the arrows of
+the new view and records which ones it has under `drawn`; leave that key out when
+writing a project by hand. `"moving": true` beside `dataset` asks for moving lines
+in place of the arrows, on maps that can draw them. Without `dynamicalArrows` it is
+a plain point layer.
 
 A layer may carry persistent attribute joins (Layer properties → Joins): live
 left joins that materialize columns from another layer's attribute table —
@@ -777,7 +828,8 @@ popup, and whether a hover tooltip follows the pointer:
         "label": "Population",
         "kind": "number",
         "format": { "thousands": true, "suffix": " people" },
-        "hover": true
+        "hover": true,
+        "rank": "highest"
       },
       { "field": "region", "label": "Region" },
       { "field": "homepage", "kind": "link", "format": { "linkLabel": "City website" } }
@@ -799,6 +851,20 @@ inline `data:image/*;base64` values as thumbnails), `text`, `number`, `date`,
 `linkLabel`. `hover: true` on a field puts it in the tooltip's short subset; a
 tooltip with no flagged field shows the title alone, or nothing when the title
 is just the layer name.
+
+`rank` on a `number` field adds where the feature's value stands among the
+layer's features under the value in the click popup, such as "12th highest of
+67": `"highest"` makes the largest value 1st and `"lowest"` the smallest.
+Features that share a value share a place, and a feature with no number in the
+field is left out of the ranking and its count. The rank is worked out from the
+layer's own features when the popup opens, so it reads a layer whose features
+GeoLibre holds. It is ignored on a layer drawn from vector tiles or a DuckDB
+query layer rendered by deck.gl (a SQL Workspace result is GeoJSON and ranks),
+on one that loads only the features in view (`metadata.viewportLoading`, an
+ArcGIS feature layer on the MapLibre map or a layer of wind arrows), on a field
+of any other `kind`, and in the hover tooltip. It counts every feature the layer
+holds, including ones a filter currently hides; for a layer whose download
+stopped at its feature limit, those are the features that loaded.
 
 `maxWidth` (288-1200) is how wide the click popup may draw and `imageHeight`
 (40-1200) how tall an `image` field's thumbnail may draw inside it, both in CSS

@@ -21,6 +21,8 @@ import {
   leadingDebounce,
   trimHistoryBySize,
 } from "../history";
+import { applyJoinsToLayer } from "../joins";
+import { isFetchedGeoJson } from "../remote-geojson";
 import { scrubPrintLayoutForLayers } from "../print-layout-config";
 import { getRegionalBasemapByStyleUrl } from "../regional-basemaps";
 import {
@@ -30,6 +32,7 @@ import {
   type LayerGroup,
 } from "../types";
 import {
+  hasLayerVectorData,
   materializeLayerGeoJson,
   pruneVectorDatasets,
   resolveLayerGeoArrow,
@@ -42,7 +45,11 @@ import {
   getHistoryLayerPatch,
   type VectorFeaturePatch,
 } from "../vector-diff";
-import { scrubAttributeTableDrafts, scrubSecondaryPaneLayerVisibility } from "./layer-removal";
+import {
+  scrubAttributeTableDrafts,
+  scrubOverviewMapLayerRefs,
+  scrubSecondaryPaneLayerVisibility,
+} from "./layer-removal";
 import { IDENTIFY_ALL_LAYERS_ID, identifyStateWithoutLayers } from "./session-slice";
 import type { AppState } from "./types";
 
@@ -129,6 +136,27 @@ function notifyProjectRestoreHistory(): void {
 export function subscribeProjectRestoreHistory(listener: () => void): () => void {
   projectRestoreHistoryListeners.add(listener);
   return () => projectRestoreHistoryListeners.delete(listener);
+}
+
+const historyStepListeners = new Set<(layersBefore: readonly GeoLibreLayer[]) => void>();
+
+/**
+ * Be told of each {@link undo} and {@link redo} once it is applied, to put back
+ * what is no edit. A step restores whole layers the way they were recorded, so
+ * it also takes back what {@link runQuietly} has written to them since.
+ *
+ * Not called for a whole-project restore, or while a {@link HistoryDelegate} is
+ * installed.
+ *
+ * @param listener - Gets the layers as they were before the step. It must write
+ *   with `runQuietly`, since a recorded change would clear the redo stack.
+ * @returns A function that removes the listener.
+ */
+export function subscribeHistoryStep(
+  listener: (layersBefore: readonly GeoLibreLayer[]) => void,
+): () => void {
+  historyStepListeners.add(listener);
+  return () => historyStepListeners.delete(listener);
 }
 
 /**
@@ -498,6 +526,166 @@ function rehydrateBoundaryDeltasIfNeeded(
   return pastExpanded;
 }
 
+/**
+ * Repeat on `target` the change that turned `before` into `after`. A field in
+ * which `target` already differs from `before` keeps its own value, unless the
+ * change removed that field.
+ */
+function repeatChange<T extends object>(target: T, before: T, after: T): T {
+  if (before === after) return target;
+  const next = { ...target };
+  for (const key of Object.keys({ ...before, ...after }) as (keyof T)[]) {
+    if (!(key in after)) delete next[key];
+    else if (before[key] !== after[key] && shallow(target[key], before[key])) {
+      next[key] = after[key];
+    }
+  }
+  return next;
+}
+
+/** What a layer's joined and virtual columns are made from, to compare with `shallow`. */
+function derivedColumnInputs(layer: GeoLibreLayer, layers: readonly GeoLibreLayer[]): unknown[] {
+  const joinTables = (layer.joins ?? []).map(({ joinLayerId }) => {
+    const table = layers.find(({ id }) => id === joinLayerId);
+    return table?.geojson ?? table?.datasetId ?? table?.geoarrow;
+  });
+  return [layer.joins, layer.virtualFields, ...joinTables];
+}
+
+/**
+ * Hand features that loaded in behind the project to the undo and redo steps
+ * recorded while their layer still had none, so that restoring such a step does
+ * not empty the layer. An empty collection, which a stream starts from, counts
+ * as loaded.
+ *
+ * A step that holds the layer with the same `source` gets them, along with
+ * whatever else the load changed on the layer. It shares the live layer's
+ * collection, which takes no extra memory, unless its joins, virtual fields or
+ * join tables are others. Then it gets a copy without the joined columns, which
+ * {@link applyMissingJoins} adds when the step is restored.
+ *
+ * @param layersBefore - The live layers as they were before the change.
+ */
+function addLateFeaturesToHistory(
+  layersBefore: readonly GeoLibreLayer[],
+  replaceFetched = false,
+): void {
+  const { getState, temporal } = boundStore();
+  const { pastStates, futureStates } = temporal.getState();
+  if (pastStates.length === 0 && futureStates.length === 0) return;
+
+  const live = getState().layers;
+  const arrived: {
+    before: GeoLibreLayer;
+    after: GeoLibreLayer;
+    replacingFetched: boolean;
+    loadedInputs: unknown[];
+    // The copy for steps with other join tables, shared by those with the same definitions.
+    unjoined: { from: GeoLibreLayer; to: GeoLibreLayer } | null;
+  }[] = [];
+  for (const before of layersBefore) {
+    const replacingFetched = replaceFetched && isFetchedGeoJson(before.geojson);
+    if (hasLayerVectorData(before) && !replacingFetched) continue;
+    const after = live.find(({ id }) => id === before.id);
+    if (!after || !hasLayerVectorData(after)) continue;
+    if (replacingFetched && after.geojson === before.geojson) continue;
+    arrived.push({
+      before,
+      after,
+      replacingFetched,
+      loadedInputs: derivedColumnInputs(before, live),
+      unjoined: null,
+    });
+  }
+  if (arrived.length === 0) return;
+
+  const arrivedById = new Map(arrived.map((entry) => [entry.before.id, entry]));
+  let anyChanged = false;
+  const fill = (states: Partial<HistoryState>[]): Partial<HistoryState>[] => {
+    let stackChanged = false;
+    const nextStates = states.map((state) => {
+      const layers = state.layers;
+      if (!layers || layers.length === 0) return state;
+      let stateChanged = false;
+      const nextLayers = layers.map((layer) => {
+        const arrival = arrivedById.get(layer.id);
+        if (!arrival) return layer;
+        const { before, after, replacingFetched, loadedInputs } = arrival;
+        if (!shallow(layer.source, before.source)) return layer;
+        if (getHistoryLayerPatch(layer)) return layer;
+        const canReplace = replacingFetched
+          ? !hasLayerVectorData(layer) || isFetchedGeoJson(layer.geojson)
+          : !hasLayerVectorData(layer);
+        if (!canReplace) return layer;
+
+        let from = before;
+        let to = after;
+        if (!shallow(derivedColumnInputs(layer, layers), loadedInputs)) {
+          const { joins, virtualFields } = layer;
+          if (
+            !arrival.unjoined ||
+            arrival.unjoined.from.joins !== joins ||
+            arrival.unjoined.from.virtualFields !== virtualFields
+          ) {
+            arrival.unjoined = {
+              from: { ...before, joins, virtualFields },
+              to: applyJoinsToLayer(after, [], joins ?? [], virtualFields ?? []),
+            };
+          }
+          from = arrival.unjoined.from;
+          to = arrival.unjoined.to;
+        }
+        if (replacingFetched && layer.geojson !== from.geojson) {
+          from = { ...from, geojson: layer.geojson };
+        }
+        stateChanged = true;
+        return layer === from
+          ? to
+          : {
+              ...repeatChange(layer, from, to),
+              metadata: repeatChange(layer.metadata, before.metadata, after.metadata),
+            };
+      });
+      if (!stateChanged) return state;
+      stackChanged = true;
+      return { ...state, layers: nextLayers };
+    });
+    if (!stackChanged) return states;
+    anyChanged = true;
+    return nextStates;
+  };
+
+  const nextPast = fill(pastStates);
+  const nextFuture = fill(futureStates);
+  if (anyChanged) {
+    temporal.setState({ pastStates: nextPast, futureStates: nextFuture });
+  }
+}
+
+/**
+ * Add the joined columns a restored step lacks because the features of the join
+ * table, or of the layer itself, only reached it later (see
+ * {@link addLateFeaturesToHistory}).
+ */
+function applyMissingJoins(): void {
+  const { layers, setLayerJoins } = boundStore().getState();
+  const lacking = layers.filter(
+    (layer) =>
+      hasLayerVectorData(layer) &&
+      layer.joins?.some(
+        ({ enabled, joinLayerId, stats }) =>
+          enabled !== false &&
+          !stats &&
+          joinLayerId !== layer.id &&
+          hasLayerVectorData(layers.find(({ id }) => id === joinLayerId)),
+      ),
+  );
+  if (lacking.length === 0) return;
+  withoutHistory(() => {
+    for (const { id, joins } of lacking) setLayerJoins(id, joins ?? []);
+  });
+}
+
 /** Collect all datasetIds still reachable from live layers or undo/redo history and prune the rest. */
 function reclaimUnreferencedVectorDatasets(): void {
   const store = boundStore();
@@ -634,8 +822,19 @@ export function createHistoryOptions(): ZundoOptions<AppState, HistoryState> {
  * untracked grid layout; the Print Layout composer keeps a local copy it
  * writes back), so they are scrubbed the way deleting the layer would have
  * scrubbed them.
+ *
+ * @param before - The state before the step.
  */
-function finishHistoryStep(previousBasemapStyleUrl: string): void {
+function finishHistoryStep(before: AppState): void {
+  // First, so that the selection is checked against the features that stay.
+  historyStepListeners.forEach((listener) => {
+    try {
+      listener(before.layers);
+    } catch (error) {
+      // The step is applied already, so what follows must run in any case.
+      console.error("Could not follow a step of the undo history.", error);
+    }
+  });
   const s = boundStore().getState();
   const layerIds = new Set(s.layers.map((layer) => layer.id));
   const danglingPaneIds = new Set<string>();
@@ -643,8 +842,13 @@ function finishHistoryStep(previousBasemapStyleUrl: string): void {
     for (const id of Object.keys(pane.layerVisibility)) {
       if (!layerIds.has(id)) danglingPaneIds.add(id);
     }
+    for (const id of Object.keys({ ...pane.layerStyles, ...pane.layerFilters })) {
+      if (!layerIds.has(id)) danglingPaneIds.add(id);
+    }
   }
   const secondaryMapViews = scrubSecondaryPaneLayerVisibility(s.secondaryMapViews, danglingPaneIds);
+  const danglingOverviewIds = s.overviewMap.layerIds.filter((id) => !layerIds.has(id));
+  const overviewMap = scrubOverviewMapLayerRefs(s.overviewMap, danglingOverviewIds);
   const printLayout = scrubPrintLayoutForLayers(s.printLayout, layerIds);
   // Drafts are not undoable, so a step that removes a layer would otherwise
   // leave its drafts behind with no table to resolve them in.
@@ -685,8 +889,13 @@ function finishHistoryStep(previousBasemapStyleUrl: string): void {
     s.ui.perFeatureExportLayerId && !layerIds.has(s.ui.perFeatureExportLayerId)
       ? null
       : s.ui.perFeatureExportLayerId;
+  const similarFeaturesReference =
+    s.ui.similarFeaturesReference && !layerIds.has(s.ui.similarFeaturesReference.layerId)
+      ? null
+      : s.ui.similarFeaturesReference;
   const uiChanged =
     attributeTableDrafts !== s.ui.attributeTableDrafts ||
+    similarFeaturesReference !== s.ui.similarFeaturesReference ||
     selectByExpressionLayerId !== s.ui.selectByExpressionLayerId ||
     selectByLocationLayerId !== s.ui.selectByLocationLayerId ||
     loadEditorFeaturesLayerId !== s.ui.loadEditorFeaturesLayerId ||
@@ -695,6 +904,7 @@ function finishHistoryStep(previousBasemapStyleUrl: string): void {
     ...comparePinPatch,
     ...identifyPatch,
     ...(secondaryMapViews !== s.secondaryMapViews ? { secondaryMapViews } : {}),
+    ...(overviewMap !== s.overviewMap ? { overviewMap } : {}),
     ...(printLayout !== s.printLayout ? { printLayout } : {}),
     ...(uiChanged
       ? {
@@ -705,6 +915,7 @@ function finishHistoryStep(previousBasemapStyleUrl: string): void {
             selectByLocationLayerId,
             loadEditorFeaturesLayerId,
             perFeatureExportLayerId,
+            similarFeaturesReference,
           },
         }
       : {}),
@@ -763,7 +974,7 @@ function finishHistoryStep(previousBasemapStyleUrl: string): void {
   const restoredEllipsoidId =
     getPlanetaryBasemapByStyleUrl(s.basemapStyleUrl)?.ellipsoidId ?? DEFAULT_ELLIPSOID_ID;
   const ellipsoidPatch =
-    s.basemapStyleUrl !== previousBasemapStyleUrl &&
+    s.basemapStyleUrl !== before.basemapStyleUrl &&
     s.preferences.map.ellipsoidId !== restoredEllipsoidId
       ? {
           preferences: {
@@ -793,6 +1004,7 @@ function finishHistoryStep(previousBasemapStyleUrl: string): void {
   // The basemap is tracked, so recording this correction as an edit would
   // clear the redo stack and leave the regional basemap one undo step back.
   if (basemapPatch.basemapStyleUrl) withoutHistory(() => boundStore().setState(basemapPatch));
+  applyMissingJoins();
   // The setState above must not leave a coalesce window open for the next edit.
   cancelHistoryCoalesce();
 }
@@ -834,12 +1046,12 @@ export function undo(): void {
   }
   if (temporal.pastStates.length === 0) return; // nothing to undo; stay clean
   cancelHistoryCoalesce(); // break any in-flight burst so the next edit records
-  const previousBasemapStyleUrl = boundStore().getState().basemapStyleUrl;
-  const patches = hydrateTopHistoryEntry("pastStates", "inverse", boundStore().getState().layers);
+  const before = boundStore().getState();
+  const patches = hydrateTopHistoryEntry("pastStates", "inverse", before.layers);
   if (patches === null) return;
   temporal.undo();
   compactTopStackWithPatches("futureStates", patches);
-  finishHistoryStep(previousBasemapStyleUrl);
+  finishHistoryStep(before);
 }
 
 /** Step the history forward one entry and mark the project dirty. */
@@ -874,34 +1086,53 @@ export function redo(): void {
   }
   if (temporal.futureStates.length === 0) return; // nothing to redo; stay clean
   cancelHistoryCoalesce(); // break any in-flight burst so the next edit records
-  const previousBasemapStyleUrl = boundStore().getState().basemapStyleUrl;
-  const patches = hydrateTopHistoryEntry("futureStates", "forward", boundStore().getState().layers);
+  const before = boundStore().getState();
+  const patches = hydrateTopHistoryEntry("futureStates", "forward", before.layers);
   if (patches === null) return;
   temporal.redo();
   compactTopStackWithPatches("pastStates", patches);
-  finishHistoryStep(previousBasemapStyleUrl);
+  finishHistoryStep(before);
+}
+
+/** Options for {@link withoutHistory} and {@link runQuietly}. */
+export interface WithoutHistoryOptions {
+  /**
+   * Also update undo/redo snapshots that still hold an unedited fetched
+   * collection (`isFetchedGeoJson`) replaced by this write, so undoing an
+   * unrelated edit does not revert to the earlier opening fetch.
+   */
+  replaceFetched?: boolean;
 }
 
 /** Nesting depth for {@link withoutHistory} so inner calls never resume prematurely. */
 let withoutHistoryDepth = 0;
+let withoutHistoryReplaceFetched = false;
 
 /**
  * Apply a store change that is not the user's (data loading in behind a
- * project) without recording an undo step for it. The history stays as it
- * was, so undo neither takes the change back out nor loses earlier steps.
+ * project) without recording an undo step for it or losing earlier steps.
+ * Features that load into a layer which had none stay when an earlier step is
+ * undone (see {@link addLateFeaturesToHistory}). Other changes do not: undoing
+ * an earlier step restores the layers as they were, for example with the
+ * features from before a refresh.
  *
  * @param change - The store updates to apply.
+ * @param options - Optional backfill controls.
  */
-export function withoutHistory(change: () => void): void {
+export function withoutHistory(change: () => void, options?: WithoutHistoryOptions): void {
   const isOutermost = withoutHistoryDepth === 0;
+  let layersBefore: GeoLibreLayer[] = [];
   let beforeGeojsonById: Map<string, FeatureCollection> | null = null;
   if (isOutermost) {
     cancelHistoryCoalesce(); // a burst left open would record this change
+    withoutHistoryReplaceFetched = false;
+    layersBefore = boundStore().getState().layers;
     beforeGeojsonById = new Map();
-    for (const layer of boundStore().getState().layers) {
+    for (const layer of layersBefore) {
       if (layer.geojson) beforeGeojsonById.set(layer.id, layer.geojson);
     }
   }
+  if (options?.replaceFetched) withoutHistoryReplaceFetched = true;
   withoutHistoryDepth += 1;
   const temporal = boundStore().temporal.getState();
   if (isOutermost) {
@@ -915,14 +1146,31 @@ export function withoutHistory(change: () => void): void {
         if (rehydrateBoundaryDeltasIfNeeded(beforeGeojsonById)) {
           pruneHistoryBySize();
         }
+        addLateFeaturesToHistory(layersBefore, withoutHistoryReplaceFetched);
       }
     } finally {
       withoutHistoryDepth -= 1;
       if (withoutHistoryDepth === 0) {
+        withoutHistoryReplaceFetched = false;
         temporal.resume();
       }
     }
   }
+}
+
+/**
+ * Apply a store change that is no edit, such as features loading in behind a
+ * project: without an undo step (see {@link withoutHistory}), and without
+ * making an unchanged project count as changed.
+ *
+ * @param change - The store updates to apply.
+ * @param options - Optional backfill controls forwarded to {@link withoutHistory}.
+ */
+export function runQuietly(change: () => void, options?: WithoutHistoryOptions): void {
+  const { isDirty } = boundStore().getState();
+  withoutHistory(change, options);
+  // In the same turn, so nothing renders with it set.
+  if (!isDirty) boundStore().setState({ isDirty: false });
 }
 
 /**

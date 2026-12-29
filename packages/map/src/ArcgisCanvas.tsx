@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import {
   applyGroupEffects,
+  applySecondaryPaneOverrides,
   createPointerElevationResolver,
   effectiveLayerRenderState,
   getActiveEllipsoid,
@@ -10,8 +11,10 @@ import {
   resolvePopupMaxWidth,
   useAppStore,
   type MapProjection,
+  type MapViewState,
 } from "@geolibre/core";
 import type { BuiltInMapControl, MapEngine } from "./map-engine";
+import { notifyMapDisplayCrsChange } from "./active-map-crs";
 import type { MapDiagnosticEvent } from "./map-diagnostic";
 import {
   attachFeatureSelection,
@@ -165,8 +168,9 @@ export function ArcgisCanvas({
     const element = document.createElement("div");
     element.className = "absolute inset-0";
     container.current?.prepend(element);
+    const retiringViews = retiring.current;
     const retire = () => {
-      for (const old of retiring.current.splice(0)) {
+      for (const old of retiringViews.splice(0)) {
         old.engine.destroy();
         old.element.remove();
       }
@@ -454,14 +458,16 @@ export function ArcgisCanvas({
               !previous ||
               next.layers !== previous.layers ||
               next.layerGroups !== previous.layerGroups ||
-              targetPane?.layerVisibility !== previousPane?.layerVisibility
+              next.mapLayout.syncLayers !== previous.mapLayout.syncLayers ||
+              targetPane?.layerVisibility !== previousPane?.layerVisibility ||
+              targetPane?.layerStyles !== previousPane?.layerStyles ||
+              targetPane?.layerFilters !== previousPane?.layerFilters
             ) {
-              const layers = targetPane
-                ? next.layers.map((layer) => ({
-                    ...layer,
-                    visible: targetPane.layerVisibility[layer.id] ?? layer.visible,
-                  }))
-                : next.layers;
+              const layers = applySecondaryPaneOverrides(
+                next.layers,
+                targetPane,
+                Boolean(next.mapLayout.syncLayers),
+              );
               current.syncLayers(applyGroupEffects(layers, next.layerGroups));
             }
             if (
@@ -470,7 +476,7 @@ export function ArcgisCanvas({
               targetPane?.view !== previousPane?.view ||
               next.mapLayout.syncView !== previous.mapLayout.syncView
             ) {
-              current.applyView(
+              void current.applyView(
                 viewId && !next.mapLayout.syncView
                   ? (targetPane?.view ?? next.mapView)
                   : next.mapView,
@@ -609,6 +615,21 @@ export function ArcgisCanvas({
             { sync: true },
           ),
         );
+        const reportView = (byUser: boolean) => {
+          if (applying || cancelled || !settled || !mapView.ready) return;
+          // While presenting a story map the presenter owns the camera;
+          // its chapter flights must not overwrite the saved project view.
+          if (useAppStore.getState().ui.storymapPresenting) return;
+          const next = useAppStore.getState(),
+            camera = current.readView();
+          // Shared view first (as the other canvases do), so a synchronized
+          // pane never reads the changed pane against a stale `mapView`.
+          if (!viewId || next.mapLayout.syncView) next.setMapView(camera, byUser);
+          if (viewId) next.setSecondaryMapView(viewId, camera, byUser);
+          // A MapView reports null, which clears a value an earlier
+          // renderer (or scene) left in the status bar.
+          else next.setCameraAltitude(current.readCameraAltitude());
+        };
         // `stationary` flips true at the end of every pan, zoom and rotation,
         // which is the SDK's `moveend`.
         handles.push(
@@ -617,19 +638,7 @@ export function ArcgisCanvas({
             () => {
               const byUser = userMove;
               userMove = false;
-              if (applying || cancelled || !settled || !mapView.ready) return;
-              // While presenting a story map the presenter owns the camera;
-              // its chapter flights must not overwrite the saved project view.
-              if (useAppStore.getState().ui.storymapPresenting) return;
-              const next = useAppStore.getState(),
-                camera = current.readView();
-              // Shared view first (as the other canvases do), so a synchronized
-              // pane never reads the changed pane against a stale `mapView`.
-              if (!viewId || next.mapLayout.syncView) next.setMapView(camera, byUser);
-              if (viewId) next.setSecondaryMapView(viewId, camera, byUser);
-              // A MapView reports null, which clears a value an earlier
-              // renderer (or scene) left in the status bar.
-              else next.setCameraAltitude(current.readCameraAltitude());
+              reportView(byUser);
             },
           ),
         );
@@ -875,6 +884,7 @@ export function ArcgisCanvas({
             identify.click({ x: event.x, y: event.y });
           }),
         );
+        let opened: MapViewState | null = null;
         void mapView
           .when()
           .then(() => {
@@ -882,6 +892,7 @@ export function ArcgisCanvas({
             if (!viewId) setIdentifyCursor(Boolean(useAppStore.getState().identifyLayerId));
             restoreTerrain();
             const latest = useAppStore.getState();
+            opened = latest.mapView;
             const pane = latest.secondaryMapViews.find((p) => p.id === viewId);
             return current.settleView(
               viewId && !latest.mapLayout.syncView
@@ -893,7 +904,14 @@ export function ArcgisCanvas({
             if (cancelled) return;
             settled = true;
             if (!viewId) useAppStore.getState().setCameraAltitude(current.readCameraAltitude());
-            if (engineRef) engineRef.current = current;
+            if (engineRef) {
+              engineRef.current = current;
+              notifyMapDisplayCrsChange();
+            }
+            // The view may have arrived before anything listened, which leaves
+            // the extent of another window or renderer in the store. A camera
+            // set there meanwhile is one the view still moves to and reports.
+            if (!viewId && useAppStore.getState().mapView === opened) reportView(false);
             setReady(true);
             readyCallback.current?.();
             // A flat map is one click away from a globe; fetch the 3D modules
@@ -989,9 +1007,9 @@ export function ArcgisCanvas({
         // view has drawn (or the canvas unmounts).
         // Newer frames above older ones when switches overlap, all below the
         // error banner (z-10).
-        element.style.zIndex = String(Math.min(9, retiring.current.length + 1));
+        element.style.zIndex = String(Math.min(9, retiringViews.length + 1));
         element.style.pointerEvents = "none";
-        retiring.current.push({ element, engine });
+        retiringViews.push({ element, engine });
       } else element.remove();
     };
   }, [apiKey, viewId, engineRef, sceneMode, wkid]);

@@ -1,4 +1,5 @@
 import {
+  hasLayerVectorData,
   isStyleLibraryTargetLayer,
   styleValue,
   supportsServerSavedViews,
@@ -23,13 +24,14 @@ import { importedStyleNote, type ImportedStyleNote } from "../../../lib/style-im
 import { AttributeFormSection } from "../AttributeFormSection";
 import { EditorTrackingSection } from "../EditorTrackingSection";
 import { LayerJoinsSection } from "../LayerJoinsSection";
-import { PasteStyleDialog } from "../PasteStyleDialog";
+import { LazyDialogMount, PasteStyleDialog } from "../../layout/toolbar/LazyDialogs";
 import { PopupSection } from "../PopupSection";
 import { FloorPickerSection } from "../../floor-picker/FloorPickerSection";
 import { QuickFiltersSection } from "../QuickFiltersSection";
 import { SavedViewSection } from "../SavedViewSection";
 import { VirtualFieldsSection } from "../VirtualFieldsSection";
 import { STYLE_PANEL_ASIDE_CLASS, STYLE_PANEL_SCROLL_CLASS } from "./constants";
+import { BivariateCartographySection } from "./BivariateCartographySection";
 import { DiagramSection } from "./DiagramSection";
 import { Elevation3dControls } from "./Elevation3dControls";
 import { ExtrusionControls } from "./ExtrusionControls";
@@ -482,6 +484,15 @@ export function VectorStylePanel({
                   {diagramControls}
                 </>
               )}
+              {hasVectorPaintControls && layer.geojson && numericPropertyOptions.length >= 2 && (
+                <>
+                  <Separator />
+                  <BivariateCartographySection
+                    layer={layer}
+                    numericPropertyOptions={numericPropertyOptions}
+                  />
+                </>
+              )}
               {showGeneratorControls && (
                 <>
                   <Separator />
@@ -548,11 +559,14 @@ export function VectorStylePanel({
               <AttributeFormSection key={`af-${layer.id}`} layer={layer} />
             </>
           ) : null}
-          {/* The Popup designer reads the layer's field profile to offer the
-              fields, so like the sections above it needs the features in the
-              store. Keyed by layer so a half-edited expression never carries
-              over to the next layer. */}
-          {layer.geojson ? (
+          {/* The Popup designer offers the layer's attribute fields and ranks a
+              value among its features, so it needs the layer to hold its own
+              features. It only reads them, so unlike the sections around it
+              they need not be in the store: a large import, which keeps them
+              out of it as a GeoArrow batch, is designed here too. Keyed by
+              layer so a half-edited expression never carries over to the
+              next layer. */}
+          {hasLayerVectorData(layer) ? (
             <>
               <Separator />
               <PopupSection key={`popup-${layer.id}`} layer={layer} />
@@ -590,20 +604,22 @@ export function VectorStylePanel({
               : t("style.footerMaplibre")}
       </p>
       {expressionBuilderDialog}
-      <PasteStyleDialog
-        open={pasteStyleOpen}
-        onOpenChange={setPasteStyleOpen}
-        onApply={(imported) => {
-          // Merge onto the store's current style, not the one this render closed over: the box can
-          // sit open while the panel's own controls edit the same layer. The layer *identity* is
-          // safe to close over, because a change of selection closes the dialog above.
-          const latest = useAppStore.getState().layers.find((c) => c.id === layer.id);
-          // Removed while the box was open — nothing to style.
-          if (!latest) return;
-          updateLayer(layer.id, { style: imported.apply(latest.style) });
-          setPasteStyleNotice(importedStyleNote(t, imported.warnings));
-        }}
-      />
+      <LazyDialogMount open={pasteStyleOpen}>
+        <PasteStyleDialog
+          open={pasteStyleOpen}
+          onOpenChange={setPasteStyleOpen}
+          onApply={(imported) => {
+            // Merge onto the store's current style, not the one this render closed over: the box can
+            // sit open while the panel's own controls edit the same layer. The layer *identity* is
+            // safe to close over, because a change of selection closes the dialog above.
+            const latest = useAppStore.getState().layers.find((c) => c.id === layer.id);
+            // Removed while the box was open — nothing to style.
+            if (!latest) return;
+            updateLayer(layer.id, { style: imported.apply(latest.style) });
+            setPasteStyleNotice(importedStyleNote(t, imported.warnings));
+          }}
+        />
+      </LazyDialogMount>
     </aside>
   );
 }

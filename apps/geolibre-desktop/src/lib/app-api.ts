@@ -19,17 +19,23 @@ import {
   rebaseImportedDocumentLayer,
   useAppStore,
   type AppState,
+  type LayerCapabilities,
+  type LayerCapabilityFlags,
+  type LayerPopupConfig,
   explainS3ReadError,
   isCredentialedS3Url,
   resolveReadableUrl,
+  type ZarrLayerSelector,
 } from "@geolibre/core";
 import type { CesiumEngine, getPrimaryCesiumControlHost, MapEngine } from "@geolibre/map";
 import type * as GeoLibrePlugins from "@geolibre/plugins";
 import type {
   GeoLibreActiveMapTool,
+  GeoLibreAddLayerFromLibraryOptions,
   GeoLibreCogLayerOptions,
   GeoLibreCogRenderEngine,
   GeoLibreControlPanelId,
+  GeoLibreLayerLibraryItem,
   GeoLibreMeasureOptions,
   GeoLibreMinimapOptions,
   GeoLibrePMTilesLayerOptions,
@@ -52,6 +58,7 @@ import type {
   TemporalLayerAdapter,
 } from "@geolibre/plugins";
 import { GEO_EDITOR_PLUGIN_ID } from "@geolibre/plugins/plugin-ids";
+import { PLUGIN_API_VERSION, PluginApiIncompatibleError } from "@geolibre/plugins/runtime";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { readDir, readFile } from "@tauri-apps/plugin-fs";
@@ -67,6 +74,8 @@ import type { buildProjectEgressSnapshot } from "./build-project-snapshot";
 import { abortReason, untilAborted } from "./abortable";
 import { cogEngineDefaults } from "./cog-render-engine";
 import { appendDiagnostic } from "./diagnostics";
+import { addLayerFromLibraryEntry } from "./add-library-layer";
+import { waitForDeploymentLayerLibrary } from "./deployment-layer-library";
 import { createExternalNativeStoreLayer } from "./external-native-layer";
 import {
   readPluginAssetForLoadedPlugin,
@@ -93,6 +102,7 @@ import { createPluginHttpSend, createPluginNativeFetch } from "./plugin-native-f
 import { authorizeInPopup, getPluginOAuthRedirectUri } from "./plugin-oauth";
 import { openProjectFromUrlForPlugin } from "./plugin-open-project";
 import { addPluginIcebergLayer } from "./plugin-iceberg-layer";
+import type { PluginRecordingOwner, startPluginMapRecording } from "./plugin-map-recording";
 import { addPluginPMTilesLayer } from "./plugin-pmtiles-layer";
 import { addPluginPointCloudLayer } from "./plugin-point-cloud-layer";
 import {
@@ -198,6 +208,8 @@ export interface AppApiHost extends Pick<
     ownerPluginId: string,
     layers: Parameters<NonNullable<GeoLibrePlugins.GeoLibreAppAPI["setDeckLayers"]>>[0],
   ) => void;
+  /** Records the map for one plugin (see `lib/plugin-map-recording`). */
+  startPluginMapRecording: typeof startPluginMapRecording;
   /** Metadata needed to decide whether the edit session supports the engine. */
   maplibreGeoEditorPlugin: Parameters<PluginsModule["isPluginEngineSupported"]>[0];
   /** The shared plugin manager, for `activatePlugin`/`deactivatePlugin`. */
@@ -232,6 +244,31 @@ export interface AppApiHost extends Pick<
   ) => ReturnType<CesiumEngine["getCesiumScene"]>;
   /** The control host of a Cesium-primary map, used when no 2D engine is mounted. */
   getPrimaryCesiumControlHost: typeof getPrimaryCesiumControlHost;
+}
+
+const LAYER_CAPABILITY_FLAG_KEYS = [
+  "query",
+  "create",
+  "update",
+  "delete",
+  "export",
+] as const satisfies readonly (keyof LayerCapabilityFlags)[];
+
+function validateLayerCapabilityFlags(capabilities: unknown): Partial<LayerCapabilityFlags> {
+  if (typeof capabilities !== "object" || capabilities === null || Array.isArray(capabilities)) {
+    throw new Error("setLayerCapabilities: capabilities must be an object.");
+  }
+  const record = capabilities as Record<string, unknown>;
+  const flags: Partial<LayerCapabilityFlags> = {};
+  for (const key of LAYER_CAPABILITY_FLAG_KEYS) {
+    const value = record[key];
+    if (value === undefined) continue;
+    if (typeof value !== "boolean") {
+      throw new Error(`setLayerCapabilities: capabilities.${key} must be a boolean.`);
+    }
+    flags[key] = value;
+  }
+  return flags;
 }
 
 const RASTER_PROXY_PATH = "/__geolibre_raster_proxy";
@@ -313,6 +350,7 @@ export function createAppAPI(
   // itself (e.g. addCogLayer -> addRasterToMap) can pass `api`. Only read
   // when those methods are called, which is always after assignment.
   const api = {
+    getPluginApiVersion: () => PLUGIN_API_VERSION,
     setUrlParameters: setPluginUrlParameters,
     setBasemap: (url: string) => {
       const state = useAppStore.getState();
@@ -440,6 +478,82 @@ export function createAppAPI(
       setPluginLayerRequestHeaders(layerId, headers),
     setUrlRequestHeaders: (urlPrefix: string, headers: Record<string, string> | null) =>
       setPluginUrlRequestHeaders(urlPrefix, headers),
+    setLayerCapabilities: (layerId: string, capabilities: Partial<LayerCapabilityFlags>) => {
+      const flags = validateLayerCapabilityFlags(capabilities);
+      if (typeof layerId !== "string") return false;
+      const state = useAppStore.getState();
+      const existing = state.layers.find((layer) => layer.id === layerId);
+      if (!existing) return false;
+      const preservedView =
+        typeof existing.capabilities?.view === "string" ? existing.capabilities.view : undefined;
+      const next: LayerCapabilities = {
+        ...flags,
+        ...(preservedView !== undefined ? { view: preservedView } : {}),
+      };
+      state.updateLayer(layerId, {
+        capabilities: Object.keys(next).length > 0 ? next : undefined,
+      });
+      return true;
+    },
+    setLayerPopup: (layerId: string, popup: LayerPopupConfig | null) => {
+      if (popup !== null && (typeof popup !== "object" || Array.isArray(popup))) {
+        throw new Error("setLayerPopup: popup must be an object or null.");
+      }
+      if (
+        popup?.fields !== undefined &&
+        !(
+          Array.isArray(popup.fields) &&
+          popup.fields.every((item) => typeof item?.field === "string" && item.field !== "")
+        )
+      ) {
+        throw new Error("setLayerPopup: popup.fields must be an array of objects with a field.");
+      }
+      if (typeof layerId !== "string") return false;
+      const state = useAppStore.getState();
+      if (!state.layers.some((layer) => layer.id === layerId)) return false;
+      state.setLayerPopup(layerId, popup === null ? undefined : structuredClone(popup));
+      return true;
+    },
+    listLayerLibrary: async (): Promise<GeoLibreLayerLibraryItem[]> => {
+      await waitForDeploymentLayerLibrary();
+      const { deploymentLayerLibrary, layerLibrary } = useAppStore.getState();
+      return [
+        ...deploymentLayerLibrary.map((entry) => ({
+          ...structuredClone(entry),
+          origin: "deployment" as const,
+        })),
+        ...layerLibrary.map((entry) => ({
+          ...structuredClone(entry),
+          origin: "user" as const,
+        })),
+      ];
+    },
+    addLayerFromLibrary: async (
+      entryId: string,
+      options?: GeoLibreAddLayerFromLibraryOptions,
+    ): Promise<string> => {
+      if (typeof entryId !== "string" || entryId.trim() === "") {
+        throw new Error("addLayerFromLibrary: entryId must be a non-empty string.");
+      }
+      const { projectGeneration } = useAppStore.getState();
+      await waitForDeploymentLayerLibrary();
+      if (useAppStore.getState().projectGeneration !== projectGeneration) {
+        throw new Error("addLayerFromLibrary: the project changed while the library loaded.");
+      }
+      const { deploymentLayerLibrary, layerLibrary } = useAppStore.getState();
+      const entry =
+        deploymentLayerLibrary.find((item) => item.id === entryId) ??
+        layerLibrary.find((item) => item.id === entryId);
+      if (!entry) {
+        throw new Error(`addLayerFromLibrary: unknown layer library entry "${entryId}".`);
+      }
+      const { layerId } = await addLayerFromLibraryEntry(entry, api, {
+        beforeLayerId: options?.beforeLayerId,
+        headers: options?.headers,
+        method: "addLayerFromLibrary",
+      });
+      return layerId;
+    },
     addWmsLayer: (name: string, options: GeoLibreWmsLayerOptions) => {
       const {
         beforeLayerId,
@@ -572,7 +686,7 @@ export function createAppAPI(
         ...(options?.icechunk !== undefined ? { icechunk: options.icechunk } : {}),
         beforeLayerId: options?.beforeLayerId ?? null,
       }),
-    setZarrLayerSelector: (layerId: string, selector: Record<string, number | string>) =>
+    setZarrLayerSelector: (layerId: string, selector: ZarrLayerSelector) =>
       host.setZarrLayerSelector(layerId, selector),
     // Click-to-value and region statistics on a natively rendered cube: the
     // renderer owns the grid, so it reprojects the WGS84 geometry and masks fill
@@ -666,7 +780,15 @@ export function createAppAPI(
     resolvePluginAssetUrl: resolvePluginAssetUrlForLoadedPlugin,
     readPluginAsset: readPluginAssetForLoadedPlugin,
     activatePlugin: async (pluginId: string, state?: unknown) => {
-      const activated = await manager.activate(pluginId, api);
+      let activated: boolean;
+      try {
+        activated = await manager.activate(pluginId, api);
+      } catch (error) {
+        if (error instanceof PluginApiIncompatibleError) {
+          return false;
+        }
+        throw error;
+      }
       if (!activated || !manager.isActive(pluginId)) return false;
       return state === undefined ? true : manager.applyPluginState(pluginId, api, state);
     },
@@ -699,6 +821,12 @@ export function createAppAPI(
     setDeckLayers: ((layers, ownerPluginId?: string) => {
       if (ownerPluginId) host.setPluginDeckLayers(api, ownerPluginId, layers);
     }) as GeoLibrePlugins.GeoLibreAppAPI["setDeckLayers"],
+    // The owner (name and deactivation signal) is injected the same way.
+    startMapRecording: (async (options, owner?: PluginRecordingOwner) => {
+      if (!owner) throw new Error("Only a plugin can start a map recording.");
+      const map = mapControllerRef?.current?.getRenderSurface();
+      return host.startPluginMapRecording(map, options, owner);
+    }) as GeoLibrePlugins.GeoLibreAppAPI["startMapRecording"],
     queryOvertureFeatures: host.queryOvertureFeatures,
     ...createPluginLayerGroupActions(),
     ...createPluginLayerStyleActions(),
@@ -1118,8 +1246,10 @@ export function createAppAPI(
     ...createPluginLocaleApi(host.i18n),
     credentials: host.credentials,
     getOAuthRedirectUri: () => getPluginOAuthRedirectUri(),
-    authorizeInPopup: (authorizationUrl: string, options?: { timeoutMs?: number }) =>
-      authorizeInPopup(authorizationUrl, options),
+    authorizeInPopup: (
+      authorizationUrl: string,
+      options?: { timeoutMs?: number; issuer?: string },
+    ) => authorizeInPopup(authorizationUrl, options),
     registerAssistantTool: host.registerAssistantTool,
     registerAssistantToolSpec: host.registerAssistantToolSpec,
     registerAssistantGuidance: host.registerAssistantGuidance,

@@ -298,8 +298,11 @@ Redirects fail closed: use and approve the direct destination URL instead.
 Each resource body is limited to 4 MiB (about 5.3 MiB when base64-encoded for
 transport) and a 15-second network deadline. An oversized `Content-Length` is
 rejected before reading the body; the streaming limit also applies when the
-length is missing or understated. The server requests identity encoding and
-rejects compressed responses. Video sources inside a fetched style are removed
+length is missing or understated. The server sends `accept-encoding: identity`
+on every request; for full (non-Range) responses it accepts and decompresses
+`gzip` if the origin returns it anyway while enforcing the 4 MiB output cap.
+Range requests require identity encoding and reject compressed responses, and
+any encoding other than `identity` or `gzip` is rejected. Video sources inside a fetched style are removed
 because MapLibre loads video outside the consent-controlled request path.
 
 The COG preview’s 64 MiB budget counts requested range bytes, rather than total
@@ -345,11 +348,14 @@ server touches it, mirroring `GEOLIBRE_CONVERSION_ROOTS` in the
 inside a root that points out of it. Relative paths resolve against the first
 root, so a client can say `city.geolibre.json` without knowing the host layout.
 
-Three more guards on writes: the server only writes files ending in `.json`
-(projects) or `.html` (exports) — a bare `.json` with no name is refused too —
-it refuses to replace an existing file unless the call passes `overwrite`, and
-a tool that edits an existing project first checks the file actually is one, so
-an unrelated `package.json` sitting inside a root cannot be rewritten as a map.
+Three more guards on writes: the server only writes files with tool-specific
+allowed extensions (`.json` for projects, `.html`/`.htm` for HTML exports,
+`.png`/`.svg`/`.pdf` for rendered images, and `.las`/`.laz` for labeled point
+clouds, refusing bare extension-only filenames with no stem), refuses to
+replace an existing file unless the call passes `overwrite` (and never
+overwrites a directory), and a tool that edits an existing project first checks
+the file actually is one, so an unrelated `package.json` sitting inside a root
+cannot be rewritten as a map.
 
 Give it a directory meant for maps, not your home directory.
 
@@ -361,7 +367,9 @@ Give it a directory meant for maps, not your home directory.
 | --- | --- |
 | `create_project` | Write a new, empty project with a name, center, zoom, and basemap. |
 | `describe_project` | Summarize the camera, basemap, layers, and map controls. Inlined feature data is reported as a count, never echoed back. |
-| `validate_project` | Validate JSON structure, non-empty layer ids/types, inline GeoJSON finite WGS84 coordinates, `derivedFrom` lineage cycles (not SQL `derivation.upstreamLayerIds`), credentials, and optional workspace-confined local files. |
+| `diff_projects` | Compare two GeoLibre projects structurally (added, removed, and modified layers with feature deltas and top-level field changes) and optionally compare rendered PNGs with configurable changed-pixel tolerance and per-channel threshold. Pixels that are fully transparent in both images count as unchanged, whatever RGB they store. Does not expose credentials. |
+| `inspect_dataset` | Inspect a local vector or raster file inside the workspace and return bounded metadata (schema, geometry types, feature count, CRS, bounds, and sample rows, or raster dimensions, bands, dtypes, nodata, and COG status). |
+| `validate_project` | Validate JSON structure, non-empty layer ids/types, inline GeoJSON coordinate nesting by geometry type (at least two positions per line and four per ring) and finite WGS84 coordinates, `derivedFrom` lineage cycles (not SQL `derivation.upstreamLayerIds`), credentials, and optional workspace-confined local files. |
 | `render_project_image` | Render a project headlessly to PNG, SVG, or GeoPDF (pure Python, returning an inline image block for PNGs; omitting `out_path` uses a temporary file outside the workspace and deletes it after reading). |
 | `get_point_cloud_annotations` | Per point cloud, how many points the app's annotator relabelled into each class and how many points each instance holds, plus the custom classes, 3D vectors and saved 3D boxes (with status and attributes). |
 | `set_point_cloud_classes` | Define the annotator's custom classes (codes 19-255, name, `#rrggbb` color); keeps existing labels and boxes. |
@@ -374,6 +382,7 @@ Give it a directory meant for maps, not your home directory.
 | Tool | For |
 | --- | --- |
 | `add_geojson_layer` | Vector data inlined into the project, from a URL, a workspace file, or literal GeoJSON. Self-contained, and the only kind `classify_layer` can style. |
+| `add_vector_file` | Load a local vector file from the workspace (GeoJSON, NDJSON, CSV/TSV, Shapefile, GeoPackage, GeoParquet, FlatGeobuf, or KML) as an inline GeoJSON layer reprojected to EPSG:4326 (subject to the 50 MB inline cap). |
 | `add_sql_query_layer` | A supplied GeoJSON result snapshot plus its DuckDB SQL definition. Renders on open; Refresh re-executes SQL against the other project layers using SQL Workspace table names. This tool stores results without executing SQL. |
 | `add_vector_layer` | A large remote FlatGeobuf / GeoParquet / GeoJSON read in place. |
 | `add_raster_layer` | A Cloud Optimized GeoTIFF, with band, colormap, and rescale options. |
@@ -381,7 +390,7 @@ Give it a directory meant for maps, not your home directory.
 | `add_planetary_computer_layer` | Microsoft Planetary Computer imagery (Sentinel-2, Landsat, NAIP, DEMs) by collection id: one STAC item, or a date-range mosaic. Takes a render preset such as `ndvi`, or assets / band math with a rescale and colormap. Needs no tile URL or credentials. |
 | `add_tiles_layer` | PMTiles archives and vector tile services. |
 | `add_ogc_layer` | WMS and WMTS endpoints. |
-| `add_wfs_layer` | A WFS feature type, fetched by the app when the project opens. |
+| `add_wfs_layer` | A WFS feature type, fetched by the app when the project opens. Omit or blank `version` to infer a form-supported version from the endpoint when decoded `SERVICE` is absent, blank, or WFS; numeric `2.0`, `1.1`, and `1.0` patch variants are canonicalized, and other inferred values default to `2.0.0`. A nonblank explicit version is stripped and used as-is. |
 | `add_arcgis_layer` | ArcGIS REST MapServer and ImageServer (dynamic export, or a validated public image cache with `tiled=true`) and FeatureServer layers (features in view loaded on open). Cached mode refuses sublayers, rendering rules, incompatible grids and raw LERC caches before changing the project. |
 | `add_arcgis_vector_tile_layer` | An ArcGIS VectorTileServer drawn with the service's own default style, read now and stored on the layer the way the app saves it. Metadata reads are bounded (2 MiB description, 8 MiB style, 30-second deadline each); styles the app cannot draw are refused before the project changes. No tokens or portal items. |
 | `add_zarr_layer` | One variable of a Zarr data cube, sliced with a dimension selector. Set `icechunk_branch="main"` for a public HTTP(S) Icechunk repository; its branch and settings survive reopening. |
@@ -399,13 +408,17 @@ Give it a directory meant for maps, not your home directory.
 | Tool | What it does |
 | --- | --- |
 | `update_layer` | Rename, show/hide, set opacity, or reorder. |
+| `duplicate_layer` | Clone an existing layer under a fresh id and optional new name/position. |
 | `remove_layer` | Drop a layer. |
 | `style_layer` | Merge style keys (`fillColor`, `strokeWidth`, `circleRadius`, …). |
-| `set_layer_popup` | Choose the fields a click popup shows, their labels and formats, its width and image height, and an optional hover tooltip. |
+| `set_layer_popup` / `clear_popup` | Choose the fields a click popup shows, their labels and formats, its width and image height, and an optional hover tooltip, or clear the popup configuration back to defaults. |
 | `set_layer_metadata` | Describe a layer for catalogs (title, abstract, keywords, license, attribution, contact, lineage, temporal extent, links): what the app's Metadata dialog edits and exports as a STAC Item. |
 | `classify_layer` | Build a graduated choropleth from a numeric column. |
+| `classify_bivariate_layer` | Build a 3x3 or 4x4 bivariate choropleth from two numeric columns (writes a MapLibre `case` expression and bivariate legend metadata). |
 | `list_layer_properties` | List a layer's feature properties with sample values. |
 | `set_layer_filter` | Hide the features that do not match a boolean MapLibre expression (the saved filter Select by Expression → Filter layer writes); omit the expression to clear it. |
+| `list_quick_filters` / `add_quick_filter` / `set_quick_filters` / `remove_quick_filter` | Author per-layer interactive `quickFilters` controls (`categorical`, `range`, `date`, `text`). |
+| `set_layer_derivation` | Attach, update, or clear a reactive `layer.derivation` spec (`vector-tool`, `sql-query`, or `model-graph`). |
 | `set_floor_picker` | Link a multi-floor layer (indoor rooms with a `level` field) to the app's on-map floor picker and choose the floor shown, or that floor and the ones below it; `field: null` unlinks. |
 | `set_labels` | Label features from a property or a text expression, with size, colors, halo, zoom range, anchor, and the rarer settings under `options`. Settings left out keep their values. |
 
@@ -417,6 +430,8 @@ what `describe_project` showed it without tracking UUIDs.
 | Tool | What it does |
 | --- | --- |
 | `set_view` | Set center, zoom, bearing, and pitch, or pass a `bbox` to frame an area. |
+| `set_projection` | Switch the project map projection (`globe` or `mercator`). |
+| `set_renderer` / `set_map_layout` | Select the map renderer (`maplibre`, `mapbox`, `cesium`, `arcgis`) and configure multi-pane map layouts (`rows`, `cols`, `view_kinds`). |
 | `set_basemap` | Switch the background style. |
 | `set_map_legend` | Show the map legend, built from the layers' own symbology. |
 | `add_legend` | Add a legend from a preset, a `{label: color}` map, or paired lists. |
@@ -451,11 +466,11 @@ is dropped or rewritten.
 | `live_status` | Report whether a GeoLibre Desktop window is listening. |
 | `live_list_layers` / `live_get_layer` | List the open map's layers or fetch one layer's metadata by id. |
 | `live_get_view` / `live_set_view` / `live_fly_to` / `live_fit_bounds` / `live_zoom_to_layer` | Read or move the camera. |
-| `live_set_basemap` | Switch the basemap. |
+| `live_set_basemap` / `live_set_renderer` | Switch the basemap or active map renderer. |
 | `live_add_geojson` / `live_add_marker` / `live_add_markers` / `live_remove_layer` | Add GeoJSON or point markers, or remove a layer. |
 | `live_get_layer_features` / `live_get_selected_features` / `live_get_drawn_features` / `live_identify` | Read layer, selected, or sketched GeoJSON features, or query rendered features at `(lng, lat)`. |
 | `live_set_identify` / `live_get_identify` / `live_set_control_visible` | Toggle click-to-identify or show/hide a built-in map control or panel. |
-| `live_set_visibility` / `live_set_opacity` / `live_set_style` | Change a layer. |
+| `live_set_visibility` / `live_set_opacity` / `live_set_style` / `live_set_filter` / `live_set_labels` | Change a layer's visibility, opacity, style, attribute filter, or labels. |
 | `live_list_algorithms` / `live_run_algorithm` | List or run client-side processing algorithms on the open map. |
 | `live_list_whitebox_tools` / `live_run_whitebox_tool` | List or run bundled Whitebox/WASM tools on the open map. |
 | `live_run_model_builder` | Execute a serialized Model Builder graph on the open map. |
@@ -536,8 +551,15 @@ its name:
 
 The internal app-only preview tools (`visibility: ["app"]`) follow the same
 convention for the project file: `get_map_preview` opens an in-memory preview
-session without modifying the project (`read`), while `approve_map_origin`
-records user-confirmed origin consent for that preview session (`update`).
+session without modifying the project (`read`), `fetch_map_resource` fetches
+bounded resource bytes through an approved origin grant without modifying the
+project (`read`, `open_world`), `approve_map_origin` records user-confirmed
+origin consent for that preview session (`update`), `save_map_preview_state`
+persists explicit user-confirmed camera or layer visibility changes on the
+bound project file (`update`), `apply_map_preview_style` persists explicit
+user-confirmed bounded opacity or vector style changes on one layer of the
+bound project file (`update`), and `close_map_preview` tears down an open
+preview session (`update`).
 
 The idempotent column errs on the side of "no". Several destructive tools take
 a name, a title, or an index, so the same call again can remove the next match.
@@ -550,18 +572,19 @@ whichever chapter is there next, and given a layer name while renaming,
 
 - **They delete something:** `remove_layer`, `remove_story_chapter`,
   `remove_bookmark`, `remove_layer_group`, `remove_dashboard_widget`,
-  `remove_model`, `remove_app_parameter`, and `live_remove_layer`.
+  `remove_model`, `remove_app_parameter`, `remove_quick_filter`, and
+  `live_remove_layer`.
 - **They can replace or clear stored content:** `set_plugin_state` (a
   plugin's saved state, such as the point cloud annotator's labels),
-  `set_app_parameters`, `set_point_cloud_classes`, `set_layer_metadata`
-  (`merge=false` replaces the whole block), `prelabel_point_cloud`
-  (`only_unclassified=false` relabels points a user classified), and
-  `add_model` and `add_app_parameter` (`overwrite=true` replaces the entry with
-  that id).
-- **They can overwrite a file:** `create_project`, `export_html`,
-  `render_project_image`, `write_labeled_point_cloud`, and `live_to_image`.
-  Each replaces an existing file only when called with `overwrite=true`, but a
-  hint describes the tool, not one call.
+  `set_app_parameters`, `set_quick_filters`, `set_layer_derivation`,
+  `set_point_cloud_classes`, `set_layer_metadata` (`merge=false` replaces the
+  whole block), `prelabel_point_cloud` (`only_unclassified=false` relabels
+  points a user classified), and `add_model`, `add_app_parameter`, and
+  `add_quick_filter` (`overwrite=true` replaces the entry with that id).
+- **They can overwrite a file:** `create_project`, `convert_dataset`,
+  `export_html`, `render_project_image`, `write_labeled_point_cloud`, and
+  `live_to_image`. Each replaces an existing file only when called with
+  `overwrite=true`, but a hint describes the tool, not one call.
 - **They run plugin code:** `live_set_plugin_active` and
   `live_call_plugin_tool`. Turning a plugin on runs its `activate` code with a
   scoped app that can remove layers, and a plugin's tool can do anything, so
@@ -579,7 +602,9 @@ A tool is open-world when any call to it can reach the network while it runs
   `fetch_map_resource`.
 - **The desktop loads a URL the call passes:** `live_add_tile_layer`,
   `live_add_cog`, `live_add_raster`, and `live_set_basemap`.
-- **Whitebox and Model Builder runs can fetch the catalog or remote inputs:**
+- **Processing, Whitebox, and Model Builder runs can fetch extensions, the
+  catalog, or remote inputs:** `live_run_algorithm` (DuckDB-backed algorithms
+  can download spatial or community extensions on first use),
   `live_list_whitebox_tools`, `live_run_whitebox_tool`, and
   `live_run_model_builder` (catalog loading falls back to an upstream URL on a
   cold cache, and Whitebox runs fetch bytes for remote raster or LiDAR layers).
@@ -601,7 +626,11 @@ tool, and a layer that was never saved has nowhere else to come back from.
 To add a tool, pass `kind=` to the `tool()` wrapper in `build_server`, plus
 `open_world=True` if a call reaches the network. A tool without a kind fails to
 register, and `python/tests/test_mcp_server.py` checks that every registered
-tool sends all four hints and that the two lists above match the server.
+tool sends all four hints, that the two lists above match the server, and that
+`open_world` hints match statically discovered paths to the declared network
+primitives and relay commands (those declarations and exemptions are maintained
+by hand, and a separate denylist test flags direct imports of common network
+client libraries outside the declared transport modules).
 
 ## Notes and limits
 

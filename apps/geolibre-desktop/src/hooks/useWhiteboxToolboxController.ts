@@ -47,6 +47,7 @@ import {
 import { clearPrintExtent, drawPrintExtent } from "../lib/print-extent";
 import { IS_MAS_BUILD } from "../lib/build-flags";
 import { startGeoLibreSidecar, stopGeoLibreSidecar } from "../lib/sidecar";
+import { markLayerAsProcessingOutput } from "../lib/processing-output";
 import { startProjectImportSession } from "../lib/project-import-session";
 import {
   beginProcessingRun,
@@ -842,6 +843,7 @@ export function useWhiteboxToolboxController({
     detachJob();
     setJob(null);
     importedJobIdRef.current = null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reset form state only when the selected tool id changes, not on catalog refreshes or callback identity changes
   }, [selectedTool?.id]);
 
   // Pre-fill from a pending History re-run (#1292). If the requested tool is
@@ -1197,6 +1199,11 @@ export function useWhiteboxToolboxController({
             useAppStore.getState().layers,
           );
           const layerId = addGeoJsonLayer(layerName, data, path || undefined);
+          // Mark in-memory WASM outputs and sidecar outputs whose path was left
+          // blank (auto-generated in a temporary directory rather than a user-chosen path).
+          const userSpecifiedOutput =
+            typeof runParameters[name] === "string" && runParameters[name].trim().length > 0;
+          if (!path || !userSpecifiedOutput) markLayerAsProcessingOutput(layerId);
           historyTrackersRef.current.get(nextJob.id)?.addOutputLayer(layerName);
           const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
           if (layer && shouldZoomToNewLayers()) mapControllerRef.current?.fitLayer(layer);
@@ -1278,7 +1285,7 @@ export function useWhiteboxToolboxController({
     void importGeoJsonOutputs(job).catch((err) => {
       setError(err instanceof Error ? err.message : t("processing.whitebox.importOutputFailed"));
     });
-  }, [importGeoJsonOutputs, job]);
+  }, [importGeoJsonOutputs, job, t]);
 
   const runSelectedTool = async () => {
     if (!selectedTool || selectedTool.locked) return;

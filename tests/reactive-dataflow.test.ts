@@ -29,14 +29,17 @@ import {
   type GeoLibreLayer,
   type ProcessingModel,
 } from "@geolibre/core";
+import { VECTOR_TOOLS } from "@geolibre/processing";
 import {
-  clearReactiveStatuses,
   executeDerivedLayer,
   executeReactivePlan,
+} from "../apps/geolibre-desktop/src/lib/reactive-executor";
+import {
+  clearReactiveStatuses,
   findReactiveDependentLayers,
   getReactiveLayerStatus,
   subscribeReactiveStatus,
-} from "../apps/geolibre-desktop/src/lib/reactive-executor";
+} from "../apps/geolibre-desktop/src/lib/reactive-layers";
 import {
   refreshSqlQueryLayer,
   sqlQueryLayerMetadata,
@@ -363,6 +366,34 @@ describe("Pillar 2: Reactive dependency graph, topological planning, and fingerp
     const cyclePlan = planReactiveRecompute(cycleGraph, ["X"], []);
     assert.deepEqual(cyclePlan.orderedLayerIds, []);
     assert.deepEqual(cyclePlan.cycleLayerIds.sort(), ["X", "Y"]);
+  });
+
+  it("knows the layer inputs of every vector tool without loading the tools", () => {
+    // The shell builds the graph with core's own list of layer parameters, so
+    // that the first view does not need the tool registry (issue #4110).
+    for (const tool of VECTOR_TOOLS) {
+      const inputs = tool.parameters.map(({ id }) => makeLayer(`in-${id}`, id, emptyFc));
+      const derived = makeLayer("derived", tool.name, emptyFc, {
+        derivation: {
+          kind: "vector-tool",
+          toolId: tool.id,
+          parameters: Object.fromEntries(
+            tool.parameters.map(({ id, type }) => [
+              id,
+              type === "layers" ? [`in-${id}`] : `in-${id}`,
+            ]),
+          ),
+        },
+      });
+      assert.deepEqual(
+        extractDerivationDependencies(derived, [...inputs, derived]).upstreamLayerIds.toSorted(),
+        tool.parameters
+          .filter(({ type }) => type === "layer" || type === "layers")
+          .map(({ id }) => `in-${id}`)
+          .toSorted(),
+        tool.id,
+      );
+    }
   });
 
   it("produces stable fingerprints for unrelated changes and new ones when inputs change", () => {
@@ -1465,5 +1496,11 @@ describe("Pillar 2: Reactive executor (multi-hop vector tools, AOI, SQL, model-g
       () => refreshSqlQueryLayer(mismatchedLayer, [mismatchedLayer], [], { automatic: true }),
       /cannot access external files or remote URLs automatically/i,
     );
+
+    // Regression: dollar-quoted file replacement scans and iceberg metadata functions.
+    assert.equal(hasDisallowedAutomaticSqlAccess("SELECT * FROM $$local.parquet$$"), true);
+    assert.equal(hasDisallowedAutomaticSqlAccess("SELECT * FROM $tag$data.parquet$tag$"), true);
+    assert.equal(hasDisallowedAutomaticSqlAccess("SELECT * FROM iceberg_metadata('t')"), true);
+    assert.equal(hasDisallowedAutomaticSqlAccess("SELECT * FROM iceberg_snapshots('t')"), true);
   });
 });

@@ -8,7 +8,7 @@ import { PLANET_OPEN_DATA_PLUGIN_ID } from "../plugin-ids";
 export { PLANET_OPEN_DATA_PLUGIN_ID } from "../plugin-ids";
 import { defineBuiltInPlugin, builtInPluginMetadata } from "../builtin-plugin-metadata";
 import { updateGeoJsonSourceData } from "@geolibre/map/geojson-source-data";
-import { DEFAULT_LAYER_STYLE, useAppStore } from "@geolibre/core";
+import { DEFAULT_LAYER_STYLE, hiddenLayerGroups, useAppStore } from "@geolibre/core";
 import {
   fillLayerId,
   lineLayerId,
@@ -54,6 +54,7 @@ import {
   type StacIndexCatalog,
   type StacItem,
   type StacNextPage,
+  type StacSearchOptions,
   type StacSearchResult,
   type StacSearchCursor,
   type ZarrTargetCheck,
@@ -97,7 +98,15 @@ import {
   type RenderBand,
   type StacRenderSpec,
 } from "./stac-render";
-import { pointCloudsOf } from "./stac-pointclouds";
+import { planPointClouds, pointCloudOf, pointCloudsOf } from "./stac-pointclouds";
+import {
+  buildStacScript,
+  isStacScriptKind,
+  STAC_SCRIPT_KINDS,
+  type StacScriptKind,
+} from "./stac-script";
+import { buildVpc, hasCredential } from "./vpc-file";
+import { mapWithLimit, TILE_SIGNING_CONCURRENCY } from "./lidar-tiles";
 import { RASTER_MOSAIC_METADATA_KEY, rasterMosaicFile } from "./raster-mosaic-manifest";
 import {
   virtualMosaicKeys,
@@ -115,9 +124,9 @@ import {
   planDownloads,
   runDownloads,
 } from "./stac-downloads";
-import { el, setDisabled } from "../panel-dom";
+import { el, saveBinaryFileWithHost, setDisabled } from "../panel-dom";
 import { addVectorLayersFromUrl } from "./maplibre-vector";
-import { addLidarLayerFromUrl } from "./components/lidar";
+import { addLidarLayerFromUrl, addLidarTileSetLayer } from "./components/lidar";
 import { addZarrRasterLayer } from "./components/zarr";
 import {
   icechunkLayerUrl,
@@ -282,6 +291,7 @@ export interface StacLabels {
   areaIgnored: (count: number) => string;
   addAsset: string;
   addAssetHint: string;
+  previewOnMap: string;
   addRendering: string;
   addRenderingHint: string;
   groupCombinations: string;
@@ -302,6 +312,19 @@ export interface StacLabels {
   pointCloudsFailed: (names: string) => string;
   pointCloudsSkipped: (count: number) => string;
   pointCloudsGroup: (count: number) => string;
+  pointCloudsTileSet: (count: number) => string;
+  pointCloudsVpc: string;
+  pointCloudsVpcHint: string;
+  pointCloudsVpcSaved: (count: number) => string;
+  pointCloudsVpcLeftOut: (count: number) => string;
+  exportScript: string;
+  exportScriptHint: string;
+  exportScriptPython: string;
+  exportScriptNotebook: string;
+  exportScriptR: string;
+  exportScriptRust: string;
+  exportScriptBash: string;
+  exportScriptSaved: (fileName: string) => string;
   selectAll: string;
   selectResult: (title: string) => string;
   selectedCount: (count: number) => string;
@@ -342,6 +365,9 @@ export interface StacLabels {
   loadingMore: string;
   noMatchesHere: string;
   treeEmpty: string;
+  releaseSearch: string;
+  noMatchingReleases: string;
+  catalogSource: string;
   treeOpenFailed: string;
   noResults: string;
   searchFailed: string;
@@ -451,6 +477,7 @@ let labels: StacLabels = {
   areaIgnored: (count) => `${count} lower-dimension shape(s) were left out.`,
   addAsset: "Assets",
   addAssetHint: "Add one of this item's assets to the map",
+  previewOnMap: "Preview on map",
   addRendering: "Bands",
   addRenderingHint: "Add a band combination or index of this item to the map",
   groupCombinations: "Band combinations",
@@ -468,13 +495,33 @@ let labels: StacLabels = {
     `${count} ${count === 1 ? "result" : "results"} without these bands, a usable file, or a footprint ${count === 1 ? "was" : "were"} left out.`,
   mosaicFiles: "Files as they are",
   pointClouds: "Load point clouds",
-  pointCloudsHint: "Stream the point clouds of the selected results as one group",
+  pointCloudsHint: "Stream the point clouds of the selected results together",
   pointCloudsNone: "None of the results has a point cloud that can be loaded.",
   pointCloudsLoaded: (count) => `Loaded ${count} point ${count === 1 ? "cloud" : "clouds"}.`,
   pointCloudsFailed: (names) => `Could not load: ${names}.`,
   pointCloudsSkipped: (count) =>
     `${count} more ${count === 1 ? "was" : "were"} left out to keep the set small.`,
   pointCloudsGroup: (count) => `STAC point clouds (${count})`,
+  pointCloudsTileSet: (count) =>
+    `Added ${count} point cloud tiles as one layer. Zoom in to see the points.`,
+  pointCloudsVpc: "Save as .vpc",
+  pointCloudsVpcHint:
+    "Save the point clouds of the selected results as a virtual point cloud (.vpc), a list of tiles that GeoLibre opens as one layer",
+  pointCloudsVpcSaved: (count) =>
+    `Saved a virtual point cloud of ${count} ${count === 1 ? "tile" : "tiles"}.`,
+  exportScript: "Export script…",
+  exportScriptHint:
+    "Save this search as a script that makes the same request to the catalog without GeoLibre",
+  exportScriptPython: "Python",
+  exportScriptNotebook: "Jupyter notebook",
+  exportScriptR: "R (httr2)",
+  exportScriptRust: "Rust (ureq)",
+  exportScriptBash: "Bash (curl)",
+  exportScriptSaved: (fileName) => `Saved the search as ${fileName}.`,
+  pointCloudsVpcLeftOut: (count) =>
+    count === 1
+      ? "1 result could not be listed: it is not a COPC or EPT file, or has no footprint or shareable web address."
+      : `${count} results could not be listed: they are not COPC or EPT files, or have no footprint or shareable web address.`,
   selectAll: "Select all",
   selectResult: (title) => `Select ${title}`,
   selectedCount: (count) => `${count} selected`,
@@ -522,6 +569,9 @@ let labels: StacLabels = {
   loadingMore: "Loading more items…",
   noMatchesHere: "Nothing matched in that part of the catalog. Load more to keep searching.",
   treeEmpty: "Empty",
+  releaseSearch: "Search releases by name",
+  noMatchingReleases: "No releases match your search.",
+  catalogSource: "Catalog source",
   treeOpenFailed: "Could not open this catalog",
   noResults: "No STAC items matched these filters.",
   searchFailed: "STAC search failed",
@@ -601,6 +651,7 @@ let initialCatalogUrl = "";
 // Which createStacPlugin() instance owns the shared state above, since they all share it.
 let activePluginId: string | null = null;
 interface CatalogBrowserOptions {
+  releaseSearch?: boolean;
   loadIndex?: typeof loadStacIndex;
   indexFromConnection?: (connection: StacConnection) => StacIndexCatalog[];
   catalogSearchLabel?: (app: GeoLibreAppAPI) => string;
@@ -1184,6 +1235,24 @@ function rememberAssetAccess(layerId: string, access: StacAssetAccess | null): v
   });
 }
 
+/**
+ * Shows the COG layer already on the map for `href`, along with any hidden group it sits in, since
+ * a hidden group keeps its layers hidden whatever their own setting.
+ *
+ * @returns Whether there was such a layer.
+ */
+export function revealCogLayer(href: string): boolean {
+  const { layers, layerGroups, setLayerVisibility, setLayerGroupVisibility } =
+    useAppStore.getState();
+  const layer = layers.find((entry) => entry.type === "cog" && entry.sourcePath === href);
+  if (!layer) return false;
+  setLayerVisibility(layer.id, true);
+  for (const group of hiddenLayerGroups(layer, layerGroups)) {
+    setLayerGroupVisibility(group.id, true);
+  }
+  return true;
+}
+
 function readableHref(
   connection: StacConnection,
   item: StacItem,
@@ -1443,13 +1512,16 @@ export interface StacPointCloudSetResult {
   failed: string[];
   /** Results with a cloud that were left out by the limit. */
   skipped: number;
+  /** Clouds drawn together in one tile set layer. */
+  tiles: number;
+  /** Why the tile set could not be loaded, when it failed. */
+  tileSetError?: string;
 }
 
 /**
- * Streams the point cloud of each result into the LiDAR control, one layer per cloud, and groups
- * the layers so the set can be shown, faded or removed as one. The control draws one cloud per
- * load, so this is a set of layers and not a single merged one. A cloud that fails does not stop
- * the rest.
+ * Streams the point clouds of the results into the LiDAR control. COPC and EPT clouds load as one
+ * tile set layer; any other loads on its own, and more than one layer is grouped so the set can be
+ * shown, faded or removed as one. A cloud that fails does not stop the rest.
  *
  * @param connection - The catalog the items came from, for how their private assets are signed.
  * @param items - The results, best first.
@@ -1464,12 +1536,42 @@ async function addPointCloudSet(
 ): Promise<StacPointCloudSetResult> {
   const app = appRef;
   if (!app) throw new Error(labels.addFailed);
-  const { clouds, skipped } = pointCloudsOf(items);
-  if (!clouds.length) throw new Error(labels.pointCloudsNone);
+  const { tiles, singles, skipped } = planPointClouds(items, tileBbox);
+  if (!tiles.length && !singles.length) throw new Error(labels.pointCloudsNone);
   const layerIds: string[] = [];
   const failed: string[] = [];
   const loaded: StacItem[] = [];
-  for (const cloud of clouds) {
+  let tileCount = 0;
+  let tileSetError: string | undefined;
+  if (tiles.length) {
+    signal?.throwIfAborted();
+    try {
+      // Signed for a private container; the unsigned address is what the project keeps.
+      // A few at a time: Planetary Computer signs each address in a request of its own.
+      const list = await mapWithLimit(tiles, TILE_SIGNING_CONCURRENCY, async (tile) => ({
+        href: tile.asset.href,
+        readHref: await readableHref(connection, tile.item, tile.asset.href, signal),
+        bbox: tile.bbox,
+      }));
+      signal?.throwIfAborted();
+      const id = await addLidarTileSetLayer(app, list, {
+        name: labels.pointCloudsGroup(tiles.length),
+        fit: false,
+        signal,
+      });
+      if (!id) throw new Error(labels.addFailed);
+      layerIds.push(id);
+      loaded.push(...tiles.map((tile) => tile.item));
+      tileCount = tiles.length;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // A set can hold hundreds of tiles, so it is named as one rather than tile by tile.
+      failed.push(labels.pointCloudsGroup(tiles.length));
+      // One unreadable tile fails the whole set, so say why (a non-web address, for example).
+      if (error instanceof Error && error.message) tileSetError = error.message;
+    }
+  }
+  for (const cloud of singles) {
     // Closing the panel stops the set; it is not a cloud that failed to load.
     signal?.throwIfAborted();
     try {
@@ -1500,7 +1602,35 @@ async function addPointCloudSet(
   if (boxes.length) {
     app.fitBounds?.(mosaicFitBounds(boxes));
   }
-  return { layerIds, ...(groupId ? { groupId } : {}), failed, skipped };
+  return {
+    layerIds,
+    ...(groupId ? { groupId } : {}),
+    failed,
+    skipped,
+    tiles: tileCount,
+    ...(tileSetError ? { tileSetError } : {}),
+  };
+}
+
+/**
+ * The tiles of the results that a saved virtual point cloud can list: COPC or EPT files with a
+ * footprint at a plain web address. A tile at `s3://` is left out, since the viewer reads web
+ * addresses only, and so is one whose address carries a credential, which would be shared with
+ * the file. Nothing is opened, so the limit on a loaded set does not apply.
+ */
+function vpcTilesOf(items: readonly StacItem[]) {
+  return planPointClouds(items, tileBbox, Number.POSITIVE_INFINITY).tiles.filter(
+    (tile) => /^https?:\/\//i.test(tile.asset.href) && !hasCredential(tile.asset.href),
+  );
+}
+
+/**
+ * A point cloud tile's footprint in RFC 7946 form: a box derived from a geometry that crosses the
+ * antimeridian comes unwrapped (east above 180), which the LiDAR control rejects.
+ */
+function tileBbox(item: StacItem): [number, number, number, number] | null {
+  const box = itemBbox(item);
+  return box ? normalizeBbox(box) : null;
 }
 
 /** Whether a tile can be listed in a saved mosaic: a signed address would expire. */
@@ -1700,6 +1830,17 @@ function buildPanel(container: HTMLElement): () => void {
     onActivate: showCollection,
     signal: controller.signal,
   });
+  const releaseFilter = field(labels.releaseSearch, "search");
+  releaseFilter.wrap.style.display = "none";
+  const releaseStatus = el("div");
+  releaseStatus.style.cssText = style.status;
+  // Never hidden on its own: a live region that appears with its text may go unannounced.
+  releaseStatus.setAttribute("role", "status");
+  releaseFilter.input.addEventListener("input", () => {
+    const hasMatches = tree.filterRoots(releaseFilter.input.value) > 0;
+    releaseStatus.textContent = hasMatches ? "" : labels.noMatchingReleases;
+    tree.element.scrollTop = 0;
+  });
   const extentRow = el("label");
   extentRow.style.cssText = style.row;
   const useExtent = el("input");
@@ -1838,6 +1979,27 @@ function buildPanel(container: HTMLElement): () => void {
   // disabled look before it would be wiped out.
   clearResultsButton.style.cssText = `${style.button}flex:1 1 0;`;
   setDisabled(clearResultsButton, true);
+  // Export: one menu in the results' bar, so a search is exported once it has been seen to work.
+  const exportSelect = el("select");
+  exportSelect.title = labels.exportScriptHint;
+  exportSelect.setAttribute("aria-label", labels.exportScript);
+  exportSelect.hidden = true;
+  // Typed by kind, so a new kind in STAC_SCRIPT_KINDS fails to compile until it has a label.
+  const scriptKindLabels: Record<StacScriptKind, string> = {
+    python: labels.exportScriptPython,
+    notebook: labels.exportScriptNotebook,
+    r: labels.exportScriptR,
+    rust: labels.exportScriptRust,
+    bash: labels.exportScriptBash,
+  };
+  const exportPlaceholder = el("option", labels.exportScript);
+  exportPlaceholder.value = "";
+  exportSelect.append(exportPlaceholder);
+  for (const kind of STAC_SCRIPT_KINDS) {
+    const option = el("option", scriptKindLabels[kind]);
+    option.value = kind;
+    exportSelect.append(option);
+  }
   searchActions.append(searchButton, clearResultsButton);
   // Mosaic: one menu over the whole result list, shown once there are results to combine.
   const mosaicSelect = el("select");
@@ -1850,10 +2012,17 @@ function buildPanel(container: HTMLElement): () => void {
   pointCloudButton.style.cssText = style.button;
   pointCloudButton.title = labels.pointCloudsHint;
   pointCloudButton.hidden = true;
+  const vpcButton = el("button", labels.pointCloudsVpc);
+  vpcButton.type = "button";
+  vpcButton.style.cssText = style.button;
+  vpcButton.title = labels.pointCloudsVpcHint;
+  vpcButton.hidden = true;
   searchSection.append(
     catalogInfo,
     collectionSelect,
+    releaseFilter.wrap,
     tree.element,
+    releaseStatus,
     extentRow,
     areaWrap,
     bboxField.wrap,
@@ -1949,7 +2118,16 @@ function buildPanel(container: HTMLElement): () => void {
   loadMore.hidden = true;
   const controls = el("div");
   controls.style.cssText = style.controls;
-  controls.append(catalogSection, searchSection, renderSection);
+  if (browserOptions.releaseSearch) {
+    const source = el("details");
+    const summary = el("summary", labels.catalogSource);
+    summary.style.cursor = "pointer";
+    source.append(summary, catalogSection);
+    controls.append(source);
+  } else {
+    controls.append(catalogSection);
+  }
+  controls.append(searchSection, renderSection);
   container.append(controls, status, resultSplitter, results, loadMore);
 
   // The results pane neither grows nor shrinks once its basis is set, so the
@@ -2036,6 +2214,13 @@ function buildPanel(container: HTMLElement): () => void {
   let disposed = false;
   /** Every result loaded, in the order the server gave them; `allItems` is this, sorted. */
   let fetchedItems: StacItem[] = [];
+  /**
+   * The search that produced the results on screen, and the body the server answered. An export
+   * writes this rather than the controls, which may have changed since.
+   */
+  let lastSearch:
+    | { options: StacSearchOptions; request?: Record<string, unknown>; viaGet: boolean }
+    | undefined;
   /** What a search was run with, kept for its later pages so the list never mixes criteria. */
   let pageCriteria: {
     maxCloudCover?: number;
@@ -2112,17 +2297,16 @@ function buildPanel(container: HTMLElement): () => void {
   const selectedText = el("span");
   selectedText.style.cssText = `${style.label}margin-inline-start:auto;`;
   selectAllRow.append(selectAll, el("span", labels.selectAll), selectedText);
-  const addRow = el("div");
-  addRow.style.cssText = style.row;
+  // The menus over the results share rows: two or more across, as the pane is wide.
+  const pickRow = el("div");
+  pickRow.style.cssText = `${style.row}flex-wrap:wrap;`;
+  const pickStyle = `${style.input}flex:1 1 140px;min-width:0;width:auto;`;
   const bulkAddSelect = el("select");
-  bulkAddSelect.style.cssText = `${style.input}flex:1 1 0;min-width:0;width:auto;`;
   bulkAddSelect.title = labels.bulkAddHint;
   bulkAddSelect.setAttribute("aria-label", labels.bulkAddHint);
-  addRow.append(bulkAddSelect);
   const downloadRow = el("div");
   downloadRow.style.cssText = `${style.row}flex-wrap:wrap;align-items:center;`;
   const bulkDownloadSelect = el("select");
-  bulkDownloadSelect.style.cssText = `${style.input}flex:1 1 100%;min-width:0;`;
   bulkDownloadSelect.setAttribute("aria-label", labels.downloadAsset);
   const parallelWrap = el("label");
   parallelWrap.style.cssText = "display:flex;gap:4px;align-items:center;margin-inline-end:auto;";
@@ -2138,7 +2322,7 @@ function buildPanel(container: HTMLElement): () => void {
   const bulkDownloadButton = el("button", labels.downloadToFolder);
   bulkDownloadButton.type = "button";
   bulkDownloadButton.style.cssText = style.button;
-  downloadRow.append(bulkDownloadSelect, parallelWrap, bulkDownloadButton);
+  downloadRow.append(parallelWrap, bulkDownloadButton);
   const progressRow = el("div");
   progressRow.style.cssText = `${style.row}align-items:center;display:none;`;
   const progressText = el("span");
@@ -2151,9 +2335,15 @@ function buildPanel(container: HTMLElement): () => void {
   progressRow.append(progressText, cancelDownloadButton);
   const combineRow = el("div");
   combineRow.style.cssText = `${style.row}flex-wrap:wrap;`;
-  mosaicSelect.style.cssText += "flex:1 1 0;min-width:0;width:auto;";
-  combineRow.append(mosaicSelect, pointCloudButton);
-  selectionBar.append(selectAllRow, addRow, combineRow, downloadRow, progressRow);
+  combineRow.append(pointCloudButton, vpcButton);
+  const pickMenus = [exportSelect, bulkAddSelect, mosaicSelect, bulkDownloadSelect];
+  for (const select of pickMenus) select.style.cssText = pickStyle;
+  pickRow.append(...pickMenus);
+  // The row has nothing to show, and takes no space, while every menu in it is hidden.
+  const syncPickRow = (): void => {
+    pickRow.style.display = pickMenus.every((menu) => menu.hidden) ? "none" : "flex";
+  };
+  selectionBar.append(selectAllRow, pickRow, combineRow, downloadRow, progressRow);
 
   /** The ticked results, in the order the list shows them. */
   const checkedItems = (): StacItem[] => allItems.filter((item) => checked.has(resultKey(item)));
@@ -2195,7 +2385,10 @@ function buildPanel(container: HTMLElement): () => void {
     selectAll.checked = items.length > 0 && items.length === allItems.length;
     selectAll.indeterminate = items.length > 0 && items.length < allItems.length;
     selectedText.textContent = items.length ? labels.selectedCount(items.length) : "";
-    addRow.style.display = items.length ? "flex" : "none";
+    // A select's inline style has no display, so the hidden attribute does hide it.
+    bulkAddSelect.hidden = !items.length;
+    bulkDownloadSelect.hidden = !items.length;
+    syncPickRow();
     downloadRow.style.display = items.length ? "flex" : "none";
     progressRow.style.display = downloadAbort ? "flex" : "none";
     fillAssetMenu(bulkAddSelect, labels.bulkAdd, items, canAdd);
@@ -2338,6 +2531,9 @@ function buildPanel(container: HTMLElement): () => void {
     searchGeneration += 1;
     allItems = [];
     fetchedItems = [];
+    lastSearch = undefined;
+    exportSelect.hidden = true;
+    syncPickRow();
     nextPage = undefined;
     searchCursor = undefined;
     results.innerHTML = "";
@@ -2389,6 +2585,7 @@ function buildPanel(container: HTMLElement): () => void {
   const updateMosaicMenu = (): void => {
     const items = checkedItems();
     pointCloudButton.hidden = pointCloudsOf(items).clouds.length < 2;
+    vpcButton.hidden = vpcTilesOf(items).length < 2;
     mosaicSelect.innerHTML = "";
     // A choice is offered when two ticked results can really be combined with it: the bands, a
     // footprint and files the renderer can read.
@@ -2418,7 +2615,8 @@ function buildPanel(container: HTMLElement): () => void {
     }
     mosaicSelect.hidden =
       items.length < 2 || (!combinations.size && !indices.size && !files.length);
-    combineRow.style.display = mosaicSelect.hidden && pointCloudButton.hidden ? "none" : "flex";
+    combineRow.style.display = pointCloudButton.hidden && vpcButton.hidden ? "none" : "flex";
+    syncPickRow();
     if (mosaicSelect.hidden) return;
     const placeholder = el("option", labels.mosaic);
     placeholder.value = "";
@@ -2507,9 +2705,18 @@ function buildPanel(container: HTMLElement): () => void {
           return select;
         };
         const menus: HTMLSelectElement[] = [];
-        /** Disables every menu while one of them is working. */
+        const visual = item.assets?.visual;
+        const preview =
+          activePluginId === PLANET_OPEN_DATA_PLUGIN_ID &&
+          appRef?.addCogLayer &&
+          visual?.href &&
+          assetFormat(visual) === "cog"
+            ? el("button", labels.previewOnMap)
+            : null;
+        /** Disables asset actions while one of them is working. */
         const setBusy = (value: boolean): void => {
           busy = value;
+          if (preview) setDisabled(preview, value);
           for (const select of menus) select.disabled = value;
         };
 
@@ -2534,31 +2741,53 @@ function buildPanel(container: HTMLElement): () => void {
           }
         }
         menus.push(addSelect);
-        addSelect.addEventListener("change", async () => {
-          const entry = addEntries.get(addSelect.value);
-          addSelect.value = "";
-          if (!entry || busy) return;
-          const { key, asset, target } = entry;
+        const addAsset = async (
+          key: string,
+          asset: StacAsset,
+          target?: string,
+          options: GeoLibreCogLayerOptions = cogOptions(),
+        ): Promise<boolean> => {
+          if (busy) return false;
           setBusy(true);
           setStatus(labels.adding(assetLabel(key, asset)));
           try {
             if (!connection) throw new Error(labels.addFailed);
-            await visualizeAsset(
-              connection,
-              item,
-              key,
-              asset,
-              cogOptions(),
-              controller.signal,
-              target,
-            );
+            await visualizeAsset(connection, item, key, asset, options, controller.signal, target);
             setStatus(labels.added(assetLabel(key, asset)));
+            return true;
           } catch (error) {
             setStatus(error instanceof Error ? error.message : labels.addFailed, true);
+            return false;
           } finally {
             setBusy(false);
           }
+        };
+        addSelect.addEventListener("change", () => {
+          const entry = addEntries.get(addSelect.value);
+          addSelect.value = "";
+          if (entry) void addAsset(entry.key, entry.asset, entry.target);
         });
+        if (preview && visual) {
+          preview.type = "button";
+          // A line of its own, so the menus beside Zoom keep room for their names.
+          preview.style.cssText = `${style.primary}flex:1 0 100%;`;
+          preview.addEventListener("click", async () => {
+            const search = searchGeneration;
+            // A remote scene can take a while to draw; a repeat click shows the layer already
+            // added instead of stacking another copy of it.
+            // With an extent to go to, the zoom is this handler's alone: the one a new raster gets
+            // would also pull the map back after the user has opened another release.
+            const options = bbox ? { ...cogOptions(), zoomTo: false } : cogOptions();
+            if (
+              !revealCogLayer(visual.href) &&
+              !(await addAsset("visual", visual, undefined, options))
+            ) {
+              return;
+            }
+            if (bbox && search === searchGeneration) appRef?.fitBounds?.(bbox);
+          });
+          actions.prepend(preview);
+        }
 
         // Add rendering: the band combinations and indices this item has the bands for.
         const bands = itemBands(item);
@@ -2713,6 +2942,43 @@ function buildPanel(container: HTMLElement): () => void {
   }
 
   /**
+   * The search the controls describe, which is also what an exported script holds. Load more
+   * carries on the search it continues, whatever the controls say by now.
+   */
+  function controlSearch(append: boolean, extent?: [number, number, number, number]) {
+    const selectedCollections = Array.from(collectionSelect.selectedOptions)
+      .map((option) => option.value)
+      .filter(Boolean);
+    const start = startField.input.value;
+    const end = endField.input.value;
+    const datetime = stacDateInterval(start, end);
+    // Load more keeps the cloud limit, sort and page size of the search it continues; the dates,
+    // collections, area and extra parameters are still read from the controls.
+    const criteria = append
+      ? pageCriteria
+      : {
+          maxCloudCover: cloud.check.checked ? cloud.value() : undefined,
+          sortDirection: sortDirectionOf(),
+          limit: pageSizeOf(),
+        };
+    const { maxCloudCover, sortDirection, limit } = criteria;
+    const options = {
+      bbox: searchArea ? undefined : (extent ?? parseBbox()),
+      intersects: searchArea,
+      sortby: sortDirection,
+      maxCloudCover,
+      datetime,
+      collections: selectedCollections,
+      entries: connection?.isApi ? [] : tree.selection(),
+      additional: parseAdditionalParams(),
+      limit,
+      next: append ? nextPage : undefined,
+      cursor: append ? searchCursor : undefined,
+    };
+    return { criteria, options };
+  }
+
+  /**
    * `generation` says which search this is, so a late answer can tell whether it is still wanted.
    * The caller may take it first, when it has its own late answer to check; taking it here would
    * mean it moves on a call that does nothing.
@@ -2723,43 +2989,43 @@ function buildPanel(container: HTMLElement): () => void {
     extent?: [number, number, number, number],
   ): Promise<void> {
     if (!connection) return;
+    // Read the controls first: a search that cannot be built (extra parameters that are not JSON)
+    // must not move on the one that is running.
+    let built: ReturnType<typeof controlSearch>;
+    try {
+      built = controlSearch(append, extent);
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : labels.searchFailed, true);
+      // A caller that passed a generation has already superseded the running search, whose finally
+      // then leaves the buttons alone; nothing else would enable them again.
+      if (generation !== undefined) {
+        setDisabled(searchButton, false);
+        setDisabled(loadMore, false);
+      }
+      return;
+    }
     const search = generation ?? ++searchGeneration;
 
     setDisabled(searchButton, true);
     setDisabled(loadMore, true);
     setStatus(append ? labels.loadingMore : labels.searching);
     try {
-      const selectedCollections = Array.from(collectionSelect.selectedOptions)
-        .map((option) => option.value)
-        .filter(Boolean);
-      const start = startField.input.value;
-      const end = endField.input.value;
-      const datetime = stacDateInterval(start, end);
-      // Load more carries on the search it continues, whatever the controls say by now.
-      const criteria = append
-        ? pageCriteria
-        : {
-            maxCloudCover: cloud.check.checked ? cloud.value() : undefined,
-            sortDirection: sortDirectionOf(),
-            limit: pageSizeOf(),
-          };
-      const { maxCloudCover, sortDirection, limit } = criteria;
+      const { criteria, options: searchOptions } = built;
+      const { maxCloudCover, sortDirection } = criteria;
       walking?.abort();
       walking = new AbortController();
       const reading = AbortSignal.any([walking.signal, controller.signal]);
+      let request: Record<string, unknown> | undefined;
+      let viaGet = false;
       const options = {
-        bbox: searchArea ? undefined : (extent ?? parseBbox()),
-        intersects: searchArea,
-        sortby: sortDirection,
-        maxCloudCover,
-        datetime,
-        collections: selectedCollections,
-        entries: connection.isApi ? [] : tree.selection(),
-        additional: parseAdditionalParams(),
-        limit,
-        next: append ? nextPage : undefined,
-        cursor: append ? searchCursor : undefined,
+        ...searchOptions,
         signal: reading,
+        onRequest: (body: Record<string, unknown>) => {
+          request = body;
+        },
+        onGetFallback: () => {
+          viaGet = true;
+        },
       };
       const response = connection.isApi
         ? await searchStacApi(connection, options)
@@ -2767,8 +3033,18 @@ function buildPanel(container: HTMLElement): () => void {
       if (search !== searchGeneration) return;
       // Checked here as well as asked of the server: some accept a cloud filter and ignore it.
       const arrived = withinCloudCover(response.items, maxCloudCover);
-      if (!append) pageCriteria = criteria;
+      if (!append) {
+        pageCriteria = criteria;
+        lastSearch = { options: searchOptions, request, viaGet };
+      }
       fetchedItems = append ? [...fetchedItems, ...arrived] : arrived;
+      // An API's search can be written down once it has answered, but not one only a GET request
+      // answered. Offered with results to look at: the results bar shows they are real. Judged on
+      // every page, as Load more can bring the first results after an empty first page.
+      if (lastSearch) {
+        exportSelect.hidden = !connection.isApi || lastSearch.viaGet || !fetchedItems.length;
+        syncPickRow();
+      }
       // Sorted across every page loaded, so Load more slots new items in rather than appending, and
       // a server that ignored the sort still gives the order asked for.
       allItems = sortDirection ? sortStacItems(fetchedItems, sortDirection) : fetchedItems;
@@ -2810,6 +3086,8 @@ function buildPanel(container: HTMLElement): () => void {
   const connectCatalog = async (): Promise<StacConnection | undefined> => {
     const url = urlField.input.value.trim();
     setDisabled(connectButton, true);
+    // A pending save must not write its status over this connection's.
+    searchGeneration += 1;
     setStatus(labels.connecting);
     try {
       connection = await connectStac(url, fetch, controller.signal);
@@ -2831,6 +3109,10 @@ function buildPanel(container: HTMLElement): () => void {
       const children = connection.children ?? [];
       tree.reset(children);
       tree.element.hidden = connection.isApi || !children.length;
+      releaseFilter.input.value = "";
+      releaseStatus.textContent = "";
+      releaseFilter.wrap.style.display =
+        browserOptions.releaseSearch && !tree.element.hidden ? "flex" : "none";
       searchSection.hidden = false;
       renderSection.hidden = false;
       clearSearchResults(false);
@@ -2868,15 +3150,87 @@ function buildPanel(container: HTMLElement): () => void {
       const made = await addPointCloudSet(connection, checkedItems(), controller.signal);
       const notes = [
         made.failed.length ? labels.pointCloudsFailed(made.failed.join(", ")) : "",
+        made.tileSetError ?? "",
         made.skipped ? labels.pointCloudsSkipped(made.skipped) : "",
       ].filter(Boolean);
       if (!made.layerIds.length) throw new Error(notes.join(" ") || labels.addFailed);
-      setStatus([labels.pointCloudsLoaded(made.layerIds.length), ...notes].join(" "));
+      const singles = made.layerIds.length - (made.tiles ? 1 : 0);
+      const done = [
+        made.tiles ? labels.pointCloudsTileSet(made.tiles) : "",
+        singles || !made.tiles ? labels.pointCloudsLoaded(singles) : "",
+      ].filter(Boolean);
+      setStatus([...done, ...notes].join(" "));
     } catch (error) {
       if (controller.signal.aborted) return;
       setStatus(error instanceof Error ? error.message : labels.addFailed, true);
     } finally {
       setDisabled(pointCloudButton, false);
+    }
+  });
+  exportSelect.addEventListener("change", async () => {
+    const kind = exportSelect.value;
+    exportSelect.value = "";
+    const last = lastSearch;
+    if (!connection || !last || !isStacScriptKind(kind)) return;
+    // A search or a new catalog while the file is being saved owns the status line by then.
+    const generation = searchGeneration;
+    const catalog = connection;
+    const current = () => generation === searchGeneration && catalog === connection;
+    try {
+      const script = buildStacScript(connection, last.options, kind, {
+        request: last.request,
+        viaGet: last.viaGet,
+        workers: clampParallelDownloads(Number(parallelInput.value)),
+      });
+      const saved = await saveBinaryFileWithHost(
+        appRef,
+        script.fileName,
+        new Blob([script.text], { type: script.mimeType }),
+        {
+          description: "STAC search script",
+          extensions: [script.extension],
+          mimeType: script.mimeType,
+        },
+      );
+      if (saved && current()) setStatus(labels.exportScriptSaved(script.fileName));
+    } catch (error) {
+      if (current()) setStatus(error instanceof Error ? error.message : labels.addFailed, true);
+    }
+  });
+  vpcButton.addEventListener("click", async () => {
+    if (vpcButton.disabled) return;
+    setDisabled(vpcButton, true);
+    try {
+      // The unsigned address is what the file keeps; a signature would expire.
+      const items = checkedItems();
+      const listed = vpcTilesOf(items);
+      if (!listed.length) throw new Error(labels.pointCloudsNone);
+      const text = buildVpc(
+        listed.map((tile) => ({
+          href: tile.asset.href,
+          bbox: tile.bbox,
+          id: tile.item.id,
+          properties: tile.item.properties,
+        })),
+      );
+      const saved = await saveBinaryFileWithHost(
+        appRef,
+        "stac-point-clouds.vpc",
+        new Blob([text], { type: "application/json" }),
+        { description: "Virtual point cloud", extensions: ["vpc"], mimeType: "application/json" },
+      );
+      if (!saved) return;
+      // Every ticked result that has a cloud but could not be listed, whatever the reason.
+      const left = items.filter((item) => pointCloudOf(item)).length - listed.length;
+      setStatus(
+        [labels.pointCloudsVpcSaved(listed.length), left ? labels.pointCloudsVpcLeftOut(left) : ""]
+          .filter(Boolean)
+          .join(" "),
+      );
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : labels.addFailed, true);
+    } finally {
+      setDisabled(vpcButton, false);
     }
   });
   mosaicSelect.addEventListener("change", async () => {
@@ -3271,6 +3625,7 @@ export const maplibrePlanetOpenDataPlugin = defineBuiltInPlugin(
     PLANET_OPEN_DATA_PLUGIN_ID,
     builtInPluginMetadata("geolibre-planet-open-data").name,
     PLANET_DISASTER_DATA_CATALOG_URL,
+    { releaseSearch: true },
   ),
 );
 

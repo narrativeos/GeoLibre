@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
+import operator
+import os
 import struct
 import zlib
 from dataclasses import asdict, dataclass, field
@@ -10,6 +13,31 @@ from pathlib import Path
 from typing import Any
 
 from .render import encode_png
+
+MAX_PNG_BYTES = 64 * 1024 * 1024
+
+
+def _read_png_bytes(path: Path, *, max_bytes: int | None = None) -> bytes:
+    """Validate a ``.png`` image path and read its bytes up to ``max_bytes``."""
+    limit = MAX_PNG_BYTES if max_bytes is None else max_bytes
+    if path.suffix.lower() != ".png":
+        raise ValueError(f"Expected a .png image path, got: {path.name}")
+    size = path.stat().st_size
+    if size > limit:
+        raise ValueError(
+            f"PNG image exceeds the {limit // (1024 * 1024)} MiB size limit: {path.name}"
+        )
+    with path.open("rb") as fh:
+        data = fh.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(
+            f"PNG image exceeds the {limit // (1024 * 1024)} MiB size limit: {path.name}"
+        )
+    return data
+
+
+DEFAULT_CHANNEL_THRESHOLD = 2
+"""Per-channel difference above which a pixel counts as changed by default."""
 
 
 @dataclass
@@ -35,6 +63,7 @@ class VisualDiffResult:
     tolerance: float
     passed: bool
     diff_image_path: str | None = None
+    channel_threshold: int = DEFAULT_CHANNEL_THRESHOLD
 
 
 @dataclass
@@ -56,6 +85,46 @@ class DiffReport:
         return asdict(self)
 
 
+def validate_tolerance(tolerance: object) -> float:
+    """Return a visual-diff tolerance after validating its type and range."""
+    if (
+        isinstance(tolerance, bool)
+        or not isinstance(tolerance, (int, float))
+        or not 0.0 <= tolerance <= 1.0
+        or not math.isfinite(tolerance)
+    ):
+        raise ValueError("tolerance must be a finite number between 0 and 1.")
+    return float(tolerance)
+
+
+def validate_channel_threshold(value: object) -> int:
+    """Return a visual-diff channel threshold after validating type and range."""
+    value_type = type(value)
+    if isinstance(value, bool) or (
+        value_type.__module__ == "numpy" and value_type.__name__ in {"bool", "bool_"}
+    ):
+        raise ValueError("channel_threshold must be an integer between 0 and 255.")
+    try:
+        threshold = operator.index(value)
+    except TypeError as exc:
+        raise ValueError("channel_threshold must be an integer between 0 and 255.") from exc
+    if not 0 <= threshold <= 255:
+        raise ValueError("channel_threshold must be an integer between 0 and 255.")
+    return int(threshold)
+
+
+def _reject_diff_image_input_collision(diff_image: Path | None, *inputs: Path) -> None:
+    """Reject a diff output path that refers to any input file."""
+    if diff_image is None:
+        return
+    resolved_output = diff_image.resolve()
+    for input_path in inputs:
+        if resolved_output == input_path.resolve() or (
+            diff_image.exists() and input_path.exists() and os.path.samefile(diff_image, input_path)
+        ):
+            raise ValueError("--diff-image must not refer to an input file.")
+
+
 def _paeth(a: int, b: int, c: int) -> int:
     p = a + b - c
     pa = abs(p - a)
@@ -69,26 +138,44 @@ def _paeth(a: int, b: int, c: int) -> int:
 
 
 def decode_png(data: bytes) -> tuple[int, int, bytes]:
-    """Decode an 8-bit RGB or RGBA PNG into ``(width, height, rgba_bytes)``."""
+    """Decode an 8-bit RGB or RGBA PNG into ``(width, height, rgba_bytes)``.
+
+    Critical-chunk CRCs are validated; ancillary-chunk CRCs are ignored.
+    """
     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
         raise ValueError("Invalid PNG signature.")
     pos = 8
     width = height = bit_depth = color_type = interlace = 0
     idat_chunks: list[bytes] = []
+    has_iend = False
     while pos + 8 <= len(data):
         length = struct.unpack(">I", data[pos : pos + 4])[0]
+        if pos + 12 + length > len(data):
+            raise ValueError("Truncated PNG chunk.")
         ctype = data[pos + 4 : pos + 8]
         payload = data[pos + 8 : pos + 8 + length]
+        # Bit 5 of the first type byte is the ancillary flag; clear means critical.
+        if (ctype[0] & 0x20) == 0:
+            expected_crc = struct.unpack(">I", data[pos + 8 + length : pos + 12 + length])[0]
+            actual_crc = zlib.crc32(payload, zlib.crc32(ctype))
+            if actual_crc != expected_crc:
+                chunk_name = ctype.decode("ascii", errors="replace")
+                raise ValueError(f"Invalid PNG chunk CRC for {chunk_name}.")
         pos += 12 + length
         if ctype == b"IHDR":
+            if len(payload) != 13:
+                raise ValueError("Invalid PNG IHDR chunk length.")
             width, height, bit_depth, color_type, _, _, interlace = struct.unpack(
                 ">IIBBBBB", payload
             )
         elif ctype == b"IDAT":
             idat_chunks.append(payload)
         elif ctype == b"IEND":
+            has_iend = True
             break
 
+    if not has_iend:
+        raise ValueError("PNG is missing the IEND chunk.")
     if bit_depth != 8 or color_type not in (2, 6):
         raise ValueError(
             f"Unsupported PNG format (bit_depth={bit_depth}, color_type={color_type})."
@@ -102,10 +189,13 @@ def decode_png(data: bytes) -> tuple[int, int, bytes]:
     stride = width * bpp
     expected_bytes = height * (1 + stride)
     decompressor = zlib.decompressobj()
-    raw = decompressor.decompress(b"".join(idat_chunks), expected_bytes + 1)
-    if len(raw) > expected_bytes or decompressor.unconsumed_tail:
-        raise ValueError("Decompressed PNG data exceeds declared image dimensions.")
-    raw += decompressor.flush(1)
+    try:
+        raw = decompressor.decompress(b"".join(idat_chunks), expected_bytes + 1)
+        if len(raw) > expected_bytes or decompressor.unconsumed_tail:
+            raise ValueError("Decompressed PNG data exceeds declared image dimensions.")
+        raw += decompressor.flush(1)
+    except zlib.error as exc:
+        raise ValueError(f"Invalid PNG compressed data: {exc}") from exc
     if len(raw) > expected_bytes:
         raise ValueError("Decompressed PNG data exceeds declared image dimensions.")
     if len(raw) < expected_bytes:
@@ -162,11 +252,14 @@ def compare_png_images(
     *,
     diff_image_path: Path | None = None,
     tolerance: float = 0.01,
-    channel_threshold: int = 2,
+    channel_threshold: int = DEFAULT_CHANNEL_THRESHOLD,
 ) -> VisualDiffResult:
-    """Compare two PNG images pixel-by-pixel and optionally emit a highlighted diff PNG."""
-    w1, h1, rgba1 = decode_png(before_path.read_bytes())
-    w2, h2, rgba2 = decode_png(after_path.read_bytes())
+    """Compare PNGs and optionally emit a diff; reject invalid comparison settings."""
+    tolerance = validate_tolerance(tolerance)
+    channel_threshold = validate_channel_threshold(channel_threshold)
+    _reject_diff_image_input_collision(diff_image_path, before_path, after_path)
+    w1, h1, rgba1 = decode_png(_read_png_bytes(before_path))
+    w2, h2, rgba2 = decode_png(_read_png_bytes(after_path))
     if (w1, h1) != (w2, h2):
         raise ValueError(f"Image dimensions differ: {w1}x{h1} vs {w2}x{h2}.")
 
@@ -177,11 +270,16 @@ def compare_png_images(
 
     for px in range(total):
         i = px * 4
-        dr = abs(rgba1[i] - rgba2[i])
-        dg = abs(rgba1[i + 1] - rgba2[i + 1])
-        db = abs(rgba1[i + 2] - rgba2[i + 2])
-        da = abs(rgba1[i + 3] - rgba2[i + 3])
-        delta = max(dr, dg, db, da)
+        alpha1 = rgba1[i + 3]
+        alpha2 = rgba2[i + 3]
+        if alpha1 == 0 and alpha2 == 0:
+            delta = 0
+        else:
+            dr = abs(rgba1[i] - rgba2[i])
+            dg = abs(rgba1[i + 1] - rgba2[i + 1])
+            db = abs(rgba1[i + 2] - rgba2[i + 2])
+            da = abs(alpha1 - alpha2)
+            delta = max(dr, dg, db, da)
         if delta > max_delta:
             max_delta = delta
         if delta > channel_threshold:
@@ -189,10 +287,11 @@ def compare_png_images(
             if diff_buf is not None:
                 diff_buf[i : i + 4] = b"\xef\x44\x44\xff"  # Highlight changed pixels in red
         elif diff_buf is not None:
-            # Dim unchanged pixels for visual context
-            diff_buf[i] = rgba2[i] // 2 + 128
-            diff_buf[i + 1] = rgba2[i + 1] // 2 + 128
-            diff_buf[i + 2] = rgba2[i + 2] // 2 + 128
+            # Composite over white, then dim unchanged pixels for visual context
+            white = 255 * (255 - alpha2) + 127
+            diff_buf[i] = ((rgba2[i] * alpha2 + white) // 255) // 2 + 128
+            diff_buf[i + 1] = ((rgba2[i + 1] * alpha2 + white) // 255) // 2 + 128
+            diff_buf[i + 2] = ((rgba2[i + 2] * alpha2 + white) // 255) // 2 + 128
             diff_buf[i + 3] = 255
 
     ratio = changed / total if total > 0 else 0.0
@@ -208,6 +307,7 @@ def compare_png_images(
         diff_ratio=ratio,
         max_channel_delta=max_delta,
         tolerance=tolerance,
+        channel_threshold=channel_threshold,
         passed=ratio <= tolerance,
         diff_image_path=str(diff_image_path) if diff_image_path is not None else None,
     )
@@ -220,6 +320,27 @@ def _feature_count(layer: dict[str, Any]) -> int:
     return 0
 
 
+def _index_layers(project: object, path: Path) -> dict[str, dict[str, Any]]:
+    """Validate a project structure and index its layers by ID."""
+    if not isinstance(project, dict):
+        raise ValueError(f"{path}: Project root must be a JSON object.")
+    layers = project.get("layers")
+    if not isinstance(layers, list):
+        raise ValueError(f"{path}: Project must contain a layers array.")
+
+    indexed: dict[str, dict[str, Any]] = {}
+    for index, layer in enumerate(layers):
+        if not isinstance(layer, dict):
+            raise ValueError(f"{path}: Layer at index {index} is not an object.")
+        layer_id = layer.get("id")
+        if not isinstance(layer_id, str) or not layer_id.strip():
+            raise ValueError(f"{path}: Layer at index {index} lacks a valid id.")
+        if layer_id in indexed:
+            raise ValueError(f"{path}: Duplicate layer id: {layer_id}")
+        indexed[layer_id] = layer
+    return indexed
+
+
 def diff_projects(
     before_path: Path,
     after_path: Path,
@@ -228,27 +349,25 @@ def diff_projects(
     image_after: Path | None = None,
     diff_image: Path | None = None,
     tolerance: float = 0.01,
+    channel_threshold: int = DEFAULT_CHANNEL_THRESHOLD,
 ) -> DiffReport:
     """Compare two GeoLibre projects structurally and optionally compare rendered PNGs.
 
     When both ``image_before`` and ``image_after`` are provided, ``passed`` gates on
     whether the visual pixel-change ratio stays within ``tolerance`` while structural
-    changes are still reported in the returned :class:`DiffReport`. When no images
-    are supplied, ``passed`` requires zero structural changes.
+    changes are still reported in the returned :class:`DiffReport`. A pixel is changed
+    when any channel delta exceeds ``channel_threshold``. Pixels that are fully
+    transparent in both images count as unchanged, whatever RGB they store.
+    ``diff_image`` requires both input images. When no images are supplied, ``passed``
+    requires zero structural changes.
     """
-    before = json.loads(before_path.read_text(encoding="utf-8"))
-    after = json.loads(after_path.read_text(encoding="utf-8"))
+    tolerance = validate_tolerance(tolerance)
+    channel_threshold = validate_channel_threshold(channel_threshold)
+    before = json.loads(before_path.read_text(encoding="utf-8-sig"))
+    after = json.loads(after_path.read_text(encoding="utf-8-sig"))
 
-    before_layers = {
-        str(layer["id"]): layer
-        for layer in (before.get("layers") or ())
-        if isinstance(layer, dict) and "id" in layer
-    }
-    after_layers = {
-        str(layer["id"]): layer
-        for layer in (after.get("layers") or ())
-        if isinstance(layer, dict) and "id" in layer
-    }
+    before_layers = _index_layers(before, before_path)
+    after_layers = _index_layers(after, after_path)
 
     added = sorted(set(after_layers) - set(before_layers))
     removed = sorted(set(before_layers) - set(after_layers))
@@ -279,6 +398,11 @@ def diff_projects(
         raise ValueError(
             "Both --image-before and --image-after must be supplied together for visual diff."
         )
+    if diff_image is not None and image_before is None:
+        raise ValueError(
+            "Both --image-before and --image-after must be supplied when --diff-image is used."
+        )
+    _reject_diff_image_input_collision(diff_image, before_path, after_path)
     visual: VisualDiffResult | None = None
     if image_before is not None and image_after is not None:
         visual = compare_png_images(
@@ -286,6 +410,7 @@ def diff_projects(
             image_after,
             diff_image_path=diff_image,
             tolerance=tolerance,
+            channel_threshold=channel_threshold,
         )
 
     has_structural = bool(added or removed or modified or project_changes)

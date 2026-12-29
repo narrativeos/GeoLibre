@@ -6,6 +6,8 @@ import type * as maplibregl from "maplibre-gl";
 import { sourceId } from "./geojson-loader";
 import { circlePaint, fillExtrusionPaint, fillPaint, linePaint, rasterPaint } from "./style-mapper";
 import { proxyWmsTiles } from "./wms-proxy";
+import { webWmsTiles } from "./wms-tile-protocol";
+import { wmtsRenderableTilesForMap } from "./wmts-tile-protocol";
 import { tileTemplatesForMapCrs } from "./active-map-crs";
 import {
   withFeatureFilters,
@@ -15,6 +17,8 @@ import {
   stringSource,
   ensureLayer,
   removeIfExists,
+  consumeSourceReloadRevision,
+  resetSourceReloadRevision,
 } from "./layer-sync-common";
 
 export function syncRasterTileLayer(
@@ -40,6 +44,7 @@ export function syncRasterTileLayer(
     return;
   }
   if (!map.getSource(src)) {
+    resetSourceReloadRevision(map, layer);
     const bounds = boundsSource(layer.source.bounds);
     const minzoom = numberSource(layer.source.minzoom);
     const maxzoom = numberSource(layer.source.maxzoom);
@@ -54,23 +59,31 @@ export function syncRasterTileLayer(
       ...(addressed.scheme === "tms" ? { scheme: "tms" as const } : {}),
       ...(attribution ? { attribution } : {}),
     });
-  } else if (
-    typeof layer.metadata.stacRendering === "string" ||
-    typeof layer.metadata.arcgisRenderingRule === "string"
-  ) {
-    // A STAC rendering's recipe, or an ArcGIS ImageServer's raster function, is
-    // in its tile URL, and the Style panel, the Earthdata GIS browser (and an
-    // undo) change it. A raster source is otherwise added once and left, so its
-    // tiles are handed over here.
+  } else {
+    const forceReload = consumeSourceReloadRevision(map, layer);
     const source = map.getSource(src) as
       | { tiles?: string[]; setTiles?: (tiles: string[]) => void }
       | undefined;
-    const current = source?.tiles;
-    const same =
-      current !== undefined &&
-      current.length === addressed.tiles.length &&
-      current.every((tile, index) => tile === addressed.tiles[index]);
-    if (source?.setTiles && !same) source.setTiles(addressed.tiles);
+    if (forceReload) {
+      if (source?.setTiles && addressed.tiles.length > 0) {
+        source.setTiles(addressed.tiles);
+        map.triggerRepaint();
+      }
+    } else if (
+      typeof layer.metadata.stacRendering === "string" ||
+      typeof layer.metadata.arcgisRenderingRule === "string"
+    ) {
+      // A STAC rendering's recipe, or an ArcGIS ImageServer's raster function, is
+      // in its tile URL, and the Style panel, the Earthdata GIS browser (and an
+      // undo) change it. A raster source is otherwise added once and left, so its
+      // tiles are handed over here.
+      const current = source?.tiles;
+      const same =
+        current !== undefined &&
+        current.length === addressed.tiles.length &&
+        current.every((tile, index) => tile === addressed.tiles[index]);
+      if (source?.setTiles && !same) source.setTiles(addressed.tiles);
+    }
   }
   ensureLayer(
     map,
@@ -202,12 +215,15 @@ export function syncImageLayer(map: maplibregl.Map, layer: GeoLibreLayer, before
   );
 }
 
-// Adapted to the map's CRS before the dev proxy wraps them: the adaptation
-// reads the template's query string, which the proxy URL-encodes.
+// Adapted to the map's CRS before the dev proxy and web WMS protocol wrap
+// them: the adaptation reads the template's query string, which the wrappers
+// URL-encode.
 function getRenderableRasterTiles(map: maplibregl.Map, layer: GeoLibreLayer): string[] {
-  return proxyWmsTiles(
+  const wmtsTiles = wmtsRenderableTilesForMap(map, layer);
+  if (wmtsTiles !== null) return wmtsTiles;
+  return webWmsTiles(
     layer.type,
-    tileTemplatesForMapCrs(map, (layer.source.tiles as string[]) ?? []),
+    proxyWmsTiles(layer.type, tileTemplatesForMapCrs(map, (layer.source.tiles as string[]) ?? [])),
   );
 }
 
@@ -260,6 +276,7 @@ export function syncVectorTileLayer(
   if (!url && !(tiles && tiles.length > 0)) return;
   const existingSource = map.getSource(src) as VectorSourceLike | undefined;
   if (!existingSource) {
+    resetSourceReloadRevision(map, layer);
     if (url) {
       map.addSource(src, { type: "vector", url });
     } else {
@@ -273,6 +290,14 @@ export function syncVectorTileLayer(
           ? { bounds: bounds as [number, number, number, number] }
           : {}),
       });
+    }
+  } else if (consumeSourceReloadRevision(map, layer)) {
+    if (url && typeof existingSource.setUrl === "function") {
+      existingSource.setUrl(url);
+      map.triggerRepaint();
+    } else if (tiles && tiles.length > 0 && typeof existingSource.setTiles === "function") {
+      existingSource.setTiles(tiles);
+      map.triggerRepaint();
     }
   } else {
     // The source already exists, so a changed endpoint has to be pushed into it:
@@ -407,7 +432,11 @@ function syncMbtilesVectorLayer(
   const tiles = (layer.source.tiles as string[] | undefined) ?? [];
   if (tiles.length === 0) return;
 
-  if (!map.getSource(src)) {
+  const existingMbtilesSource = map.getSource(src) as
+    | { setTiles?: (tiles: string[]) => void }
+    | undefined;
+  if (!existingMbtilesSource) {
+    resetSourceReloadRevision(map, layer);
     map.addSource(src, {
       type: "vector",
       tiles,
@@ -415,6 +444,12 @@ function syncMbtilesVectorLayer(
       maxzoom: layer.source.maxzoom as number | undefined,
       minzoom: layer.source.minzoom as number | undefined,
     });
+  } else if (
+    consumeSourceReloadRevision(map, layer) &&
+    typeof existingMbtilesSource.setTiles === "function"
+  ) {
+    existingMbtilesSource.setTiles(tiles);
+    map.triggerRepaint();
   }
 
   const visibility = layer.visible ? "visible" : "none";

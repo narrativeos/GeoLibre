@@ -36,13 +36,22 @@ import {
   closeFloatingPanel,
   getOpenFloatingPanels,
   isPluginEngineSupported,
+  PluginApiIncompatibleError,
+  assertPluginApiCompatible,
+  checkPluginApiCompatibility,
+  resolveHostPluginApiVersion,
   setLocalizedErrorTranslator,
 } from "@geolibre/plugins/runtime";
 import {
-  openControlPanel,
-  closeControlPanel,
-  isControlPanelVisible,
+  openControlPanel as openPluginControlPanel,
+  closeControlPanel as closePluginControlPanel,
+  isControlPanelVisible as isPluginControlPanelVisible,
 } from "@geolibre/plugins/control-panels";
+import {
+  closeOverviewMapPanel,
+  isOverviewMapPanelVisible,
+  openOverviewMapPanel,
+} from "../lib/overview-map-control";
 import {
   addZarrRasterLayer,
   queryZarrLayer,
@@ -74,6 +83,7 @@ import {
   REVERSE_GEOCODE_PLUGIN_ID,
   EFFECTS_PLUGIN_ID,
   GEO_EDITOR_PLUGIN_ID,
+  LAYER_CONTROL_PLUGIN_ID,
 } from "@geolibre/plugins/plugin-ids";
 import { type TemporalLayerAdapter, type EffectsSettings } from "@geolibre/plugins";
 import {
@@ -83,8 +93,8 @@ import {
 } from "@geolibre/plugins/effects-settings";
 import { registerSentinel2CompositeProtocol } from "@geolibre/plugins/sentinel2-composite";
 import { registerStacRenderProtocol } from "@geolibre/plugins/stac-render";
+import { getControlMap } from "@geolibre/plugins/style-map";
 import { registerJaxaEarthProtocol } from "@geolibre/plugins/jaxa-earth-api";
-import { queryOvertureFeatures } from "@geolibre/plugins/overture-query";
 import {
   getGeometryEditTargetLayerId,
   getLastGeometryEditEnd,
@@ -94,11 +104,20 @@ import {
 import { getDeploymentPolicy, readDeploymentEnvValue } from "../lib/deployment-env";
 import type { DeploymentPolicy } from "../lib/deployment-policy";
 import { useDeploymentPolicy, useDeploymentPolicyRevision } from "./useDeploymentPolicy";
-import { evaluatePlugin, type PluginPolicyDenial } from "../lib/plugin-policy";
+import {
+  evaluatePlugin,
+  getDisabledBuiltInPluginIds,
+  type PluginPolicyDenial,
+} from "../lib/plugin-policy";
 import { fetchPluginRegistryShared } from "../lib/plugin-registry";
 import { bundleFromZipBytes } from "../lib/plugin-archive-unpack";
-import { CesiumEngine, getPrimaryCesiumControlHost, type MapEngine } from "@geolibre/map";
-import type { GeoLibrePlugin, GeoLibreMapControlPosition } from "@geolibre/plugins";
+import { getPrimaryCesiumControlHost, type CesiumEngine, type MapEngine } from "@geolibre/map";
+import type {
+  GeoLibreAppAPI,
+  GeoLibreExternalPluginManifest,
+  GeoLibreMapControlPosition,
+  GeoLibrePlugin,
+} from "@geolibre/plugins";
 import { invoke } from "@tauri-apps/api/core";
 import { readFile } from "@tauri-apps/plugin-fs";
 import type { RefObject } from "react";
@@ -122,6 +141,7 @@ import {
   PluginPolicyError,
 } from "../lib/external-plugins";
 import { appendDiagnostic } from "../lib/diagnostics";
+import { notify } from "../lib/notify";
 import {
   arcgisAuthErrorKey,
   arcgisLayerTokenProvider,
@@ -136,6 +156,7 @@ import { pickZarrDirectory, zarrDirectoryPickerSupported } from "../lib/zarr-dir
 import { partitionProjectPluginManifestUrls } from "../lib/plugin-trust";
 import i18n from "../i18n";
 import { pluginCredentialHost } from "../lib/plugin-credentials";
+import { startPluginMapRecording } from "../lib/plugin-map-recording";
 import { setTimeSliderOpenedByBinding, shouldCloseTimeSliderDock } from "../lib/time-slider-dock";
 import { mergeStringLists } from "../lib/string-lists";
 import { saveBinaryFileWithFallback } from "../lib/tauri-io";
@@ -145,6 +166,7 @@ import { isPluginVisible } from "../lib/ui-profile";
 import type { ActivatablePlugin } from "../lib/assistant/plugin-activation";
 import { createSettleGate } from "../lib/settle-gate";
 import { ensurePluginStylesLoaded } from "../lib/lazy-plugin-styles";
+import { queryOvertureFeaturesDeferred } from "../lib/overture-query-deferred";
 
 /** Records a plugin failure in the diagnostics panel without crashing the app. */
 export function reportPluginError(pluginId: string, action: string, error: unknown): void {
@@ -161,6 +183,9 @@ export function reportPluginError(pluginId: string, action: string, error: unkno
 const manager = new PluginManager();
 manager.onBeforeActivate((pluginId) => {
   void ensurePluginStylesLoaded(pluginId);
+});
+manager.onActivationError((pluginId, error) => {
+  reportPluginError(pluginId, "activate", error);
 });
 
 /**
@@ -188,6 +213,26 @@ export function initOverpassEndpoint(): void {
 /** Current registered plugin ids (built-in plus loaded external plugins). */
 export function getRegisteredPluginIds(): string[] {
   return manager.list().map((plugin) => plugin.id);
+}
+
+const BUILT_IN_PLUGIN_ID_SET: ReadonlySet<string> = new Set(
+  BUILT_IN_PLUGINS.map(({ metadata }) => metadata.id),
+);
+
+/**
+ * Applies `plugins.disabledBuiltins` from the active deployment policy to the
+ * shared plugin manager. Called once during startup (before the first render)
+ * and again whenever a group deployment policy is applied or cleared.
+ *
+ * Only built-in plugin ids are honoured here; external plugins remain governed
+ * by `plugins.blocked` and `plugins.allowed`.
+ */
+export function initBuiltInPluginPolicy(app?: GeoLibreAppAPI): void {
+  const disabledIds = getDisabledBuiltInPluginIds(getDeploymentPolicy(), BUILT_IN_PLUGIN_ID_SET);
+  manager.setDisabledPlugins(disabledIds, app);
+  if (app && manager.isDisabled(LAYER_CONTROL_PLUGIN_ID)) {
+    app.setBuiltInMapControlVisible("layer-control", false);
+  }
 }
 
 for (const registration of BUILT_IN_PLUGINS) manager.registerLazy(registration);
@@ -576,6 +621,7 @@ export async function installPluginArchive(
   if (policy?.plugins?.sideload === false && !sideloadDecision.allowed) {
     throw new PluginPolicyError(sourcePath, sideloadDecision);
   }
+  const app = createAppAPI(mapControllerRef);
   if (
     policy?.plugins?.allowed !== undefined ||
     policy?.plugins?.blocked?.length ||
@@ -588,11 +634,20 @@ export async function installPluginArchive(
     }
     // Refuse a blocklisted release before the install persists it.
     await assertBundleNotBlocklisted(bundle);
+    // Refuse an API-incompatible archive before overwriting any existing install.
+    assertPluginApiCompatible(bundle.manifest, resolveHostPluginApiVersion(app));
+  } else {
+    // Default path: ask Rust to read only `plugin.json` (avoiding a full-archive
+    // JS read) and check API compatibility before overwriting any existing install.
+    const manifest = await invoke<GeoLibreExternalPluginManifest>(
+      "read_external_plugin_archive_manifest",
+      { sourcePath },
+    );
+    assertPluginApiCompatible(manifest, resolveHostPluginApiVersion(app));
   }
   const pluginId = await invoke<string>("install_external_plugin_archive", {
     sourcePath,
   });
-  const app = createAppAPI(mapControllerRef);
   const wasActive = manager.isActive(pluginId);
   // The archive was overwritten in place for a reinstall; drop the loaded copy
   // so the forced re-scan re-registers the updated version under the same id.
@@ -710,6 +765,34 @@ export function listPluginArchivesFromFile(): Promise<InstalledWebPlugin[]> {
   return isTauriRuntime() ? listInstalledDesktopPlugins() : listInstalledWebPlugins();
 }
 
+/**
+ * The `projectLoadCount` and the map (null if there was none yet) at which
+ * `toggle` started each activation. The key is the promise `pendingActivation`
+ * returns, which a plugin loses when it is switched off again.
+ */
+const toggledActivations = new WeakMap<Promise<boolean>, { project: number; map: unknown }>();
+
+/**
+ * The plugins the user switched on in the open project that are still loading.
+ * The project does not list them yet, because `toggle` saves a choice only once
+ * the plugin has mounted, so a restore in the meantime has to be told to keep
+ * them. One whose map was replaced is left out: it may have started on the old
+ * map.
+ *
+ * @param appApi - The app API of the primary map engine.
+ * @returns The ids of those plugins.
+ */
+export function loadingPluginChoices(appApi: ReturnType<typeof createAppAPI>): string[] {
+  const { projectLoadCount } = useAppStore.getState();
+  const map = getControlMap(appApi);
+  return manager.list().flatMap(({ id }) => {
+    const pending = manager.pendingActivation(id);
+    const choice = pending && toggledActivations.get(pending);
+    if (choice?.project !== projectLoadCount) return [];
+    return choice.map === null || choice.map === map ? [id] : [];
+  });
+}
+
 export function usePluginRegistry() {
   const effectsPreviewApp = useRef<ReturnType<typeof createAppAPI> | null>(null);
   useSyncExternalStore(
@@ -721,9 +804,11 @@ export function usePluginRegistry() {
   return {
     plugins: manager.list(),
     isActive: (id: string) => manager.isActive(id),
+    isDisabled: (id: string) => manager.isDisabled(id),
     getMapControlPosition: (id: string) => manager.getMapControlPosition(id),
     getProjectState: () => manager.getProjectState(),
     toggle: (id: string, appApi: ReturnType<typeof createAppAPI>) => {
+      if (manager.isDisabled(id)) return;
       const before = JSON.stringify(projectPluginStateSnapshot());
       // Layer Swipe and split view are mutually exclusive comparison modes:
       // stacking the swipe slider over a multi-pane grid fragments the
@@ -745,11 +830,16 @@ export function usePluginRegistry() {
         manager.toggle(id, appApi);
         const pending = manager.pendingActivation(id);
         if (pending) {
+          const project = useAppStore.getState().projectLoadCount;
+          toggledActivations.set(pending, { project, map: getControlMap(appApi) });
           // Wait for the actual mount before changing the layout or saving its
-          // settings. A failed or cancelled lazy import leaves the grid intact.
+          // settings. A failed or cancelled lazy import leaves the grid intact,
+          // and a project opened in the meantime does not get the choice.
           void pending
             .then((activated) => {
-              if (activated) persistSettledToggle();
+              if (activated && useAppStore.getState().projectLoadCount === project) {
+                persistSettledToggle();
+              }
             })
             .catch((error: unknown) => reportPluginError(id, "toggle", error));
           return;
@@ -760,6 +850,9 @@ export function usePluginRegistry() {
         // state may be inconsistent. Project persistence is protected by the
         // early return below; in-memory state is not rolled back.
         reportPluginError(id, "toggle", error);
+        if (error instanceof PluginApiIncompatibleError) {
+          notify.error(error.message);
+        }
         return;
       }
       persistSettledToggle();
@@ -791,6 +884,7 @@ export function usePluginRegistry() {
     // persistence out to avoid marking the
     // project dirty and sweeping Zustand subscribers on every pixel of movement.
     previewEffectsSettings: (next: Partial<EffectsSettings>) => {
+      if (manager.isDisabled(EFFECTS_PLUGIN_ID)) return;
       // Contained like toggle/reposition: setEffectsSettings drives imperative
       // canvas code (engine.applySettings) that can throw and escape React's
       // error boundaries; surface it in diagnostics instead of crashing.
@@ -815,6 +909,7 @@ export function usePluginRegistry() {
     // appearance actually differs from what the project already holds, so a
     // no-op gesture does not flag the project dirty.
     commitEffectsSettings: () => {
+      if (manager.isDisabled(EFFECTS_PLUGIN_ID)) return;
       try {
         const storedSettings = useAppStore.getState().projectPlugins?.settings?.[EFFECTS_PLUGIN_ID];
         const currentSettings = manager
@@ -857,11 +952,13 @@ export function useExternalPluginsReady(mapControllerRef: RefObject<MapEngine | 
     // the bundled drop-ins. Untrusted project URLs are surfaced by
     // useProjectPluginTrust and only reach this scan after the user trusts them
     // (which adds them to desktopSettings and re-runs this effect). See #1062.
+    const appApi = createAppAPI(mapControllerRef);
+    initBuiltInPluginPolicy(appApi);
     const desktopSettings = useDesktopSettingsStore.getState().desktopSettings;
-    void ensureExternalPluginsLoadedWithSettings(desktopSettings, createAppAPI(mapControllerRef), {
+    void ensureExternalPluginsLoadedWithSettings(desktopSettings, appApi, {
       cancelPending: true,
     });
-  }, [pluginManifestUrls, additionalPluginDirectories, deploymentPolicyRevision]);
+  }, [pluginManifestUrls, additionalPluginDirectories, deploymentPolicyRevision, mapControllerRef]);
 
   return useSyncExternalStore(
     (listener) => {
@@ -1269,7 +1366,7 @@ export function activateTimeSliderForBinding(mapControllerRef?: RefObject<MapEng
   if (manager.isActive(TIME_SLIDER_PLUGIN_ID)) return;
   const before = JSON.stringify(projectPluginStateSnapshot());
   try {
-    manager.activate(TIME_SLIDER_PLUGIN_ID, createAppAPI(mapControllerRef));
+    void manager.activate(TIME_SLIDER_PLUGIN_ID, createAppAPI(mapControllerRef));
   } catch (error) {
     // Plugin controls are imperative MapLibre code, so a throw here would escape
     // React's error boundaries. Contain it, exactly as usePluginRegistry.toggle
@@ -1330,9 +1427,22 @@ export function useTimeSliderAutoClose(mapControllerRef: RefObject<MapEngine | n
  * engine hooks.
  */
 const appApiHost: AppApiHost = {
-  openControlPanel,
-  closeControlPanel,
-  isControlPanelVisible,
+  openControlPanel: (app, id, options) => {
+    if (id === "minimap") {
+      openOverviewMapPanel(options as Parameters<typeof openOverviewMapPanel>[0]);
+      return;
+    }
+    openPluginControlPanel(app, id, options);
+  },
+  closeControlPanel: (app, id) => {
+    if (id === "minimap") {
+      closeOverviewMapPanel();
+      return;
+    }
+    closePluginControlPanel(app, id);
+  },
+  isControlPanelVisible: (id) =>
+    id === "minimap" ? isOverviewMapPanelVisible() : isPluginControlPanelVisible(id),
   plugins: manager,
   projectPluginStateSnapshot,
   persistProjectPluginState,
@@ -1341,7 +1451,13 @@ const appApiHost: AppApiHost = {
   buildProjectSnapshot: buildProjectEgressSnapshot,
   credentials: pluginCredentialHost,
   i18n,
-  getCesiumScene: (engine) => (engine instanceof CesiumEngine ? engine.getCesiumScene() : null),
+  getCesiumScene: (engine) =>
+    // eslint-disable-next-line local/no-renderer-kind-checks -- reaches that engine's own handle
+    engine?.kind === "cesium" &&
+    "getCesiumScene" in engine &&
+    typeof engine.getCesiumScene === "function"
+      ? (engine as CesiumEngine).getCesiumScene()
+      : null,
   getPrimaryCesiumControlHost,
   addRasterToMap,
   readRasterWindow,
@@ -1359,7 +1475,8 @@ const appApiHost: AppApiHost = {
   clearTimelineRange,
   setTimelineGranularity,
   setPluginDeckLayers,
-  queryOvertureFeatures,
+  startPluginMapRecording,
+  queryOvertureFeatures: queryOvertureFeaturesDeferred,
   registerRightPanel,
   unregisterRightPanel,
   openRightPanel,
@@ -1459,8 +1576,10 @@ export function listAssistantActivatablePlugins(): ActivatablePlugin[] {
   const { uiProfile } = useDesktopSettingsStore.getState().desktopSettings;
   return manager.list().flatMap((plugin) =>
     plugin.assistant &&
+    !manager.isDisabled(plugin.id) &&
     !manager.isActive(plugin.id) &&
     isPluginEngineSupported(plugin, renderer) &&
+    checkPluginApiCompatibility(plugin, resolveHostPluginApiVersion()).compatible &&
     isPluginVisible(uiProfile, plugin.id)
       ? [
           {

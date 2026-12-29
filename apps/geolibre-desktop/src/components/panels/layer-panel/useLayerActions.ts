@@ -21,18 +21,10 @@ import {
 } from "@geolibre/core";
 import type { GeoLibreLayer } from "@geolibre/core";
 import type { FeatureCollection } from "geojson";
-import {
-  buildMapboxStyle,
-  buildGeoLibreQueryStyle,
-  buildQml,
-  buildSld,
-  mapboxStyleToJson,
-  geoLibreStyleSourceName,
-  type MapEngine,
-} from "@geolibre/map";
-import { importStyleText } from "@geolibre/map/style-import";
+import { geoLibreStyleSourceName, type MapEngine } from "@geolibre/map";
 import { commitPendingAttributeDrafts } from "../../../lib/attribute-draft-commit";
 import { writeLayerEditsToSource } from "../../../lib/batch-layer-save";
+import { isTauri } from "../../../lib/is-tauri";
 import { bindTemporalLayer, createAppAPI, usePluginRegistry } from "../../../hooks/usePlugins";
 import {
   bufferPresetsFor,
@@ -41,6 +33,7 @@ import {
   type QuickBufferPreset,
 } from "../../../lib/quick-analysis";
 import { layerParquetKeyValueMetadata } from "../../../lib/parquet-kv-metadata";
+import { clearLayerProcessingOutputFlag } from "../../../lib/processing-output";
 import { exportLidarLayer, type LidarExportFormat } from "../../../lib/lidar-export";
 import { exportRasterLayer } from "../../../lib/raster-export";
 import type { ExtrusionModelFormat } from "../../../lib/extrusion-model";
@@ -328,9 +321,19 @@ export function useLayerActions({
         );
         // A null path means the user cancelled the save dialog, so no note.
         if (savedPath !== null) {
+          // CSV export drops non-Point geometries (`vector-csv.ts`), so only
+          // clear the unsaved badge when the exported file preserves geometry.
+          const lossyCsvExport =
+            format === "csv" &&
+            egressGeojson.features.some(
+              (feature) => feature.geometry !== null && feature.geometry.type !== "Point",
+            );
+          if (!lossyCsvExport) {
+            clearLayerProcessingOutputFlag(layer.id);
+          }
           // Surface Shapefile field-name limitations so renamed/merged
           // attributes do not come as a surprise to QGIS/ArcGIS users.
-          const warnings = format === "shapefile" ? shapefileFieldWarnings(geojson) : [];
+          const warnings = format === "shapefile" ? shapefileFieldWarnings(egressGeojson) : [];
           setRefreshStatuses((current) => ({
             ...current,
             [layer.id]:
@@ -470,6 +473,7 @@ export function useLayerActions({
       layer: GeoLibreLayer,
       build: (
         geojson: FeatureCollection | null,
+        exporters: typeof import("@geolibre/map/headless"),
       ) => { text: string; warnings: string[] } | { error: string },
       fileMeta: {
         defaultName: string;
@@ -487,7 +491,7 @@ export function useLayerActions({
           layer,
           mapControllerRef.current?.getMap() ?? undefined,
         );
-        const built = build(geojson ?? null);
+        const built = build(geojson ?? null, await import("@geolibre/map/headless"));
         if ("error" in built) {
           setRefreshStatuses((current) => ({
             ...current,
@@ -530,7 +534,7 @@ export function useLayerActions({
     (layer: GeoLibreLayer) =>
       exportLayerStyle(
         layer,
-        (geojson) => {
+        (geojson, exporters) => {
           if (!geojson) {
             // A source-backed (Add Vector Layer) layer whose features are not
             // readable yet is usually a not-yet-ready map source; the Mapbox
@@ -542,8 +546,8 @@ export function useLayerActions({
                   : t("layers.exportStyleNeedsFeatures"),
             };
           }
-          const result = buildMapboxStyle(layer, geojson);
-          return { text: mapboxStyleToJson(result), warnings: result.warnings };
+          const result = exporters.buildMapboxStyle(layer, geojson);
+          return { text: exporters.mapboxStyleToJson(result), warnings: result.warnings };
         },
         {
           defaultName: `${sanitizeExportFileName(layer.name)}.style.json`,
@@ -567,7 +571,7 @@ export function useLayerActions({
     (layer: GeoLibreLayer) =>
       exportLayerStyle(
         layer,
-        (geojson) => {
+        (geojson, exporters) => {
           if (!geojson) {
             return {
               error:
@@ -576,8 +580,8 @@ export function useLayerActions({
                   : t("layers.exportStyleNeedsFeatures"),
             };
           }
-          const result = buildGeoLibreQueryStyle(layer, geojson);
-          return { text: mapboxStyleToJson(result), warnings: result.warnings };
+          const result = exporters.buildGeoLibreQueryStyle(layer, geojson);
+          return { text: exporters.mapboxStyleToJson(result), warnings: result.warnings };
         },
         {
           defaultName: `${sanitizeExportFileName(
@@ -604,8 +608,8 @@ export function useLayerActions({
     (layer: GeoLibreLayer) =>
       exportLayerStyle(
         layer,
-        (geojson) => {
-          const result = buildSld(layer, geojson);
+        (geojson, exporters) => {
+          const result = exporters.buildSld(layer, geojson);
           return { text: result.sld, warnings: result.warnings };
         },
         {
@@ -630,8 +634,8 @@ export function useLayerActions({
     (layer: GeoLibreLayer) =>
       exportLayerStyle(
         layer,
-        (geojson) => {
-          const result = buildQml(layer, geojson);
+        (geojson, exporters) => {
+          const result = exporters.buildQml(layer, geojson);
           return { text: result.qml, warnings: result.warnings };
         },
         {
@@ -671,6 +675,7 @@ export function useLayerActions({
 
   const handleImportStyle = useCallback(
     async (layer: GeoLibreLayer) => {
+      const importProjectLoadCount = useAppStore.getState().projectLoadCount;
       clearRefreshStatusTimer(layer.id);
       const fail = (message: string) => {
         setRefreshStatuses((current) => ({
@@ -699,7 +704,10 @@ export function useLayerActions({
         // still parsed and surfaces an "invalid" error rather than a silent
         // no-op that looks like a cancel.
         if (!picked || picked.text === undefined) return;
+        if (useAppStore.getState().projectLoadCount !== importProjectLoadCount) return;
 
+        const { importStyleText } = await import("@geolibre/map/style-import");
+        if (useAppStore.getState().projectLoadCount !== importProjectLoadCount) return;
         const imported = importStyleText(picked.text);
         if (!imported.ok) {
           fail(importedStyleErrorMessage(t, imported));
@@ -717,6 +725,7 @@ export function useLayerActions({
         });
         noteImportedStyle(layer.id, imported.warnings);
       } catch (error) {
+        if (useAppStore.getState().projectLoadCount !== importProjectLoadCount) return;
         fail(error instanceof Error ? error.message : t("layers.importStyleError"));
       }
     },
@@ -808,6 +817,12 @@ export function useLayerActions({
         const savedPath = await exportRasterLayer(layer, sanitizeExportFileName(layer.name));
         // A null path means the user cancelled the save dialog, so no note.
         if (savedPath !== null) {
+          // On desktop, link `localFilePath` to the exported file before clearing
+          // the unsaved indicator so saving/reopening the project can restore it;
+          // in browser downloads the layer still depends on session-local bytes.
+          if (isTauri() && savedPath.trim()) {
+            clearLayerProcessingOutputFlag(layer.id, { localFilePath: savedPath });
+          }
           setRefreshStatuses((current) => ({
             ...current,
             [layer.id]: {
@@ -850,6 +865,9 @@ export function useLayerActions({
             return rest;
           });
           return;
+        }
+        if (isTauri() && savedPath.trim()) {
+          clearLayerProcessingOutputFlag(layer.id, { localFilePath: savedPath });
         }
         setRefreshStatuses((current) => ({
           ...current,

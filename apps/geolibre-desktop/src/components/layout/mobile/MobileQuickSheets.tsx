@@ -18,6 +18,7 @@ import {
   MessageSquarePlus,
   Monitor,
   Navigation,
+  Package,
   PenTool,
   Puzzle,
   Ruler,
@@ -202,6 +203,7 @@ export interface MobileFieldSheetProps {
   onToggleGeoEditor: () => void;
   onToggleMeasure: () => void;
   onOpenOfflineBasemap: () => void;
+  onOpenOfflineDataPackage?: () => void;
   onAddComment: () => void;
 }
 
@@ -218,6 +220,7 @@ export function MobileFieldSheetContent({
   onToggleGeoEditor,
   onToggleMeasure,
   onOpenOfflineBasemap,
+  onOpenOfflineDataPackage,
   onAddComment,
 }: MobileFieldSheetProps) {
   const { t } = useTranslation();
@@ -260,6 +263,13 @@ export function MobileFieldSheetContent({
         label={t("mobileShell.field.offlineBasemap")}
         onClick={onOpenOfflineBasemap}
       />
+      {onOpenOfflineDataPackage ? (
+        <SheetActionRow
+          icon={<Package className="h-4 w-4" />}
+          label={t("mobileShell.field.offlineDataPackage")}
+          onClick={onOpenOfflineDataPackage}
+        />
+      ) : null}
       <SheetActionRow
         icon={<MessageSquarePlus className="h-4 w-4" />}
         label={t("mobileShell.field.addComment")}
@@ -276,7 +286,7 @@ export interface MobileMoreSheetProps {
   canManagePlugins: boolean;
   canManageSettings: boolean;
   diagnosticsErrorCount: number;
-  onOpenCommandPalette: () => void;
+  onOpenCommandPalette?: () => void;
   onNewProject: () => void;
   onOpenFromFile: () => void;
   onOpenFromUrl: () => void;
@@ -315,14 +325,16 @@ export function MobileMoreSheetContent({
 
   return (
     <div className="space-y-4 p-2 pb-4">
-      <button
-        type="button"
-        onClick={onOpenCommandPalette}
-        className="flex min-h-12 w-full items-center gap-3 rounded-lg border bg-muted/40 px-3 py-2 text-start text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground active:bg-accent"
-      >
-        <Search className="h-4 w-4 shrink-0" />
-        <span className="truncate">{t("mobileShell.more.commandPalette")}</span>
-      </button>
+      {onOpenCommandPalette ? (
+        <button
+          type="button"
+          onClick={onOpenCommandPalette}
+          className="flex min-h-12 w-full items-center gap-3 rounded-lg border bg-muted/40 px-3 py-2 text-start text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground active:bg-accent"
+        >
+          <Search className="h-4 w-4 shrink-0" />
+          <span className="truncate">{t("mobileShell.more.commandPalette")}</span>
+        </button>
+      ) : null}
 
       {canEditProject ? (
         <section className="space-y-1">

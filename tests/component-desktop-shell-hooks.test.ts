@@ -1,8 +1,9 @@
-import { act, i18n, mockFetch, useAppStore } from "./helpers/dom";
+import { act, i18n, mockFetch, useAppStore, waitFor } from "./helpers/dom";
 import assert from "node:assert/strict";
-import { afterEach, describe, it } from "node:test";
+import { afterEach, describe, it, mock } from "node:test";
 import { renderHook } from "@testing-library/react";
 import type { GeoLibreLayer } from "@geolibre/core";
+import type { MapControllerRef } from "../apps/geolibre-desktop/src/components/layout/toolbar/constants";
 import {
   clearDiagnostics,
   getDiagnosticsSnapshot,
@@ -10,6 +11,7 @@ import {
 } from "../apps/geolibre-desktop/src/lib/diagnostics";
 import { clearNotifications, useNotificationStore } from "../apps/geolibre-desktop/src/lib/notify";
 import { useLineOfSightTool } from "../apps/geolibre-desktop/src/lib/line-of-sight-store";
+import { DEFAULT_POPUP_RANK_LABELS } from "../packages/map/src/feature-popup";
 
 const { identifyAllLabels, useIdentifyAllLabels } =
   await import("../apps/geolibre-desktop/src/hooks/desktop-shell/useIdentifyAllLabels");
@@ -23,6 +25,8 @@ const { useKnowledgeLineOfSightExclusivity } =
   await import("../apps/geolibre-desktop/src/hooks/desktop-shell/useKnowledgeLineOfSightExclusivity");
 const { useProjectUrlSettled } =
   await import("../apps/geolibre-desktop/src/hooks/desktop-shell/useProjectUrlSettled");
+const { useDynamicalArrows } =
+  await import("../apps/geolibre-desktop/src/hooks/desktop-shell/useDynamicalArrows");
 
 const t = i18n.t.bind(i18n);
 
@@ -41,6 +45,42 @@ describe("identify-all labels", () => {
     assert.equal(labels.pixelBand(2), t("map.identifyAll.pixelBand", { index: 2 }));
     assert.equal(labels.featureFallback(7), t("map.identifyAll.featureFallback", { index: 7 }));
     assert.equal(labels.resultCount(1), t("map.identifyAll.resultCount", { count: 1 }));
+  });
+
+  it("words a ranked popup field's place", () => {
+    const { rank } = identifyAllLabels(t);
+    assert.equal(rank.position(12, 67, "highest"), "12th highest of 67");
+    assert.equal(rank.position(3, 67, "lowest"), "3rd lowest of 67");
+    assert.equal(rank.position(1, 67, "highest"), "Highest of 67");
+    assert.equal(rank.position(1, 67, "lowest"), "Lowest of 67");
+    assert.equal(rank.position(1234, 5000, "highest"), "1,234th highest of 5,000");
+    assert.equal(
+      rank.tied(rank.position(2, 67, "highest"), 1),
+      "2nd highest of 67, tied with 1 other",
+    );
+    assert.equal(
+      rank.tied(rank.position(2, 5000, "lowest"), 1500),
+      "2nd lowest of 5,000, tied with 1,500 others",
+    );
+  });
+
+  it("matches the English wording the map falls back to without a translator", () => {
+    // The map package cannot import the catalog, so it carries its own English
+    // for the popup. The two must not drift apart.
+    const { rank } = identifyAllLabels(t);
+    const places = [1, 2, 3, 4, 11, 12, 13, 21, 22, 23, 101, 111, 112, 1234];
+    for (const order of ["highest", "lowest"] as const) {
+      for (const place of places) {
+        const expected = DEFAULT_POPUP_RANK_LABELS.position(place, 5000, order);
+        assert.equal(rank.position(place, 5000, order), expected);
+        for (const others of [1, 2, 1500]) {
+          assert.equal(
+            rank.tied(expected, others),
+            DEFAULT_POPUP_RANK_LABELS.tied(expected, others),
+          );
+        }
+      }
+    }
   });
 
   it("keeps the same object across renders until the translator changes", () => {
@@ -207,6 +247,107 @@ describe("plugin registry prefetch", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+});
+
+describe("wind arrows", () => {
+  it("reads them while the project has such a layer and the map draws arrows", async () => {
+    // Every read starts at the catalog, which fails here: the layer then says so.
+    let reads = 0;
+    mockFetch(async () => {
+      reads += 1;
+      return new Response("", { status: 503 });
+    });
+    const logged = mock.method(console, "error", () => {});
+    const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+    const moveTo = async (lng: number) => {
+      const { setMapView } = useAppStore.getState();
+      act(() => setMapView({ center: [lng, 0], zoom: 5, bbox: [lng - 9, -5, lng + 9, 5] }));
+      await settled();
+    };
+    const store = useAppStore.getState();
+    const controllerRef = { current: null };
+    const { rerender, unmount } = renderHook(
+      ({ generation }) => useDynamicalArrows(controllerRef, generation),
+      { initialProps: { generation: 1 } },
+    );
+    await moveTo(0);
+    assert.equal(reads, 0);
+
+    let layerId = "";
+    act(() => {
+      const slice = { init_time: 0, lead_time: 0 };
+      const dynamicalArrows = { dataset: "gfs", variable: "wind_u_10m", slice };
+      const none = { type: "FeatureCollection" as const, features: [] };
+      layerId = store.addGeoJsonLayer("Wind", none, undefined, null, {
+        metadata: { dynamicalArrows },
+      });
+    });
+    const failure = () =>
+      useAppStore.getState().layers.find(({ id }) => id === layerId)?.connection?.lastError;
+    await waitFor(() => assert.match(failure() ?? "", /Could not read the arrows/));
+    assert.equal(reads, 1);
+    await moveTo(40);
+    assert.equal(reads, 2);
+
+    act(() => store.setPrimaryRenderer("cesium"));
+    await moveTo(80);
+    assert.equal(reads, 2, "the 3D globe draws no arrows");
+    act(() => store.setPrimaryRenderer("mapbox"));
+    await settled();
+    assert.equal(reads, 3);
+    rerender({ generation: 2 });
+    await settled();
+    assert.equal(reads, 4, "a new map can have another scale");
+
+    unmount();
+    await moveTo(120);
+    assert.equal(reads, 4);
+    logged.mock.restore();
+  });
+
+  it("draws winds as moving lines on the map there is now, if its renderer can", async () => {
+    mockFetch(async () => new Response("", { status: 503 }));
+    const logged = mock.method(console, "error", () => {});
+    const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+    /** A map that knows who waits for its terrain to change, as moving lines do. */
+    const newMap = () => {
+      const waiting = new Set<unknown>();
+      return {
+        waiting,
+        getTerrain: () => null,
+        on: (_event: string, listener: unknown) => waiting.add(listener),
+        off: (_event: string, listener: unknown) => waiting.delete(listener),
+      };
+    };
+    let map = newMap();
+    const engine = { getMap: () => map };
+    const controllerRef = { current: engine } as unknown as MapControllerRef;
+    const store = useAppStore.getState();
+    act(() => {
+      store.setPrimaryRenderer("maplibre");
+      const dynamicalArrows = { dataset: "gfs", variable: "wind_u_10m", slice: {}, moving: true };
+      const none = { type: "FeatureCollection" as const, features: [] };
+      store.addGeoJsonLayer("Wind", none, undefined, null, { metadata: { dynamicalArrows } });
+    });
+    const { rerender, unmount } = renderHook(
+      ({ generation }) => useDynamicalArrows(controllerRef, generation),
+      { initialProps: { generation: 1 } },
+    );
+    await waitFor(() => assert.equal(map.waiting.size, 1));
+
+    const before = map;
+    map = newMap();
+    rerender({ generation: 2 });
+    await waitFor(() => assert.equal(map.waiting.size, 1));
+    assert.equal(before.waiting.size, 0);
+
+    // Mapbox has arrows too, but its custom layers are not MapLibre's.
+    act(() => store.setPrimaryRenderer("mapbox"));
+    await settled();
+    assert.equal(map.waiting.size, 0);
+    unmount();
+    logged.mock.restore();
   });
 });
 

@@ -60,7 +60,29 @@ _CREDENTIAL_FIELD_NAMES = {
 # state (`sr` is a spatial reference on an ArcGIS source).
 _CREDENTIAL_URL_PARAMS = _CREDENTIAL_FIELD_NAMES | {
     _normalize_credential_name(name)
-    for name in ("key", "sig", "se", "sp", "sv", "sr", "st", "skoid")
+    for name in (
+        "key",
+        "tk",
+        "sig",
+        "se",
+        "sp",
+        "sv",
+        "sr",
+        "st",
+        "skoid",
+        "sktid",
+        "skt",
+        "ske",
+        "sks",
+        "skv",
+        "scid",
+        "awsaccesskeyid",
+        "googleaccessid",
+        "access_key",
+        "secret_key",
+        "private_key",
+        "x-api-key",
+    )
 }
 
 
@@ -75,38 +97,106 @@ _HEADER_REFERENCE_ONLY = re.compile(r"(?:[A-Za-z][A-Za-z0-9._-]*\s+)?\$\{[A-Za-z
 
 _HEADER_FIELD_NAMES = {"requestheaders", "headers"}
 
+_EMBEDDED_URL_RE = re.compile(
+    r"(?<=')[a-z][a-z0-9+.-]*://[^\s'<>]+"
+    r'|(?<=")[a-z][a-z0-9+.-]*://[^\s"<>]+'
+    r'|(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://[^\s"<>]+',
+    re.IGNORECASE,
+)
+_STANDALONE_URL_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://", re.IGNORECASE)
+_WHITESPACE_OR_ANGLE_RE = re.compile(r"[\s<>]")
 
-def _redact_url(value: str) -> str:
-    """Strip URL userinfo and credential parameters without re-encoding it."""
+
+def _split_unbalanced_trailing_parens(url: str) -> tuple[str, str]:
+    """Split unbalanced trailing ')' characters off an embedded URL match."""
+    open_count = 0
+    for ch in url:
+        if ch == "(":
+            open_count += 1
+        elif ch == ")":
+            open_count -= 1
+    end = len(url)
+    while open_count < 0 and end > 0 and url[end - 1] == ")":
+        end -= 1
+        open_count += 1
+    return url[:end], url[end:]
+
+
+def _redact_single_url(value: str) -> str:
+    """Strip userinfo and credential parameters from a single URL-shaped string."""
 
     def keep_params(params: str) -> str:
-        return "&".join(
-            pair
-            for pair in params.split("&")
-            if pair
-            and _normalize_credential_name(name := unquote_plus(pair.split("=", 1)[0]).lower())
-            not in _CREDENTIAL_URL_PARAMS
-            and not name.startswith(("x-amz-", "x-goog-"))
-        )
+        kept: list[str] = []
+        for pair in params.split("&"):
+            if not pair:
+                continue
+            raw_name = unquote_plus(pair.split("=", 1)[0]).lower()
+            normalized = _normalize_credential_name(raw_name)
+            if normalized in _CREDENTIAL_URL_PARAMS or normalized.startswith(("xamz", "xgoog")):
+                continue
+            kept.append(pair)
+        return "&".join(kept)
 
     before_hash, separator, fragment = value.partition("#")
-    base, query_separator, query = before_hash.partition("?")
-    scheme_match = re.match(r"(?i)([a-z][a-z0-9+.-]*://)", base)
-    if scheme_match:
-        authority_start = scheme_match.end()
+    orig_base, query_separator, query = before_hash.partition("?")
+    base = orig_base
+    scheme_index = base.find("://")
+    if scheme_index != -1:
+        authority_start = scheme_index + 3
         authority_end = base.find("/", authority_start)
         if authority_end == -1:
             authority_end = len(base)
         authority = base[authority_start:authority_end]
         if "@" in authority:
             base = base[:authority_start] + authority.rsplit("@", 1)[1] + base[authority_end:]
-    kept_query = keep_params(query) if query_separator else ""
-    kept_fragment = keep_params(fragment) if separator and "=" in fragment else fragment
+    kept_query = keep_params(query) if query_separator else None
+    kept_fragment = (
+        keep_params(fragment)
+        if separator and "=" in fragment
+        else (fragment if separator else None)
+    )
+    if (
+        base == orig_base
+        and (not query_separator or kept_query == query)
+        and (not separator or kept_fragment == fragment)
+    ):
+        return value
     return (
         base
         + (f"?{kept_query}" if kept_query else "")
         + (f"#{kept_fragment}" if kept_fragment else "")
     )
+
+
+def _redact_url(value: str) -> str:
+    """Strip URL userinfo and credential parameters from standalone or inline URLs."""
+    first_scheme = value.find("://")
+    if first_scheme != -1:
+        has_multiple_urls = value.find("://", first_scheme + 3) != -1
+        is_standalone = (
+            bool(_STANDALONE_URL_SCHEME_RE.match(value))
+            and not _WHITESPACE_OR_ANGLE_RE.search(value)
+            and not has_multiple_urls
+        )
+        if not is_standalone:
+
+            def _replace(match: re.Match[str]) -> str:
+                candidate, trailing = _split_unbalanced_trailing_parens(match.group(0))
+                return _redact_single_url(candidate) + trailing
+
+            return _EMBEDDED_URL_RE.sub(_replace, value)
+    return _redact_single_url(value)
+
+
+def _is_coordinate_tree(value: Any, _depth: int = 0) -> bool:
+    """Return True if *value* is a nested list of finite/numeric GeoJSON coordinates."""
+    if _depth > 8:
+        return False
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    return isinstance(value, list) and all(_is_coordinate_tree(item, _depth + 1) for item in value)
 
 
 def _redact_config(value: Any, depth: int = 0) -> Any:
@@ -119,10 +209,11 @@ def _redact_config(value: Any, depth: int = 0) -> Any:
         return [_redact_config(item, depth + 1) for item in value]
     if not isinstance(value, dict):
         return copy.deepcopy(value)
-    if value.get("type") in {"FeatureCollection", "Feature", "GeometryCollection"}:
-        return copy.deepcopy(value)
     result: dict[str, Any] = {}
     for key, nested in value.items():
+        if key == "coordinates" and isinstance(nested, list) and _is_coordinate_tree(nested):
+            result[key] = copy.deepcopy(nested)
+            continue
         name = _normalize_credential_name(key)
         if name in _HEADER_FIELD_NAMES and isinstance(nested, dict):
             kept = {
@@ -182,14 +273,82 @@ def redact_url(url: str) -> str:
 #: taken from a caught error, which a future refresh path could easily build
 #: from the request URL. Sweeping it costs nothing and keeps the no-secret
 #: guarantee from depending on how an error message is worded.
-_LAYER_CREDENTIAL_FIELDS = ("source", "metadata", "sourcePath", "connection", "streaming")
+_LAYER_CREDENTIAL_FIELDS = (
+    "source",
+    "metadata",
+    "sourcePath",
+    "connection",
+    "streaming",
+    "derivation",
+)
+
+
+_GEOJSON_PAYLOAD_TYPES = frozenset({"FeatureCollection", "Feature", "GeometryCollection"})
+_GEOJSON_DATA_KEYS = frozenset(
+    {"type", "features", "geometry", "properties", "id", "bbox", "crs", "geometries", "coordinates"}
+)
+
+
+def _is_geojson_payload(value: Any) -> bool:
+    """Return True when *value* looks like a GeoJSON feature/collection payload."""
+    return isinstance(value, dict) and value.get("type") in _GEOJSON_PAYLOAD_TYPES
+
+
+def _preserve_layer_geojson_payload(value: dict[str, Any], depth: int = 0) -> dict[str, Any]:
+    """Return a detached layer GeoJSON payload keeping feature properties intact.
+
+    Non-standard extra keys attached to the GeoJSON object or individual
+    Feature entries are still swept through :func:`_redact_config`, while
+    standard GeoJSON fields (including user feature ``properties``) are
+    preserved verbatim.
+    """
+    result: dict[str, Any] = {}
+    for key, nested in value.items():
+        if key == "features" and isinstance(nested, list):
+            if depth >= _MAX_REDACT_DEPTH:
+                result[key] = []
+            else:
+                result[key] = [
+                    _preserve_layer_geojson_payload(item, depth + 1)
+                    if isinstance(item, dict)
+                    else copy.deepcopy(item)
+                    for item in nested
+                ]
+        elif key in _GEOJSON_DATA_KEYS:
+            result[key] = copy.deepcopy(nested)
+        else:
+            name = _normalize_credential_name(key)
+            if name not in _CREDENTIAL_FIELD_NAMES:
+                result[key] = _redact_config(nested, depth + 1)
+    return result
+
+
+def _redact_layer_config_field(field: str, value: Any) -> Any:
+    """Redact one layer config field while preserving layer GeoJSON feature data."""
+    if field == "source" and _is_geojson_payload(value):
+        return _preserve_layer_geojson_payload(value, 0)
+    if (
+        field == "metadata"
+        and isinstance(value, dict)
+        and _is_geojson_payload(value.get("embeddedGeoJSON"))
+    ):
+        swept = _redact_config({k: v for k, v in value.items() if k != "embeddedGeoJSON"})
+        if isinstance(swept, dict):
+            swept["embeddedGeoJSON"] = _preserve_layer_geojson_payload(value["embeddedGeoJSON"], 1)
+            return swept
+    if field == "source" and isinstance(value, dict) and _is_geojson_payload(value.get("data")):
+        swept = _redact_config({k: v for k, v in value.items() if k != "data"})
+        if isinstance(swept, dict):
+            swept["data"] = _preserve_layer_geojson_payload(value["data"], 1)
+            return swept
+    return _redact_config(value)
 
 
 def _sweep_layer_credentials(layer: dict[str, Any]) -> None:
     """Redact a layer's credential-bearing config fields in place."""
     for field in _LAYER_CREDENTIAL_FIELDS:
         if field in layer:
-            layer[field] = _redact_config(layer[field])
+            layer[field] = _redact_layer_config_field(field, layer[field])
 
 
 def redact_layer_field(value: Any) -> Any:
@@ -198,7 +357,7 @@ def redact_layer_field(value: Any) -> Any:
     The single-field counterpart to :func:`redact_layer`, for a read that wants
     only ``source`` and should not pay to copy an inlined GeoJSON blob first.
     """
-    return _redact_config(value)
+    return _redact_layer_config_field("source", value)
 
 
 def redact_layer(layer: dict[str, Any]) -> dict[str, Any]:
@@ -215,7 +374,10 @@ def redact_layer(layer: dict[str, Any]) -> dict[str, Any]:
 
 def _redact_model_graph(graph: dict[str, Any]) -> None:
     """Scrub credentials from every node's ``parameters`` in a detached model graph."""
-    for node in graph.get("nodes") or ():
+    nodes = graph.get("nodes")
+    if not isinstance(nodes, (list, tuple)):
+        return
+    for node in nodes:
         if not isinstance(node, dict):
             continue
         if "parameters" in node:
@@ -228,9 +390,11 @@ def _redact_model_graph(graph: dict[str, Any]) -> None:
 def redact_model(model: dict[str, Any]) -> dict[str, Any]:
     """Return a detached copy of one Model Builder record with parameters scrubbed."""
     safe = copy.deepcopy(model)
-    for step in safe.get("steps") or ():
-        if isinstance(step, dict) and "parameters" in step:
-            step["parameters"] = _redact_config(step["parameters"])
+    steps = safe.get("steps")
+    if isinstance(steps, (list, tuple)):
+        for step in steps:
+            if isinstance(step, dict) and "parameters" in step:
+                step["parameters"] = _redact_config(step["parameters"])
     graph = safe.get("graph")
     if isinstance(graph, dict):
         _redact_model_graph(graph)
@@ -274,6 +438,8 @@ def redact_credentials(
             for field in ("forwardEndpoint", "reverseEndpoint"):
                 if isinstance(geocoding.get(field), str):
                     geocoding[field] = _redact_url(geocoding[field])
+            if "locators" in geocoding and geocoding["locators"] is not None:
+                geocoding["locators"] = _redact_config(geocoding["locators"])
         map_prefs = preferences.get("map")
         if isinstance(map_prefs, dict):
             for field in ("mapboxStyleUrl", "terrainSource"):
@@ -317,12 +483,20 @@ def redact_credentials(
         safe["models"] = [
             redact_model(model) if isinstance(model, dict) else model for model in models
         ]
+    processing_models = safe.get("processingModels")
+    if isinstance(processing_models, list):
+        safe["processingModels"] = [
+            redact_model(model) if isinstance(model, dict) else model for model in processing_models
+        ]
     app_parameters = safe.get("appParameters")
     if isinstance(app_parameters, list):
         safe["appParameters"] = [
             redact_app_parameter(param) if isinstance(param, dict) else param
             for param in app_parameters
         ]
+    for section in ("storymap", "processingHistory", "obia"):
+        if section in safe and safe[section] is not None:
+            safe[section] = _redact_config(safe[section])
     if "metadata" in safe:
         safe["metadata"] = _redact_config(safe["metadata"])
     return safe

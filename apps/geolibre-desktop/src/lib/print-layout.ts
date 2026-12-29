@@ -39,9 +39,11 @@ import {
 export type PaperSizeId =
   | "a4"
   | "a3"
+  | "a5"
   | "letter"
   | "legal"
   | "tabloid"
+  | "halfletter"
   | "fullhd"
   | "hd"
   | "uhd4k"
@@ -88,6 +90,14 @@ export const PAPER_SIZES: PaperSize[] = [
     group: "paper",
   },
   {
+    id: "a5",
+    label: "A5 (148 × 210 mm)",
+    width: 148,
+    height: 210,
+    unit: "mm",
+    group: "paper",
+  },
+  {
     id: "letter",
     label: "Letter (8.5 × 11 in)",
     width: 215.9,
@@ -108,6 +118,14 @@ export const PAPER_SIZES: PaperSize[] = [
     label: "Tabloid (11 × 17 in)",
     width: 279.4,
     height: 431.8,
+    unit: "mm",
+    group: "paper",
+  },
+  {
+    id: "halfletter",
+    label: "Half letter (5.5 × 8.5 in)",
+    width: 139.7,
+    height: 215.9,
     unit: "mm",
     group: "paper",
   },
@@ -296,6 +314,12 @@ export interface LegendSwatch {
    * (GeoLibre#3471). Absent for swatches with no one-to-one panel row.
    */
   panelRowIndex?: number;
+  /**
+   * True for swatches derived from a geometry generator (centroids, arrows,
+   * etc.), so their proportional scaling stays separate from the layer's own
+   * proportional symbols.
+   */
+  generated?: boolean;
 }
 
 export interface LegendEntry {
@@ -723,6 +747,21 @@ interface BodyRect {
 }
 
 /**
+ * Compute the page margin in the same units as `width`/`height` (page pixels or
+ * millimetres). Shared between layout drawing and WYSIWYG snap guides so both
+ * always agree on the page margin boundary.
+ */
+export function computePageMargin(
+  pageMargin: LayoutOptions["pageMargin"],
+  width: number,
+  height: number,
+): number {
+  const unit = Math.min(width, height) / 100;
+  const marginScale = pageMargin === "none" ? 0 : pageMargin === "narrow" ? 0.5 : 1;
+  return unit * 5 * marginScale;
+}
+
+/**
  * Compute the map body rectangle for a page of {@link W}×{@link H} pixels,
  * reserving room for an outside title block (top) and the footer row (bottom).
  * Shared by {@link drawLayout} and {@link computeScaleRatio} so the preview, the
@@ -730,8 +769,7 @@ interface BodyRect {
  */
 function computeBodyRect(opts: LayoutOptions, W: number, H: number): BodyRect {
   const unit = Math.min(W, H) / 100;
-  const marginScale = opts.pageMargin === "none" ? 0 : opts.pageMargin === "narrow" ? 0.5 : 1;
-  const margin = unit * 5 * marginScale;
+  const margin = computePageMargin(opts.pageMargin, W, H);
   const f = resolveContentFlags(opts);
 
   let bodyTop = margin;
@@ -2897,25 +2935,32 @@ function drawLegend(
   const swatchColumn = Math.min(wantedSwatch, swatchCap);
   // The swatch column is legend-wide, so the cap above has to be too. The
   // shrink it forces and the height it claims are scoped to the proportional
-  // rows in each entry. Ordinary class swatches stay compact even when a
-  // derived-geometry size ramp belongs to the same layer.
+  // rows in each entry, keeping geometry-generator rows (e.g. value arrows)
+  // separate from the layer's own proportional symbols so a long arrow does
+  // not shrink ordinary proportional circles.
+  const scaleKey = (entryId: string, generated?: boolean): string =>
+    `${entryId}:${generated ? "g" : "o"}`;
   const entryScale = new Map<string, number>();
   const entrySizedSwatch = new Map<string, number>();
   for (const entry of entries) {
-    const entryMax = entry.swatches.reduce(
-      (max, entrySwatch) =>
-        entrySwatch.size === undefined
-          ? max
-          : Math.max(max, entrySwatch.size * opts.mapSymbolScale),
-      0,
-    );
-    const scale = entryMax > swatchColumn / 2 ? swatchColumn / 2 / entryMax : 1;
-    entryScale.set(entry.id, scale);
-    entrySizedSwatch.set(entry.id, Math.max(baseSwatch, entryMax * scale * 2));
+    for (const generated of [false, true]) {
+      const entryMax = entry.swatches.reduce(
+        (max, entrySwatch) =>
+          entrySwatch.size === undefined || Boolean(entrySwatch.generated) !== generated
+            ? max
+            : Math.max(max, entrySwatch.size * opts.mapSymbolScale),
+        0,
+      );
+      if (entryMax <= 0) continue;
+      const scale = entryMax > swatchColumn / 2 ? swatchColumn / 2 / entryMax : 1;
+      const key = scaleKey(entry.id, generated);
+      entryScale.set(key, scale);
+      entrySizedSwatch.set(key, Math.max(baseSwatch, entryMax * scale * 2));
+    }
   }
   /** A sized row's drawn radius in output pixels, after any per-entry shrink. */
-  const sizedRadius = (entryId: string, size: number): number =>
-    size * opts.mapSymbolScale * (entryScale.get(entryId) ?? 1);
+  const sizedRadius = (entryId: string, size: number, generated?: boolean): number =>
+    size * opts.mapSymbolScale * (entryScale.get(scaleKey(entryId, generated)) ?? 1);
 
   // Flatten entries into drawable rows. Single-swatch entries render inline; a
   // multi-class entry renders a layer heading (when groupByLayer is on) above
@@ -2929,6 +2974,7 @@ function drawLegend(
     text: string;
     marker?: LegendMarker;
     size?: number;
+    generated?: boolean;
     /** True for a groupByLayer layer heading: scaffolding, not a legend item. */
     heading?: boolean;
   }[] = [];
@@ -2945,6 +2991,7 @@ function drawLegend(
         text: swatch?.label ?? entry.name,
         marker: swatch?.marker,
         size: swatch?.size,
+        generated: swatch?.generated,
       });
     } else {
       if (opts.groupByLayer) {
@@ -2964,6 +3011,7 @@ function drawLegend(
           text: sw.label ?? "",
           marker: sw.marker,
           size: sw.size,
+          generated: sw.generated,
         });
       }
     }
@@ -2971,9 +3019,11 @@ function drawLegend(
 
   const rowHasSwatch = (r: { color: string; marker?: LegendMarker }): boolean =>
     Boolean(r.color) || Boolean(r.marker);
-  const rowSwatchSize = (r: { entryId: string; size?: number }): number =>
-    r.size === undefined ? baseSwatch : (entrySizedSwatch.get(r.entryId) ?? baseSwatch);
-  const rowHeight = (r: { entryId: string; size?: number }): number =>
+  const rowSwatchSize = (r: { entryId: string; size?: number; generated?: boolean }): number =>
+    r.size === undefined
+      ? baseSwatch
+      : (entrySizedSwatch.get(scaleKey(r.entryId, r.generated)) ?? baseSwatch);
+  const rowHeight = (r: { entryId: string; size?: number; generated?: boolean }): number =>
     Math.max(baseRowH, rowSwatchSize(r) + unit * 0.6);
 
   // Fit the rows to the space the caller allows. A categorized layer can carry
@@ -3072,7 +3122,9 @@ function drawLegend(
       // branch below would use (same center, edge = 2 × radius) rather than at
       // the fixed swatch box, which would flatten the whole ramp.
       const edge =
-        r.size !== undefined ? Math.max(unit * 0.7, sizedRadius(r.entryId, r.size) * 2) : rowSwatch;
+        r.size !== undefined
+          ? Math.max(unit * 0.7, sizedRadius(r.entryId, r.size, r.generated) * 2)
+          : rowSwatch;
       const inset = (rowSwatch - edge) / 2;
       drawLegendMarker(
         ctx,
@@ -3086,7 +3138,7 @@ function drawLegend(
         r.size === undefined,
       );
     } else if (r.size !== undefined && r.color) {
-      const radius = Math.max(unit * 0.35, sizedRadius(r.entryId, r.size));
+      const radius = Math.max(unit * 0.35, sizedRadius(r.entryId, r.size, r.generated));
       const cx = sx + rowSwatch / 2;
       const cyc = sy + rowSwatch / 2;
       ctx.beginPath();

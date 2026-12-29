@@ -34,6 +34,8 @@ from mcp.types import CallToolResult, ImageContent, ToolAnnotations
 
 from .. import __version__, authoring
 from .. import project as _project
+from ..cli import convert as _cli_convert
+from ..cli import diff as _cli_diff
 from ..cli import render as _cli_render
 from ..cli import validate as _cli_validate
 from ..geolibre import render_project_html
@@ -59,7 +61,9 @@ from ._live_tools import register_live_tools
 from ._preview_tools import register_preview_tools
 from .network import PreviewSessions
 from .workspace import (
+    DATASET_SUFFIXES,
     EXPORT_SUFFIXES,
+    IMAGE_SUFFIXES,
     PROJECT_SUFFIXES,
     RENDER_SUFFIXES,
     Workspace,
@@ -217,6 +221,38 @@ def _tool_annotations(kind: str, open_world: bool, idempotent: bool | None) -> T
         idempotent_hint=kind_idempotent if idempotent is None else idempotent,
         open_world_hint=open_world,
     )
+
+
+_SHAPEFILE_COMPANION_SUFFIXES = (".shx", ".dbf", ".prj", ".cpg")
+
+
+def _validate_shapefile_companions(
+    workspace: Workspace, path: Path, *, check_absent: bool = False
+) -> None:
+    """Validate Shapefile companion files stay inside the workspace (and are absent if required)."""
+    if path.suffix.lower() != ".shp":
+        return
+    companions: list[Path] = [
+        workspace.resolve(path.with_suffix(ext)) for ext in _SHAPEFILE_COMPANION_SUFFIXES
+    ]
+    parent = path.parent
+    if parent.is_dir():
+        stem_lower = path.stem.lower()
+        for sibling in parent.iterdir():
+            if (
+                sibling.stem.lower() == stem_lower
+                and sibling.suffix.lower() in _SHAPEFILE_COMPANION_SUFFIXES
+            ):
+                resolved_sibling = workspace.resolve(sibling)
+                if resolved_sibling not in companions:
+                    companions.append(resolved_sibling)
+    if check_absent:
+        for companion in companions:
+            if companion.exists():
+                raise WorkspaceError(
+                    f"Shapefile companion {companion.name} already exists. "
+                    "Pass overwrite=true to replace it."
+                )
 
 
 def build_server(workspace: Workspace) -> MCPServer:
@@ -546,6 +582,62 @@ def build_server(workspace: Workspace) -> MCPServer:
         return add(path, layer, index)
 
     @tool(kind="add")
+    def add_vector_file(
+        path: str,
+        name: str,
+        input_file: str,
+        data_format: str | None = None,
+        source_layer: str | None = None,
+        lon_field: str | None = None,
+        lat_field: str | None = None,
+        style: dict[str, Any] | None = None,
+        index: int | None = None,
+    ) -> dict[str, Any]:
+        """Load a local vector file from the workspace into a project as an inline GeoJSON layer.
+
+        Supports GeoJSON, NDJSON/GeoJSONL, CSV/TSV (lon/lat or WKT), Shapefile,
+        GeoPackage, GeoParquet, FlatGeobuf, and KML. Reprojects to EPSG:4326 and
+        enforces the 50 MB inlined GeoJSON cap.
+
+        Args:
+            path: Path to the ``.geolibre.json`` file.
+            name: The new layer's display name.
+            input_file: Path to the local vector file inside the workspace.
+            data_format: Optional format override (e.g. ``"geojson"``,
+                ``"csv"``, ``"geoparquet"``, ``"flatgeobuf"``, ``"gpkg"``,
+                ``"shapefile"``, ``"kml"``).
+            source_layer: Optional layer name for multi-layer containers such as
+                GeoPackage.
+            lon_field: Optional longitude column name for CSV/TSV inputs.
+            lat_field: Optional latitude column name for CSV/TSV inputs.
+            style: Style overrides merged into the layer's default style.
+            index: Draw-order position; appended on top when omitted.
+
+        Returns:
+            Project summary including the new ``layerId``, ``layerName``, and
+            ``featureCount``.
+        """
+        with edit(path) as (file, project):
+            src = workspace.resolve(input_file, must_exist=True)
+            _validate_shapefile_companions(workspace, src)
+            collection = authoring.load_vector_file_collection(
+                src,
+                data_format=data_format,
+                source_layer=source_layer,
+                lon_field=lon_field,
+                lat_field=lat_field,
+            )
+            layer = _build_layer(_project.geojson_layer, name, collection, style=style)
+            layer_id = authoring.add_layer(project, layer, index=index)
+        return _summarize(
+            file,
+            project,
+            layerId=layer_id,
+            layerName=layer.get("name"),
+            featureCount=len(collection.get("features") or []),
+        )
+
+    @tool(kind="add")
     def add_raster_layer(
         path: str,
         name: str,
@@ -768,7 +860,7 @@ def build_server(workspace: Workspace) -> MCPServer:
         name: str,
         endpoint: str,
         type_name: str,
-        version: str = "2.0.0",
+        version: str | None = None,
         output_format: str = "application/json",
         srs_name: str | None = "EPSG:4326",
         max_features: int | None = 1000,
@@ -784,7 +876,11 @@ def build_server(workspace: Workspace) -> MCPServer:
             name: The layer's display name.
             endpoint: The WFS service endpoint.
             type_name: The feature type, e.g. `topp:states`.
-            version: WFS protocol version, e.g. `2.0.0` or `1.1.0`.
+            version: Explicit WFS protocol version, e.g. `2.0.0` or `1.1.0`.
+                When omitted or blank, infer a version the desktop form offers
+                from the endpoint if its `SERVICE` is absent, blank, or WFS;
+                otherwise use `2.0.0`. Explicit values are stripped but not
+                remapped.
             output_format: Requested format; it must yield GeoJSON.
             srs_name: Response CRS, or null to omit it.
             max_features: Feature cap per request, or null for all.
@@ -923,8 +1019,9 @@ def build_server(workspace: Workspace) -> MCPServer:
             name: The layer's display name.
             url: An `https://`, `s3://`, or `gs://` Zarr store URL.
             variable: The array to draw, e.g. `tas`.
-            selector: Values for the non-spatial dimensions, e.g.
-                `{"time": 0}`.
+            selector: Slice of each non-spatial dimension: an array position
+                as `{"time": {"selected": 0, "type": "index"}}`, or a
+                coordinate value such as `{"band": "B04"}` (MapLibre only).
             clim: `[min, max]` color range.
             colormap: Colormap name, e.g. `viridis`.
             bounds: `[west, south, east, north]` when the store has no
@@ -1520,7 +1617,14 @@ def build_server(workspace: Workspace) -> MCPServer:
         `link`, or `image` — `link` renders an http(s) URL as an anchor and
         `image` renders one as a thumbnail), `hover`, `decimals`, `thousands`,
         `date_format` (`date`, `datetime`, `time`, `iso`, `year`), `prefix`,
-        `suffix`, and `link_label`.
+        `suffix`, `link_label`, and `rank`.
+
+        `rank` (`highest` or `lowest`) goes on a `number` field. The click
+        popup then says where the feature's value stands among the layer's
+        features, such as "12th highest of 67", with `highest` making the
+        largest value 1st. It shows on a layer that holds its features, such
+        as GeoJSON, not on a tile layer or one that loads only the features in
+        view.
 
         Args:
             path: Path to the `.geolibre.json` file.
@@ -1694,6 +1798,57 @@ def build_server(workspace: Workspace) -> MCPServer:
                 scheme=scheme,
             )
         return _summarize(file, project, symbology=fragment)
+
+    @tool(kind="update")
+    def classify_bivariate_layer(
+        path: str,
+        layer: str,
+        x_field: str,
+        y_field: str,
+        grid_size: int = 3,
+        method: str = "quantile",
+        palette: str = "stevens-pink-blue",
+        x_label: str | None = None,
+        y_label: str | None = None,
+        missing_color: str = "#cbd5e1",
+    ) -> dict[str, Any]:
+        """Color a layer with a 3x3 or 4x4 bivariate choropleth across two numeric columns.
+
+        Computes axis breaks and a MapLibre ``case`` fill-color expression
+        matching ``@geolibre/core``, applies ``vectorStyleMode="expression"``,
+        and persists the structured bivariate matrix and labels in layer
+        metadata.
+
+        Args:
+            path: Path to the ``.geolibre.json`` file.
+            layer: The layer's id or display name.
+            x_field: Numeric feature property for the horizontal (X) axis.
+            y_field: Numeric feature property for the vertical (Y) axis.
+            grid_size: ``3`` (3x3) or ``4`` (4x4).
+            method: ``"quantile"`` or ``"equal-interval"``.
+            palette: Curated 3x3 palette id (``"stevens-pink-blue"``,
+                ``"joshua-purple-teal"``, ``"brown-blue"``, ``"viridian-gold"``).
+            x_label: Optional display label for the X axis.
+            y_label: Optional display label for the Y axis.
+            missing_color: Hex color for features missing either numeric value.
+
+        Returns:
+            Project summary including ``bivariate`` breaks, matrix, and expression.
+        """
+        with edit(path) as (file, project):
+            built = authoring.classify_bivariate_layer(
+                project,
+                layer,
+                x_field,
+                y_field,
+                grid_size=grid_size,
+                method=method,
+                palette=palette,
+                x_label=x_label,
+                y_label=y_label,
+                missing_color=missing_color,
+            )
+        return _summarize(file, project, bivariate=built["bivariate"], symbology=built["style"])
 
     @tool(kind="read")
     def list_layer_properties(path: str, layer: str) -> dict[str, Any]:
@@ -2163,7 +2318,10 @@ def build_server(workspace: Workspace) -> MCPServer:
                 allow_unknown=allow_unknown,
                 clear=clear,
             )
-        return _summarize(file, project, plugin=stored)
+        safe_stored = dict(stored)
+        if "state" in safe_stored:
+            safe_stored["state"] = _project._redact_config(safe_stored["state"])
+        return _summarize(file, project, plugin=safe_stored)
 
     # -- story map ------------------------------------------------------------
 
@@ -2528,14 +2686,16 @@ def build_server(workspace: Workspace) -> MCPServer:
         """Set the Print Layout composer's page, title, and map furniture.
 
         Only the settings given change. Common ones: `title`, `subtitle`,
-        `paper_size` (`a4`, `a3`, `letter`, `legal`, `tabloid`, `fullhd`,
-        `hd`, `uhd4k`, `square`, `custom`), `orientation` (`portrait`,
-        `landscape`), `export_dpi` (72, 150, 300), `show_legend`,
-        `show_scale_bar`, `show_north_arrow`, `show_footer`/`footer_text`,
-        `capture_mode` (`viewport`, `extent`) with `extent_bbox`
-        `[w, s, e, n]`, `show_data_table`/`table_layer_id`,
-        `show_data_chart`/`chart_layer_id`, and `atlas_enabled`/
-        `atlas_layer_id` (layer settings take an id or name).
+        `paper_size` (`a4`, `a3`, `a5`, `letter`, `legal`, `tabloid`,
+        `halfletter`, `fullhd`, `hd`, `uhd4k`, `square`, `custom`),
+        `orientation` (`portrait`, `landscape`), `export_dpi` (72, 150,
+        300), `show_legend`, `show_scale_bar`, `show_north_arrow`,
+        `show_footer`/`footer_text`, `capture_mode` (`viewport`, `extent`)
+        with `extent_bbox` `[w, s, e, n]`, `show_data_table`/
+        `table_layer_id`, `show_data_chart`/`chart_layer_id`,
+        `atlas_enabled`/`atlas_layer_id` (layer settings take an id or
+        name), and `atlas_booklet` (`none`, `left`, `right`: the edge to
+        bind an atlas booklet on).
 
         Args:
             path: Path to the `.geolibre.json` file.
@@ -2626,9 +2786,10 @@ def build_server(workspace: Workspace) -> MCPServer:
         """Validate a GeoLibre project file and return structured diagnostics.
 
         Checks JSON structure, non-empty layer ids and types (not full JSON
-        schema validation), inline GeoJSON FeatureCollection structure and
-        finite WGS84 coordinates (not polygon closure or topology), ``derivedFrom``
-        lineage dependencies and cycles (does not inspect SQL layers'
+        schema validation), inline GeoJSON FeatureCollection structure,
+        coordinate nesting by geometry type, at least two positions per line
+        and four per ring, and finite WGS84 coordinates (not polygon closure or
+        topology), ``derivedFrom`` lineage dependencies and cycles (does not inspect SQL layers'
         ``derivation.upstreamLayerIds``), embedded credentials/secrets, and
         (when ``check_files=True``) local source files within the allowed
         workspace roots.
@@ -2659,6 +2820,152 @@ def build_server(workspace: Workspace) -> MCPServer:
             "errors": [asdict(issue) for issue in report.errors],
             "warnings": [asdict(issue) for issue in report.warnings],
         }
+
+    @tool(kind="read")
+    def diff_projects(
+        before_path: str,
+        after_path: str,
+        image_before: str | None = None,
+        image_after: str | None = None,
+        tolerance: float = 0.01,
+        channel_threshold: int = 2,
+    ) -> dict[str, Any]:
+        """Compare two GeoLibre projects structurally and optionally compare rendered PNGs.
+
+        Reports added, removed, and modified layers (with feature deltas and
+        changed field names) plus top-level project field changes without
+        exposing raw credential values.
+
+        Args:
+            before_path: Path to the baseline ``.geolibre.json`` project.
+            after_path: Path to the updated ``.geolibre.json`` project.
+            image_before: Optional baseline rendered PNG path inside the workspace.
+            image_after: Optional updated rendered PNG path inside the workspace.
+            tolerance: Maximum allowed changed-pixel ratio (0 to 1) for visual diff.
+            channel_threshold: Per-channel difference (0 to 255) above which a pixel
+                counts as changed. Pixels that are fully transparent in both images
+                count as unchanged, whatever RGB they store.
+
+        Returns:
+            Structured diff report matching ``geolibre diff --json``.
+        """
+        tolerance = _cli_diff.validate_tolerance(tolerance)
+        channel_threshold = _cli_diff.validate_channel_threshold(channel_threshold)
+        before_file = workspace.resolve(before_path, must_exist=True)
+        after_file = workspace.resolve(after_path, must_exist=True)
+        _require_project(before_file, authoring.load_project(before_file))
+        _require_project(after_file, authoring.load_project(after_file))
+
+        img_before = (
+            workspace.resolve(image_before, must_exist=True) if image_before is not None else None
+        )
+        img_after = (
+            workspace.resolve(image_after, must_exist=True) if image_after is not None else None
+        )
+        for img in (img_before, img_after):
+            if img is None:
+                continue
+            if img.suffix.lower() not in IMAGE_SUFFIXES:
+                raise ValueError(f"Expected a .png image path, got: {img.name}")
+            if img.stat().st_size > _cli_diff.MAX_PNG_BYTES:
+                raise ValueError(
+                    f"PNG image exceeds the {_cli_diff.MAX_PNG_BYTES // (1024 * 1024)} MiB "
+                    f"size limit: {img.name}"
+                )
+        report = _cli_diff.diff_projects(
+            before_file,
+            after_file,
+            image_before=img_before,
+            image_after=img_after,
+            tolerance=tolerance,
+            channel_threshold=channel_threshold,
+        )
+        return report.to_dict()
+
+    # overwrite=True replaces an existing output dataset.
+    @tool(kind="destructive")
+    def convert_dataset(
+        input_path: str,
+        output_path: str,
+        lon_field: str | None = None,
+        lat_field: str | None = None,
+        layer_name: str | None = None,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Convert a local vector dataset between supported geospatial formats.
+
+        Supports GeoJSON, NDJSON, CSV/TSV, GeoParquet, FlatGeobuf, GeoPackage,
+        Shapefile, and KML. Both ``input_path`` and ``output_path`` are confined to
+        the server's configured workspace roots.
+
+        Args:
+            input_path: Source vector dataset path inside the workspace.
+            output_path: Destination path inside the workspace with a supported
+                dataset extension.
+            lon_field: Optional longitude column name for CSV/TSV inputs.
+            lat_field: Optional latitude column name for CSV/TSV inputs.
+            layer_name: Optional layer name for GeoPackage or KML inputs or outputs.
+            overwrite: Replace ``output_path`` if it already exists.
+
+        Returns:
+            Conversion summary with input/output formats and ``feature_count``.
+        """
+        src = workspace.resolve(input_path, must_exist=True)
+        _validate_shapefile_companions(workspace, src)
+        authoring.reject_vrt_file(src)
+        if src.stat().st_size > authoring.MAX_PROJECT_BYTES:
+            raise ValueError(f"Input dataset exceeds the 256 MB read limit: {src.name}")
+        dst = workspace.resolve_output(output_path, suffixes=DATASET_SUFFIXES, overwrite=overwrite)
+        if dst == src or (dst.exists() and dst.samefile(src)):
+            raise ValueError(f"Refusing to overwrite input dataset in place: {src.name}")
+        _validate_shapefile_companions(workspace, dst, check_absent=not overwrite)
+        try:
+            report = _cli_convert.convert_dataset(
+                src,
+                dst,
+                lon_field=lon_field,
+                lat_field=lat_field,
+                layer_name=layer_name,
+            )
+        except (ImportError, RuntimeError) as exc:
+            raise ValueError(str(exc)) from exc
+        return report.to_dict()
+
+    @tool(kind="read")
+    def inspect_dataset(
+        path: str,
+        layer_name: str | None = None,
+        lon_field: str | None = None,
+        lat_field: str | None = None,
+        sample_rows: int = 5,
+    ) -> dict[str, Any]:
+        """Inspect a local vector or raster geospatial file and return bounded metadata.
+
+        Reports schema, geometry types, feature counts, CRS, bounds, and a small
+        sample of properties for vector datasets, or dimensions, bands, dtypes,
+        CRS, bounds, nodata, and COG/overview status for rasters.
+
+        Args:
+            path: Path to the local vector or raster file inside the workspace.
+            layer_name: Optional layer name for multi-layer containers such as
+                GeoPackage.
+            lon_field: Optional longitude column name for CSV/TSV inputs.
+            lat_field: Optional latitude column name for CSV/TSV inputs.
+            sample_rows: Number of sample feature property records to include
+                for vector datasets (0 to 20, default 5).
+
+        Returns:
+            Bounded metadata dictionary describing the dataset.
+        """
+        file = workspace.resolve(path, must_exist=True)
+        _validate_shapefile_companions(workspace, file)
+        return authoring.inspect_dataset_file(
+            file,
+            layer_name=layer_name,
+            lon_field=lon_field,
+            lat_field=lat_field,
+            sample_rows=sample_rows,
+        )
 
     # overwrite=True replaces an existing out_path.
     @tool(kind="destructive")
@@ -3080,6 +3387,183 @@ def build_server(workspace: Workspace) -> MCPServer:
         with edit(path) as (file, project):
             remaining = authoring.remove_app_parameter(project, param_id)
         return _summarize(file, project, appParameters=remaining)
+
+    # -- quickFilters and layer.derivation ------------------------------------
+
+    @tool(kind="read")
+    def list_quick_filters(path: str, layer: str) -> dict[str, Any]:
+        """List all ``quickFilters`` controls configured on one layer.
+
+        Args:
+            path: Path to the ``.geolibre.json`` file.
+            layer: The layer's id or display name.
+
+        Returns:
+            Project summary including ``quickFilters``.
+        """
+        file = workspace.resolve(path, must_exist=True)
+        project = authoring.load_project(file)
+        _require_project(file, project)
+        return _summarize(
+            file, project, quickFilters=authoring.quick_filter_summary(project, layer)
+        )
+
+    # overwrite=True replaces an existing quick filter with the same id.
+    @tool(kind="destructive")
+    def add_quick_filter(
+        path: str,
+        layer: str,
+        field: str,
+        kind: str,
+        filter_id: str | None = None,
+        enabled: bool | None = None,
+        values: list[Any] | None = None,
+        include_blank: bool | None = None,
+        min_value: float | None = None,
+        max_value: float | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        date_kind: str | None = None,
+        operator: str | None = None,
+        text: str | None = None,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Add (or replace) a ``quickFilters`` control on a layer.
+
+        Args:
+            path: Path to the ``.geolibre.json`` file.
+            layer: The layer's id or display name.
+            field: Feature property name to filter.
+            kind: ``"categorical"``, ``"range"``, ``"date"``, or ``"text"``.
+            filter_id: Optional stable filter id; generated when omitted.
+            enabled: Optional boolean toggle (defaults to enabled).
+            values: Selected values for ``"categorical"`` filters.
+            include_blank: Include null/blank values for ``"categorical"`` filters.
+            min_value: Inclusive lower bound for ``"range"`` filters.
+            max_value: Inclusive upper bound for ``"range"`` filters.
+            start: Inclusive start ``YYYY-MM-DD`` bound for ``"date"`` filters.
+            end: Inclusive end ``YYYY-MM-DD`` bound for ``"date"`` filters.
+            date_kind: ``"iso"``, ``"epochMs"``, or ``"epochS"`` for ``"date"`` filters.
+            operator: ``"contains"``, ``"startsWith"``, or ``"equals"`` for ``"text"`` filters.
+            text: Search needle for ``"text"`` filters.
+            overwrite: Replace an existing filter with the same id.
+
+        Returns:
+            Project summary including the stored ``quickFilter``.
+        """
+        with edit(path) as (file, project):
+            qf = authoring.add_quick_filter(
+                project,
+                layer,
+                field,
+                kind,
+                filter_id=filter_id,
+                enabled=enabled,
+                values=values,
+                include_blank=include_blank,
+                min_value=min_value,
+                max_value=max_value,
+                start=start,
+                end=end,
+                date_kind=date_kind,
+                operator=operator,
+                text=text,
+                overwrite=overwrite,
+            )
+        return _summarize(file, project, quickFilter=qf)
+
+    # Replaces every quick filter on the layer; an empty list clears them.
+    @tool(kind="destructive")
+    def set_quick_filters(path: str, layer: str, filters: list[dict[str, Any]]) -> dict[str, Any]:
+        """Replace all ``quickFilters`` controls on a layer.
+
+        Pass an empty list to clear all quick filters from the layer.
+
+        Args:
+            path: Path to the ``.geolibre.json`` file.
+            layer: The layer's id or display name.
+            filters: List of quick filter objects (camelCase or snake_case keys).
+
+        Returns:
+            Project summary including the updated ``quickFilters``.
+        """
+        with edit(path) as (file, project):
+            updated = authoring.set_quick_filters(project, layer, filters)
+        return _summarize(file, project, quickFilters=updated)
+
+    @tool(kind="destructive")
+    def remove_quick_filter(path: str, layer: str, filter_ref: str | int) -> dict[str, Any]:
+        """Remove a quick filter from a layer by id, unique field name, or index.
+
+        Args:
+            path: Path to the ``.geolibre.json`` file.
+            layer: The layer's id or display name.
+            filter_ref: Filter id, unique field name, or 0-based index.
+
+        Returns:
+            Project summary including the remaining ``quickFilters``.
+        """
+        with edit(path) as (file, project):
+            remaining = authoring.remove_quick_filter(project, layer, filter_ref)
+        return _summarize(file, project, quickFilters=remaining)
+
+    # Replaces or clears the saved layer derivation wholesale.
+    @tool(kind="destructive")
+    def set_layer_derivation(
+        path: str,
+        layer: str,
+        kind: str | None = None,
+        tool_id: str | None = None,
+        parameters: dict[str, Any] | None = None,
+        parameter_bindings: dict[str, str] | None = None,
+        sql: str | None = None,
+        engine: str = "duckdb",
+        upstream_layer_ids: list[str] | None = None,
+        parameter_ids: list[str] | None = None,
+        model_id: str | None = None,
+        output_node_id: str | None = None,
+        auto_update: bool = True,
+    ) -> dict[str, Any]:
+        """Attach, update, or clear a reactive ``derivation`` spec on a layer.
+
+        Omit ``kind`` (or pass null) to clear the layer's derivation.
+
+        Args:
+            path: Path to the ``.geolibre.json`` file.
+            layer: The layer's id or display name.
+            kind: ``"vector-tool"``, ``"sql-query"``, ``"model-graph"``, or null to clear.
+            tool_id: Processing tool id for ``"vector-tool"`` derivations.
+            parameters: Static tool parameters for ``"vector-tool"`` derivations.
+            parameter_bindings: Mapping from parameter key (or ``nodeId.param``) to
+                ``appParameters`` id.
+            sql: DuckDB SQL template (supporting ``{{param_id}}``) for ``"sql-query"``.
+            engine: SQL engine (``"duckdb"``).
+            upstream_layer_ids: Explicit upstream layer ids/names for ``"sql-query"``.
+            parameter_ids: Explicit ``appParameters`` ids for ``"sql-query"``.
+            model_id: Saved model id/name for ``"model-graph"`` derivations.
+            output_node_id: Target output node id or name for ``"model-graph"``.
+            auto_update: Whether upstream/parameter changes trigger recompute.
+
+        Returns:
+            Project summary including the stored ``derivation`` (or null if cleared).
+        """
+        with edit(path) as (file, project):
+            derivation = authoring.set_layer_derivation(
+                project,
+                layer,
+                kind,
+                tool_id=tool_id,
+                parameters=parameters,
+                parameter_bindings=parameter_bindings,
+                sql=sql,
+                engine=engine,
+                upstream_layer_ids=upstream_layer_ids,
+                parameter_ids=parameter_ids,
+                model_id=model_id,
+                output_node_id=output_node_id,
+                auto_update=auto_update,
+            )
+        return _summarize(file, project, derivation=derivation)
 
     register_preview_tools(
         server.resource,

@@ -15,31 +15,26 @@ import {
 } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
 import { createDuckDbCapability } from "../../lib/duckdb-processing";
+import { lazyChunk } from "../../lib/lazy-chunk";
 import {
   clearReactiveStatuses,
   deleteReactiveLayerStatus,
-  executeReactivePlan,
   getReactiveLayerStatus,
-  getVectorToolLayerParamKeys,
   setReactiveLayerStatus,
-} from "../../lib/reactive-executor";
+} from "../../lib/reactive-layers";
+import { confirmCrsTransformPlacement } from "../useCrsTransformWarning";
 
 const REACTIVE_DEBOUNCE_MS = 120;
+
+const loadReactiveExecutor = lazyChunk(
+  "The live layer executor",
+  () => import("../../lib/reactive-executor"),
+);
 
 interface ActiveRunState {
   seq: number;
   startFingerprints: Map<string, string>;
   plannedIds: Set<string>;
-}
-
-function buildGraph(
-  layers: readonly GeoLibreLayer[],
-  appParameters: readonly AppParameter[],
-  models: readonly ProcessingModel[],
-): ReactiveDependencyGraph {
-  return buildReactiveDependencyGraph(layers, appParameters, models, {
-    getToolLayerParamKeys: getVectorToolLayerParamKeys,
-  });
 }
 
 /**
@@ -249,7 +244,7 @@ export function useReactiveDataflow(mapControllerRef: RefObject<MapEngine | null
       failedAttemptFingerprintsRef.current.clear();
       clearReactiveStatuses();
       if (hasAnyActiveDerivation(layers)) {
-        const initGraph = buildGraph(layers, appParameters, models);
+        const initGraph = buildReactiveDependencyGraph(layers, appParameters, models);
         lastFingerprintsRef.current = snapshotFingerprintsForGraph(
           initGraph,
           layers,
@@ -301,7 +296,7 @@ export function useReactiveDataflow(mapControllerRef: RefObject<MapEngine | null
       return;
     }
 
-    const graph = buildGraph(layers, appParameters, models);
+    const graph = buildReactiveDependencyGraph(layers, appParameters, models);
     const nextFingerprints = snapshotFingerprintsForGraph(graph, layers, appParameters, models);
     const prevFingerprints = lastFingerprintsRef.current;
     const newlyDirtyIds = new Set<string>();
@@ -454,7 +449,11 @@ export function useReactiveDataflow(mapControllerRef: RefObject<MapEngine | null
       abortRef.current = controller;
 
       const state = useAppStore.getState();
-      const currentGraph = buildGraph(state.layers, state.appParameters, state.models);
+      const currentGraph = buildReactiveDependencyGraph(
+        state.layers,
+        state.appParameters,
+        state.models,
+      );
       const currentPlan = buildAffectedPlan(
         currentGraph,
         pendingDirtyRef.current,
@@ -479,15 +478,27 @@ export function useReactiveDataflow(mapControllerRef: RefObject<MapEngine | null
         plannedIds,
       };
 
-      void executeReactivePlan(currentPlan, {
-        layers: state.layers,
-        appParameters: state.appParameters,
-        models: state.models,
-        duckdb: createDuckDbCapability(),
-        viewportBounds: () => mapControllerRef.current?.getViewBounds() ?? null,
-        signal: controller.signal,
-        isStatusCurrent: () => runSeqRef.current === seq,
-      })
+      // The executor brings the processing tools, which the first view does
+      // not need (issue #4110).
+      void loadReactiveExecutor()
+        .then(({ executeReactivePlan }) =>
+          executeReactivePlan(currentPlan, {
+            layers: state.layers,
+            appParameters: state.appParameters,
+            models: state.models,
+            duckdb: createDuckDbCapability(),
+            viewportBounds: () => mapControllerRef.current?.getViewBounds() ?? null,
+            signal: controller.signal,
+            isStatusCurrent: () => runSeqRef.current === seq,
+            confirmCrsTransform: async (sourceCrs, layerName, signal) => {
+              const outcome = await confirmCrsTransformPlacement(sourceCrs, {
+                layerName,
+                signal,
+              });
+              return { proceed: outcome.proceed, record: outcome.record };
+            },
+          }),
+        )
         .then((result) => {
           if (result.cancelled || controller.signal.aborted || runSeqRef.current !== seq) {
             return;
@@ -498,7 +509,7 @@ export function useReactiveDataflow(mapControllerRef: RefObject<MapEngine | null
           // was running, abandon the whole pass so no downstream dependent can
           // publish inconsistent results derived from a dropped upstream.
           const latestBeforeCommit = useAppStore.getState();
-          const liveGraph = buildGraph(
+          const liveGraph = buildReactiveDependencyGraph(
             latestBeforeCommit.layers,
             latestBeforeCommit.appParameters,
             latestBeforeCommit.models,
@@ -524,10 +535,31 @@ export function useReactiveDataflow(mapControllerRef: RefObject<MapEngine | null
             withoutHistory(() => {
               const store = useAppStore.getState();
               for (const item of result.updated) {
+                const existing = store.layers.find((candidate) => candidate.id === item.layerId);
+                const metadataPatch =
+                  (item.crsTransform !== undefined ||
+                    item.crsTransformSourceExpression !== undefined) &&
+                  existing
+                    ? (() => {
+                        const nextMeta = { ...existing.metadata };
+                        if (item.crsTransform === null) {
+                          delete nextMeta.crsTransform;
+                        } else if (item.crsTransform !== undefined) {
+                          nextMeta.crsTransform = item.crsTransform;
+                        }
+                        if (item.crsTransformSourceExpression === null) {
+                          delete nextMeta.crsTransformSourceExpression;
+                        } else if (item.crsTransformSourceExpression !== undefined) {
+                          nextMeta.crsTransformSourceExpression = item.crsTransformSourceExpression;
+                        }
+                        return { metadata: nextMeta };
+                      })()
+                    : {};
                 store.updateLayer(item.layerId, {
                   geojson: item.geojson,
                   datasetId: undefined,
                   geoarrow: undefined,
+                  ...metadataPatch,
                 });
               }
             });
@@ -537,7 +569,7 @@ export function useReactiveDataflow(mapControllerRef: RefObject<MapEngine | null
           // resulting React effect sees every committed layer as up to date and
           // does not re-trigger downstream hops.
           const postCommit = useAppStore.getState();
-          const postGraph = buildGraph(
+          const postGraph = buildReactiveDependencyGraph(
             postCommit.layers,
             postCommit.appParameters,
             postCommit.models,
@@ -579,6 +611,9 @@ export function useReactiveDataflow(mapControllerRef: RefObject<MapEngine | null
           const message = err instanceof Error ? err.message : String(err);
           for (const id of plannedIds) {
             pendingDirtyRef.current.delete(id);
+            // Marked as failed, so inputs that go back to what the stored
+            // output was made from clear the error.
+            failedLayerIdsRef.current.add(id);
             setReactiveLayerStatus(id, {
               status: "error",
               error: message,

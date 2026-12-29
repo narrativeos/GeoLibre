@@ -12,13 +12,16 @@ client and upstream credentials.
 from __future__ import annotations
 
 import contextvars
+import inspect
 import ipaddress
 import json
 import logging
 import re
 import secrets
 import threading
+import time
 import zlib
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.cookiejar import CookieJar
 from typing import Literal
@@ -40,7 +43,13 @@ from geolibre_server_api.auth import (
     require_scope,
 )
 from geolibre_server_api.broker_models import BrokerCredential
-from geolibre_server_api.egress import GuardedTransport, _internal
+from geolibre_server_api.egress import (
+    AsyncGuardedTransport,
+    GuardedTransport,
+    _internal,
+    outbound_deadline,
+)
+from geolibre_server_api.limits import client_rate_limit_key
 from geolibre_server_api.proxy_identity import client_ip
 
 _in_broker_outbound: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -80,6 +89,8 @@ MAX_CREDENTIALS_PER_ACCOUNT = 100
 MAX_PROXY_REQUEST_BODY_BYTES = 1 * 1024 * 1024
 MAX_PROXY_RESPONSE_BODY_BYTES = 25 * 1024 * 1024
 UPSTREAM_TIMEOUT_SECONDS = 30.0
+# Wall-clock budget across all redirect hops and response body chunks.
+UPSTREAM_TOTAL_DEADLINE_SECONDS = 30.0
 
 BROKER_STATUS_HEADER = "X-GeoLibre-Broker-Status"
 BROKER_REMAINING_HEADER = "X-GeoLibre-Broker-Remaining"
@@ -160,7 +171,7 @@ class _NoOpCookieJar(CookieJar):
 
 
 def build_broker_transport() -> httpx.HTTPTransport:
-    """Public-only egress transport for the credential broker.
+    """Public-only sync egress transport for the credential broker.
 
     Unlike ``oidc.build_transport()``, this never inherits
     ``GEOLIBRE_OIDC_ALLOWED_NETWORKS`` or ``GEOLIBRE_OIDC_CA_BUNDLE``.
@@ -169,11 +180,113 @@ def build_broker_transport() -> httpx.HTTPTransport:
     return GuardedTransport(ssl_context, allowed=())
 
 
+def build_async_broker_transport() -> AsyncGuardedTransport:
+    """Public-only async egress transport for the credential broker.
+
+    Unlike ``oidc.build_transport()``, this never inherits
+    ``GEOLIBRE_OIDC_ALLOWED_NETWORKS`` or ``GEOLIBRE_OIDC_CA_BUNDLE``.
+    """
+    ssl_context = httpx.create_ssl_context(trust_env=False)
+    return AsyncGuardedTransport(ssl_context, allowed=())
+
+
+_STREAM_END = object()
+
+
+def _is_sync_broker_transport(
+    transport: httpx.AsyncBaseTransport | httpx.BaseTransport,
+) -> bool:
+    """Return True when *transport* should dispatch and close via its sync interface."""
+    if not isinstance(transport, httpx.AsyncBaseTransport):
+        return True
+    if isinstance(transport, httpx.MockTransport):
+        handler = getattr(transport, "handler", None)
+        if inspect.iscoroutinefunction(handler):
+            return False
+        if inspect.iscoroutinefunction(getattr(handler, "__call__", None)):
+            return False
+        return True
+    return False
+
+
+class _SyncToAsyncByteStream(httpx.AsyncByteStream):
+    """Adapt an ``httpx.SyncByteStream`` so sync reads and closes stay off the event loop."""
+
+    def __init__(self, stream: httpx.SyncByteStream) -> None:
+        self._stream = stream
+
+    async def __aiter__(self):
+        iterator = iter(self._stream)
+        while True:
+            chunk = await run_in_threadpool(next, iterator, _STREAM_END)
+            if chunk is _STREAM_END:
+                break
+            yield chunk
+
+    async def aclose(self) -> None:
+        await run_in_threadpool(self._stream.close)
+
+
+class _CompatAsyncTransport(httpx.AsyncBaseTransport):
+    """Bridge sync transports or sync ``httpx.MockTransport`` handlers into ``AsyncClient``."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport | httpx.BaseTransport) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if _is_sync_broker_transport(self._inner):
+            response = await run_in_threadpool(self._inner.handle_request, request)
+        else:
+            response = await self._inner.handle_async_request(request)
+        if isinstance(response.stream, httpx.SyncByteStream) and not isinstance(
+            response.stream, httpx.AsyncByteStream
+        ):
+            response.stream = _SyncToAsyncByteStream(response.stream)
+        return response
+
+    async def aclose(self) -> None:
+        await aclose_broker_transport(self._inner)
+
+
+async def aclose_broker_transport(
+    transport: httpx.AsyncBaseTransport | httpx.BaseTransport,
+) -> None:
+    """Close *transport* using the same sync or async lifecycle mode as dispatch."""
+    if _is_sync_broker_transport(transport):
+        await run_in_threadpool(transport.close)
+    else:
+        await transport.aclose()
+
+
+def _ensure_async_broker_transport(
+    transport: httpx.AsyncBaseTransport | httpx.BaseTransport,
+) -> httpx.AsyncBaseTransport:
+    if isinstance(transport, httpx.MockTransport) or not isinstance(
+        transport, httpx.AsyncBaseTransport
+    ):
+        return _CompatAsyncTransport(transport)
+    return transport
+
+
 def build_broker_http_client(transport: httpx.BaseTransport) -> httpx.Client:
-    """Create the process-wide credential-broker HTTP client over *transport*."""
+    """Create a synchronous credential-broker HTTP client over *transport*."""
     _install_httpx_redacting_filter()
     return httpx.Client(
         transport=transport,
+        timeout=UPSTREAM_TIMEOUT_SECONDS,
+        follow_redirects=False,
+        trust_env=False,
+        cookies=_NoOpCookieJar(),
+    )
+
+
+def build_async_broker_http_client(
+    transport: httpx.AsyncBaseTransport | httpx.BaseTransport,
+) -> httpx.AsyncClient:
+    """Create the process-wide async credential-broker HTTP client over *transport*."""
+    _install_httpx_redacting_filter()
+    return httpx.AsyncClient(
+        transport=_ensure_async_broker_transport(transport),
         timeout=UPSTREAM_TIMEOUT_SECONDS,
         follow_redirects=False,
         trust_env=False,
@@ -578,26 +691,78 @@ class _MinuteRateLimiter:
     the strict cross-worker spending boundary.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, max_keys: int = 4096, max_keys_per_scope: int = 256) -> None:
         self._lock = threading.Lock()
-        self._hits: dict[str, list[int]] = {}
-        self._last_cleanup = 0
+        self._hits: dict[str, dict[str, list[int]]] = {}
+        self._total_keys = 0
+        self._max_keys = max(1, max_keys)
+        self._max_keys_per_scope = max(1, min(max_keys_per_scope, self._max_keys))
+        self._last_cleanup = -1
+        self._last_scope_cleanup: dict[str, int] = {}
 
-    def allow(self, bucket_key: str, limit: int, now_epoch: int) -> tuple[bool, int]:
+    def _prune_stale_locked(self, cutoff: int, scope: str | None = None) -> None:
+        scopes = [scope] if scope is not None else list(self._hits.keys())
+        for scope_key in scopes:
+            buckets = self._hits.get(scope_key)
+            if not buckets:
+                continue
+            stale = [k for k, v in buckets.items() if not v or max(v) <= cutoff]
+            for k in stale:
+                del buckets[k]
+                self._total_keys -= 1
+            if not buckets:
+                del self._hits[scope_key]
+                self._last_scope_cleanup.pop(scope_key, None)
+
+    def allow(
+        self, bucket_key: str, limit: int, now_epoch: int, *, scope: str | None = None
+    ) -> tuple[bool, int]:
         cutoff = now_epoch - 60
+        scope_key = scope if scope is not None else "__default__"
+        scope_cap = self._max_keys_per_scope if scope is not None else self._max_keys
         with self._lock:
-            if len(self._hits) > 2048 and now_epoch - self._last_cleanup >= 30:
+            buckets = self._hits.get(scope_key)
+            is_new = buckets is None or bucket_key not in buckets
+            # Because timestamps are integer seconds, nothing can expire within
+            # the same epoch second; gating prunes on now_epoch > last_cleanup
+            # avoids repeated O(n) scans when a burst hits a full live table.
+            if (
+                is_new
+                and buckets is not None
+                and len(buckets) >= scope_cap
+                and now_epoch > self._last_scope_cleanup.get(scope_key, -1)
+            ):
+                self._last_scope_cleanup[scope_key] = now_epoch
+                self._prune_stale_locked(cutoff, scope=scope_key)
+                buckets = self._hits.get(scope_key)
+            if (
+                is_new and self._total_keys >= self._max_keys and now_epoch > self._last_cleanup
+            ) or (self._total_keys > 2048 and now_epoch - self._last_cleanup >= 30):
                 self._last_cleanup = now_epoch
-                stale_keys = [k for k, v in self._hits.items() if not v or max(v) <= cutoff]
-                for stale in stale_keys:
-                    del self._hits[stale]
-            recent = [stamp for stamp in self._hits.get(bucket_key, []) if stamp > cutoff]
+                self._prune_stale_locked(cutoff)
+                buckets = self._hits.get(scope_key)
+                is_new = buckets is None or bucket_key not in buckets
+            if is_new and (
+                (buckets is not None and len(buckets) >= scope_cap)
+                or self._total_keys >= self._max_keys
+            ):
+                # Fail closed per scope (or globally at total memory cap)
+                # instead of evicting live rate-limit windows.
+                return False, 60
+            if buckets is None:
+                buckets = {}
+                self._hits[scope_key] = buckets
+            recent = [stamp for stamp in buckets.get(bucket_key, []) if stamp > cutoff]
             if len(recent) >= limit:
-                self._hits[bucket_key] = recent
+                if is_new:
+                    self._total_keys += 1
+                buckets[bucket_key] = recent
                 retry_after = max(1, 60 - (now_epoch - min(recent)))
                 return False, retry_after
             recent.append(now_epoch)
-            self._hits[bucket_key] = recent
+            if is_new:
+                self._total_keys += 1
+            buckets[bucket_key] = recent
             return True, 0
 
 
@@ -612,8 +777,14 @@ def _connection_nominated_headers(header_values: list[str]) -> set[str]:
     return nominated
 
 
-def _read_bounded_upstream_body(upstream_response: httpx.Response, max_bytes: int) -> bytes | None:
+def _read_bounded_upstream_body(
+    upstream_response: httpx.Response,
+    max_bytes: int,
+    deadline: float | None = None,
+) -> bytes | None:
     """Stream-read an upstream response up to *max_bytes* without unbounded decompression."""
+    if deadline is not None and time.monotonic() > deadline:
+        raise httpx.TimeoutException("upstream response deadline exceeded")
     if upstream_response.is_stream_consumed:
         data = upstream_response.content
         return data if len(data) <= max_bytes else None
@@ -621,15 +792,21 @@ def _read_bounded_upstream_body(upstream_response: httpx.Response, max_bytes: in
     buf = bytearray()
     if encoding in ("", "identity"):
         for chunk in upstream_response.iter_raw():
+            if deadline is not None and time.monotonic() > deadline:
+                raise httpx.TimeoutException("upstream response deadline exceeded")
             if len(buf) + len(chunk) > max_bytes:
                 return None
             buf.extend(chunk)
+        if deadline is not None and time.monotonic() > deadline:
+            raise httpx.TimeoutException("upstream response deadline exceeded")
         return bytes(buf)
     if encoding in ("gzip", "x-gzip", "deflate"):
         decompressor = zlib.decompressobj(zlib.MAX_WBITS | 32)
         raw_bytes = 0
         try:
             for chunk in upstream_response.iter_raw():
+                if deadline is not None and time.monotonic() > deadline:
+                    raise httpx.TimeoutException("upstream response deadline exceeded")
                 if not chunk:
                     continue
                 raw_bytes += len(chunk)
@@ -644,6 +821,64 @@ def _read_bounded_upstream_body(upstream_response: httpx.Response, max_bytes: in
                 ):
                     return None
                 buf.extend(out)
+            if deadline is not None and time.monotonic() > deadline:
+                raise httpx.TimeoutException("upstream response deadline exceeded")
+            tail = decompressor.flush()
+            if len(buf) + len(tail) > max_bytes:
+                return None
+            buf.extend(tail)
+        except zlib.error:
+            return None
+        return bytes(buf)
+    return None
+
+
+async def _aread_bounded_upstream_body(
+    upstream_response: httpx.Response,
+    max_bytes: int,
+    deadline: float | None = None,
+) -> bytes | None:
+    """Asynchronously stream-read an upstream response up to *max_bytes*."""
+    if deadline is not None and time.monotonic() > deadline:
+        raise httpx.TimeoutException("upstream response deadline exceeded")
+    if upstream_response.is_stream_consumed:
+        data = upstream_response.content
+        return data if len(data) <= max_bytes else None
+    encoding = (upstream_response.headers.get("content-encoding") or "").strip().lower()
+    buf = bytearray()
+    if encoding in ("", "identity"):
+        async for chunk in upstream_response.aiter_raw():
+            if deadline is not None and time.monotonic() > deadline:
+                raise httpx.TimeoutException("upstream response deadline exceeded")
+            if len(buf) + len(chunk) > max_bytes:
+                return None
+            buf.extend(chunk)
+        if deadline is not None and time.monotonic() > deadline:
+            raise httpx.TimeoutException("upstream response deadline exceeded")
+        return bytes(buf)
+    if encoding in ("gzip", "x-gzip", "deflate"):
+        decompressor = zlib.decompressobj(zlib.MAX_WBITS | 32)
+        raw_bytes = 0
+        try:
+            async for chunk in upstream_response.aiter_raw():
+                if deadline is not None and time.monotonic() > deadline:
+                    raise httpx.TimeoutException("upstream response deadline exceeded")
+                if not chunk:
+                    continue
+                raw_bytes += len(chunk)
+                if raw_bytes > max_bytes or decompressor.eof:
+                    return None
+                remaining = max_bytes - len(buf)
+                out = decompressor.decompress(chunk, remaining + 1)
+                if (
+                    len(buf) + len(out) > max_bytes
+                    or decompressor.unconsumed_tail
+                    or decompressor.unused_data
+                ):
+                    return None
+                buf.extend(out)
+            if deadline is not None and time.monotonic() > deadline:
+                raise httpx.TimeoutException("upstream response deadline exceeded")
             tail = decompressor.flush()
             if len(buf) + len(tail) > max_bytes:
                 return None
@@ -763,10 +998,30 @@ def _atomic_consume_monthly_quota(
     return True, remaining
 
 
+@dataclass(frozen=True)
+class _AdmittedProxyPlan:
+    """Validated broker proxy request ready for async upstream streaming."""
+
+    target_url: str
+    method: str
+    body_bytes: bytes | None
+    upstream_headers: dict[str, str]
+    expected_host: str
+    expected_prefix: str
+    auth_type: str
+    auth_name: str
+    auth_prefix: str
+    secret: str
+    allowed_methods: list[str]
+    cors_origin: str | None
+    remaining: int
+
+
 def build_broker_router(base_url: str) -> APIRouter:
     """Create the FastAPI router for credential broker management and proxying."""
     router = APIRouter()
-    minute_limiter = _MinuteRateLimiter()
+    ip_minute_limiter = _MinuteRateLimiter(max_keys=4096, max_keys_per_scope=256)
+    cred_minute_limiter = _MinuteRateLimiter(max_keys=4096)
 
     @router.get("/api/broker/credentials")
     def list_broker_credentials(
@@ -992,12 +1247,12 @@ def build_broker_router(base_url: str) -> APIRouter:
             headers={"Cache-Control": "private, no-store"},
         )
 
-    def _handle_proxy(
+    def _admit_proxy_request(
         credential_id: str,
         request: Request,
         body_bytes: bytes | None,
         body_too_large: bool,
-    ) -> Response:
+    ) -> Response | _AdmittedProxyPlan:
         now_epoch = request.app.state.clock()
         with request.app.state.session_factory() as session:
             row = session.get(BrokerCredential, credential_id)
@@ -1099,8 +1354,11 @@ def build_broker_router(base_url: str) -> APIRouter:
                     if row.rate_limit_per_minute >= 4
                     else row.rate_limit_per_minute
                 )
-                ip_allowed, ip_retry = minute_limiter.allow(
-                    f"ip:{peer_ip}:{row.id}", per_ip_limit, now_epoch
+                ip_allowed, ip_retry = ip_minute_limiter.allow(
+                    f"ip:{client_rate_limit_key(peer_ip)}:{row.id}",
+                    per_ip_limit,
+                    now_epoch,
+                    scope=f"cred-ip:{row.id}",
                 )
                 if not ip_allowed:
                     return _broker_error(
@@ -1112,8 +1370,10 @@ def build_broker_router(base_url: str) -> APIRouter:
                         code="rate_limited",
                     )
 
-            allowed_rate, retry_after = minute_limiter.allow(
-                f"cred:{row.id}", row.rate_limit_per_minute, now_epoch
+            allowed_rate, retry_after = cred_minute_limiter.allow(
+                f"cred:{row.id}",
+                row.rate_limit_per_minute,
+                now_epoch,
             )
             if not allowed_rate:
                 return _broker_error(
@@ -1194,107 +1454,152 @@ def build_broker_router(base_url: str) -> APIRouter:
         if auth_type == "header":
             upstream_headers[auth_name] = f"{auth_prefix}{secret}"
 
-        http_client: httpx.Client = request.app.state.broker_http
-        current_url = target_url
-        current_method = request.method
-        current_body = body_bytes if request.method == "POST" else None
+        return _AdmittedProxyPlan(
+            target_url=target_url,
+            method=request.method,
+            body_bytes=body_bytes if request.method == "POST" else None,
+            upstream_headers=upstream_headers,
+            expected_host=expected_host,
+            expected_prefix=expected_prefix,
+            auth_type=auth_type,
+            auth_name=auth_name,
+            auth_prefix=auth_prefix,
+            secret=secret,
+            allowed_methods=allowed_methods,
+            cors_origin=cors_origin,
+            remaining=remaining,
+        )
 
+    async def _execute_proxy_async(request: Request, plan: _AdmittedProxyPlan) -> Response:
+        http_client: httpx.AsyncClient = request.app.state.broker_http
+        current_url = plan.target_url
+        current_method = plan.method
+        current_body = plan.body_bytes
+        upstream_headers = dict(plan.upstream_headers)
+        cors_origin = plan.cors_origin
+
+        deadline = time.monotonic() + UPSTREAM_TOTAL_DEADLINE_SECONDS
         token = _in_broker_outbound.set(True)
         try:
-            for _hop in range(MAX_REDIRECT_HOPS + 1):
-                with http_client.stream(
-                    current_method,
-                    current_url,
-                    headers=upstream_headers,
-                    content=current_body,
-                    follow_redirects=False,
-                    timeout=UPSTREAM_TIMEOUT_SECONDS,
-                ) as upstream_response:
-                    if upstream_response.status_code not in REDIRECT_STATUSES:
-                        body_out: bytes | None = None
-                        if current_method != "HEAD":
-                            body_out = _read_bounded_upstream_body(
-                                upstream_response, MAX_PROXY_RESPONSE_BODY_BYTES
-                            )
-                            if body_out is None:
-                                return _broker_error(
-                                    502,
-                                    "upstream response too large",
-                                    "upstream-error",
-                                    origin=cors_origin,
+            with outbound_deadline(deadline):
+                for _hop in range(MAX_REDIRECT_HOPS + 1):
+                    remaining_timeout = deadline - time.monotonic()
+                    if remaining_timeout <= 0:
+                        raise httpx.TimeoutException("upstream request deadline exceeded")
+                    hop_timeout = min(UPSTREAM_TIMEOUT_SECONDS, max(0.1, remaining_timeout))
+                    async with http_client.stream(
+                        current_method,
+                        current_url,
+                        headers=upstream_headers,
+                        content=current_body,
+                        follow_redirects=False,
+                        timeout=hop_timeout,
+                    ) as upstream_response:
+                        if time.monotonic() > deadline:
+                            raise httpx.TimeoutException("upstream response deadline exceeded")
+                        if upstream_response.status_code not in REDIRECT_STATUSES:
+                            body_out: bytes | None = None
+                            if current_method != "HEAD":
+                                body_out = await _aread_bounded_upstream_body(
+                                    upstream_response,
+                                    MAX_PROXY_RESPONSE_BODY_BYTES,
+                                    deadline=deadline,
                                 )
-                        resp_hop_by_hop = _connection_nominated_headers(
-                            upstream_response.headers.get_list("connection")
-                        )
-                        response_headers = _cors_headers_for(cors_origin)
-                        for key, value in upstream_response.headers.items():
-                            lower_key = key.lower()
-                            if (
-                                lower_key in STRIPPED_UPSTREAM_RESPONSE_HEADERS
-                                or lower_key in resp_hop_by_hop
-                            ):
-                                continue
-                            response_headers[key] = value
-                        response_headers["Cache-Control"] = "private, no-store"
-                        response_headers["X-Content-Type-Options"] = "nosniff"
-                        response_headers["Content-Security-Policy"] = "sandbox"
-                        response_headers[BROKER_REMAINING_HEADER] = str(remaining)
-                        resp = Response(
-                            content=body_out,
-                            status_code=upstream_response.status_code,
-                            headers=response_headers,
-                        )
-                        if current_method == "HEAD" and "content-length" in resp.headers:
-                            del resp.headers["content-length"]
-                        return resp
+                                if body_out is None:
+                                    return _broker_error(
+                                        502,
+                                        "upstream response too large",
+                                        "upstream-error",
+                                        origin=cors_origin,
+                                    )
+                            resp_hop_by_hop = _connection_nominated_headers(
+                                upstream_response.headers.get_list("connection")
+                            )
+                            response_headers = _cors_headers_for(cors_origin)
+                            for key, value in upstream_response.headers.items():
+                                lower_key = key.lower()
+                                if (
+                                    lower_key in STRIPPED_UPSTREAM_RESPONSE_HEADERS
+                                    or lower_key in resp_hop_by_hop
+                                ):
+                                    continue
+                                response_headers[key] = value
+                            response_headers["Cache-Control"] = "private, no-store"
+                            response_headers["X-Content-Type-Options"] = "nosniff"
+                            response_headers["Content-Security-Policy"] = "sandbox"
+                            response_headers[BROKER_REMAINING_HEADER] = str(plan.remaining)
+                            resp = Response(
+                                content=body_out,
+                                status_code=upstream_response.status_code,
+                                headers=response_headers,
+                            )
+                            if current_method == "HEAD" and "content-length" in resp.headers:
+                                del resp.headers["content-length"]
+                            return resp
 
-                    location = upstream_response.headers.get("location")
-                    status_code = upstream_response.status_code
+                        location = upstream_response.headers.get("location")
+                        status_code = upstream_response.status_code
 
-                if not location:
-                    return _broker_error(
-                        502,
-                        "upstream redirect missing location",
-                        "redirect-blocked",
-                        origin=cors_origin,
-                    )
-                next_url = urljoin(current_url, location)
-                if not is_allowed_upstream_url(next_url, expected_host, expected_prefix):
-                    return _broker_error(
-                        502,
-                        "upstream redirect outside allowlisted host or prefix",
-                        "redirect-blocked",
-                        origin=cors_origin,
-                    )
-                if auth_type == "query":
-                    parsed_next = urlsplit(next_url)
-                    host_netloc = f"[{expected_host}]" if ":" in expected_host else expected_host
-                    next_url = urlunsplit(
-                        (
-                            parsed_next.scheme,
-                            host_netloc,
-                            parsed_next.path,
-                            _merge_query_params(
-                                parsed_next.query, auth_name, f"{auth_prefix}{secret}"
-                            ),
-                            "",
-                        )
-                    )
-                if status_code in (301, 302, 303) and current_method == "POST":
-                    if "GET" not in allowed_methods:
+                    if not location:
                         return _broker_error(
-                            405,
-                            "redirected GET method not allowed by broker policy",
-                            "method-denied",
+                            502,
+                            "upstream redirect missing location",
+                            "redirect-blocked",
                             origin=cors_origin,
-                            extra_headers={"Allow": ", ".join(allowed_methods)},
                         )
-                    current_method = "GET"
-                    current_body = None
-                    upstream_headers.pop("content-type", None)
-                current_url = next_url
+                    next_url = urljoin(current_url, location)
+                    if not is_allowed_upstream_url(
+                        next_url, plan.expected_host, plan.expected_prefix
+                    ):
+                        return _broker_error(
+                            502,
+                            "upstream redirect outside allowlisted host or prefix",
+                            "redirect-blocked",
+                            origin=cors_origin,
+                        )
+                    if plan.auth_type == "query":
+                        parsed_next = urlsplit(next_url)
+                        host_netloc = (
+                            f"[{plan.expected_host}]"
+                            if ":" in plan.expected_host
+                            else plan.expected_host
+                        )
+                        next_url = urlunsplit(
+                            (
+                                parsed_next.scheme,
+                                host_netloc,
+                                parsed_next.path,
+                                _merge_query_params(
+                                    parsed_next.query,
+                                    plan.auth_name,
+                                    f"{plan.auth_prefix}{plan.secret}",
+                                ),
+                                "",
+                            )
+                        )
+                    if status_code in (301, 302, 303) and current_method == "POST":
+                        if "GET" not in plan.allowed_methods:
+                            return _broker_error(
+                                405,
+                                "redirected GET method not allowed by broker policy",
+                                "method-denied",
+                                origin=cors_origin,
+                                extra_headers={"Allow": ", ".join(plan.allowed_methods)},
+                            )
+                        current_method = "GET"
+                        current_body = None
+                        upstream_headers.pop("content-type", None)
+                    current_url = next_url
+                return _broker_error(
+                    502, "too many upstream redirects", "redirect-blocked", origin=cors_origin
+                )
+        except httpx.PoolTimeout:
             return _broker_error(
-                502, "too many upstream redirects", "redirect-blocked", origin=cors_origin
+                502, "upstream service unreachable", "upstream-error", origin=cors_origin
+            )
+        except httpx.TimeoutException:
+            return _broker_error(
+                504, "upstream service timed out", "upstream-timeout", origin=cors_origin
             )
         except httpx.HTTPError:
             return _broker_error(
@@ -1302,6 +1607,21 @@ def build_broker_router(base_url: str) -> APIRouter:
             )
         finally:
             _in_broker_outbound.reset(token)
+
+    async def _proxy_request(credential_suffix: str, request: Request) -> Response:
+        credential_id = f"{BROKER_ID_PREFIX}{credential_suffix}"
+        if request.method == "POST":
+            body_bytes, body_too_large = await _read_bounded_request_body(
+                request, MAX_PROXY_REQUEST_BODY_BYTES
+            )
+        else:
+            body_bytes, body_too_large = None, False
+        plan_or_response = await run_in_threadpool(
+            _admit_proxy_request, credential_id, request, body_bytes, body_too_large
+        )
+        if isinstance(plan_or_response, Response):
+            return plan_or_response
+        return await _execute_proxy_async(request, plan_or_response)
 
     @router.api_route(
         f"/broker/{BROKER_ID_PREFIX}{{credential_suffix}}",
@@ -1312,16 +1632,7 @@ def build_broker_router(base_url: str) -> APIRouter:
         credential_suffix: str,
         request: Request,
     ):
-        credential_id = f"{BROKER_ID_PREFIX}{credential_suffix}"
-        if request.method == "POST":
-            body_bytes, body_too_large = await _read_bounded_request_body(
-                request, MAX_PROXY_REQUEST_BODY_BYTES
-            )
-        else:
-            body_bytes, body_too_large = None, False
-        return await run_in_threadpool(
-            _handle_proxy, credential_id, request, body_bytes, body_too_large
-        )
+        return await _proxy_request(credential_suffix, request)
 
     @router.api_route(
         f"/broker/{BROKER_ID_PREFIX}{{credential_suffix}}/{{rest_path:path}}",
@@ -1333,15 +1644,6 @@ def build_broker_router(base_url: str) -> APIRouter:
         rest_path: str,  # noqa: ARG001
         request: Request,
     ):
-        credential_id = f"{BROKER_ID_PREFIX}{credential_suffix}"
-        if request.method == "POST":
-            body_bytes, body_too_large = await _read_bounded_request_body(
-                request, MAX_PROXY_REQUEST_BODY_BYTES
-            )
-        else:
-            body_bytes, body_too_large = None, False
-        return await run_in_threadpool(
-            _handle_proxy, credential_id, request, body_bytes, body_too_large
-        )
+        return await _proxy_request(credential_suffix, request)
 
     return router

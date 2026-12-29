@@ -658,7 +658,7 @@ class _MapRasterMixin:
         type_name: str,
         name: str = "WFS Layer",
         *,
-        version: str = "2.0.0",
+        version: str | None = None,
         output_format: str = "application/json",
         srs_name: str = "EPSG:4326",
         max_features: int | None = 1000,
@@ -673,7 +673,9 @@ class _MapRasterMixin:
             endpoint: WFS service endpoint.
             type_name: WFS feature type name (e.g. ``"topp:states"``).
             name: Layer display name.
-            version: WFS protocol version (e.g. ``"2.0.0"`` or ``"1.1.0"``).
+            version: Explicit WFS protocol version (e.g. ``"2.0.0"`` or
+                ``"1.1.0"``). None infers it from the endpoint, then defaults
+                to ``"2.0.0"``.
             output_format: Requested output format (must yield GeoJSON).
             srs_name: Spatial reference of the response.
             max_features: Cap on the number of returned features (defaults to
@@ -763,7 +765,7 @@ class _MapRasterMixin:
         name: str | None = None,
         *,
         icechunk_branch: str | None = None,
-        selector: dict[str, int | float | str] | None = None,
+        selector: dict[str, int | float | str | dict[str, Any]] | None = None,
         clim: list[float] | None = None,
         colormap: str | None = None,
         bounds: list[float] | None = None,
@@ -778,7 +780,9 @@ class _MapRasterMixin:
             variable: The array to draw.
             name: Layer display name; defaults to the variable name.
             icechunk_branch: Branch of a public HTTP(S) Icechunk repository.
-            selector: Non-spatial dimension values to slice, e.g. ``{"time": 0}``.
+            selector: Slice of each non-spatial dimension: an array position as
+                ``{"time": {"selected": 0, "type": "index"}}``, or a coordinate
+                value such as ``{"band": "B04"}`` (MapLibre only).
             clim: ``[min, max]`` color range.
             colormap: Colormap name.
             bounds: ``[west, south, east, north]`` when the store lacks coordinates.

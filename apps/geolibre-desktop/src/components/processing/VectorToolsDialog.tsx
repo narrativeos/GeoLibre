@@ -1,7 +1,12 @@
 import { isProcessingParameterVisible } from "../../lib/processing-parameter-visibility";
 import {
+  buildToolDefaultParameters,
+  clearSeededLayerParams,
+  layerMatchesGeometryFilter,
+  primaryLayerParameter,
+} from "../../lib/processing-tool-defaults";
+import {
   DEFAULT_LAYER_STYLE,
-  geoArrowGeometryFamily,
   getGeoArrowColumnNames,
   materializeLayerGeoJson,
   resolveLayerGeoArrow,
@@ -9,9 +14,10 @@ import {
   shouldZoomToNewLayers,
   useAppStore,
   useLayersWhen,
+  type CrsTransformMetadataRecord,
   type LayerDerivation,
 } from "@geolibre/core";
-import { detectGeometryProfile, type MapEngine } from "@geolibre/map";
+import type { MapEngine } from "@geolibre/map";
 import {
   VECTOR_TOOLS,
   WORKER_VECTOR_TOOL_IDS,
@@ -29,6 +35,8 @@ import {
   type VectorToolResult,
 } from "@geolibre/processing";
 import { rejectOnAbort } from "../../lib/abortable";
+import { confirmCrsTransformPlacement } from "../../hooks/useCrsTransformWarning";
+import { markLayerAsProcessingOutput } from "../../lib/processing-output";
 import { uniqueLayerName } from "../../lib/unique-layer-name";
 import { IS_MAS_BUILD } from "../../lib/build-flags";
 import { onPyodideProgress, runVectorToolInPyodide } from "../../lib/pyodide/pyodide-vector-loader";
@@ -126,26 +134,39 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
   // recorded in the Processing History; a worker-run Turf tool is also stopped
   // (its worker is terminated).
   const abortRef = useRef<AbortController | null>(null);
+  // Carries an explicitly seeded input layer (e.g. from Quick Analysis's
+  // "Open in Processing…") when the user switches tools in the same open
+  // session (#3975). Cleared when the dialog closes so normal Processing opens
+  // keep the layer dropdown blank.
+  const seededLayerIdRef = useRef<string | null>(null);
 
   const tool = useMemo(() => getVectorTool(selectedId) ?? VECTOR_TOOLS[0], [selectedId]);
 
   // One DuckDB capability per dialog instance; the H3 tools use it via ctx.
   const duckdb = useMemo(() => createDuckDbCapability(), []);
 
+  useEffect(() => {
+    if (open) return;
+    const seededId = seededLayerIdRef.current;
+    seededLayerIdRef.current = null;
+    if (seededId) {
+      // The dialog stays mounted when closed, so strip the Quick Analysis seed
+      // from retained form state too; otherwise reopening the same tool later
+      // from the Processing menu would still show the previous clicked point.
+      setParams((prev) => clearSeededLayerParams(prev, tool, seededId));
+    }
+  }, [open, tool]);
+
   // When the menu opens the dialog with a specific tool, preselect it.
   useEffect(() => {
     if (openTool) setSelectedId(openTool);
   }, [openTool]);
 
+  const engineRef = useRef<Engine>(engine);
+  engineRef.current = engine;
+
   // Reset parameters to the selected tool's defaults whenever it changes.
   useEffect(() => {
-    const defaults: Record<string, unknown> = {};
-    for (const param of tool.parameters) {
-      if (param.default !== undefined) defaults[param.id] = param.default;
-    }
-    setParams(defaults);
-    setParamBindings({});
-    setLog([]);
     // Pick the engine that can actually run this tool: sidecar-only tools (e.g.
     // Reproject, whose client run just defers) default to "sidecar" so Run
     // produces a result without touching the selector; client-only tools force
@@ -153,13 +174,29 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
     // sets it without supportsSidecar (the JSDoc says it implies supportsSidecar).
     // The Mac App Store build has no sidecar, so those tools run on Pyodide
     // (the same Python, in-browser) instead.
-    if (tool.requiresSidecar) setEngine(IS_MAS_BUILD ? "pyodide" : "sidecar");
-    else if (!tool.supportsSidecar) setEngine("client");
+    const nextEngine: Engine = tool.requiresSidecar
+      ? IS_MAS_BUILD
+        ? "pyodide"
+        : "sidecar"
+      : !tool.supportsSidecar
+        ? "client"
+        : engineRef.current;
+    const supportsBatch = nextEngine !== "client" || WORKER_VECTOR_TOOL_IDS.has(tool.id);
+    setParams(
+      buildToolDefaultParameters(tool, {
+        carriedLayerId: seededLayerIdRef.current,
+        layers: useAppStore.getState().layers,
+        supportsBatchOnly: supportsBatch,
+      }),
+    );
+    setParamBindings({});
+    setLog([]);
+    if (nextEngine !== engineRef.current) setEngine(nextEngine);
   }, [tool]);
 
-  // Pre-fill from a pending History re-run once the requested tool is selected.
-  // Declared after the defaults-reset effect above so the recorded parameters
-  // win over the defaults when both effects fire in the same commit.
+  // Pre-fill from a pending History re-run or Quick Analysis launch once the
+  // requested tool is selected. Declared after the defaults-reset effect above
+  // so the supplied parameters win over defaults when both fire in one commit.
   useEffect(() => {
     if (!open || !rerun || rerun.kind !== "vector") return;
     // History may still carry pre-DGGS H3 tool ids — map them before lookup so
@@ -181,7 +218,20 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
       if (selectedId !== resolved.toolId) setSelectedId(resolved.toolId);
       return;
     }
-    setParams({ ...resolved.parameters });
+    const baseDefaults = buildToolDefaultParameters(tool);
+    const mergedParams = { ...baseDefaults, ...resolved.parameters };
+    const layerParam = primaryLayerParameter(tool);
+    const seededCandidate = layerParam ? mergedParams[layerParam.id] : undefined;
+    if (
+      rerun.carryLayerAcrossTools &&
+      typeof seededCandidate === "string" &&
+      useAppStore.getState().layers.some((layer) => layer.id === seededCandidate)
+    ) {
+      seededLayerIdRef.current = seededCandidate;
+    } else {
+      seededLayerIdRef.current = null;
+    }
+    setParams(mergedParams);
     // Clear live parameter linking on Processing History replay so the replay
     // uses the recorded parameters instead of live app control values.
     setKeepLinked(false);
@@ -259,22 +309,7 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
   const supportsBatchOnlyLayers = engine !== "client" || WORKER_VECTOR_TOOL_IDS.has(tool.id);
   const layerOptions = useCallback(
     (filter?: GeometryFamily[]) =>
-      layers.filter((layer) => {
-        if (layer.type !== "geojson") return false;
-        const batch = supportsBatchOnlyLayers ? resolveLayerGeoArrow(layer) : undefined;
-        if (!layer.geojson && !batch) return false;
-        if (!filter?.length) return true;
-        if (batch && !layer.geojson) {
-          return filter.includes(geoArrowGeometryFamily(batch.geometryType));
-        }
-        const profile = detectGeometryProfile(layer.geojson!);
-        return filter.some(
-          (family) =>
-            (family === "point" && profile.hasPoint) ||
-            (family === "line" && profile.hasLine) ||
-            (family === "polygon" && profile.hasPolygon),
-        );
-      }),
+      layers.filter((layer) => layerMatchesGeometryFilter(layer, filter, supportsBatchOnlyLayers)),
     [layers, supportsBatchOnlyLayers],
   );
 
@@ -348,7 +383,12 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
   }, [paramBindings]);
 
   const addResultLayer = useCallback(
-    (name: string, fc: FeatureCollection) => {
+    (
+      name: string,
+      fc: FeatureCollection,
+      crsTransform?: CrsTransformMetadataRecord | null,
+      crsTransformSourceExpression?: string,
+    ) => {
       const isLinkedClientRun = keepLinked && engine === "client";
       if (!fc.features.length && !isLinkedClientRun) {
         appendLog(`No features produced for "${name}"`);
@@ -376,13 +416,22 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
             autoUpdate: true,
           }
         : undefined;
-      const layerId = addGeoJsonLayer(
-        layerName,
-        fc,
-        undefined,
-        null,
-        derivation ? { derivation } : undefined,
-      );
+      const metadata =
+        crsTransform || crsTransformSourceExpression
+          ? {
+              ...(crsTransform ? { crsTransform } : {}),
+              ...(crsTransformSourceExpression ? { crsTransformSourceExpression } : {}),
+            }
+          : undefined;
+      const extra =
+        derivation || metadata
+          ? {
+              ...(derivation ? { derivation } : {}),
+              ...(metadata ? { metadata } : {}),
+            }
+          : undefined;
+      const layerId = addGeoJsonLayer(layerName, fc, undefined, null, extra);
+      markLayerAsProcessingOutput(layerId);
       runTrackerRef.current?.addOutputLayer(layerName);
       const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
       if (layer && fc.features.length > 0 && shouldZoomToNewLayers()) {
@@ -556,6 +605,35 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
     const controller = new AbortController();
     abortRef.current = controller;
     const { signal } = controller;
+
+    let reprojectCrsRecord: CrsTransformMetadataRecord | null = null;
+    let reprojectSourceExpression: string | undefined;
+    if (tool.id === "reproject") {
+      const sourceCrsParam = String(resolvedRun.parameters.source_crs ?? "").trim();
+      if (sourceCrsParam) {
+        const inputLayerId = resolvedRun.parameters.layer;
+        const inputLayerName =
+          typeof inputLayerId === "string"
+            ? (layers.find((l) => l.id === inputLayerId)?.name ?? tool.name)
+            : tool.name;
+        const crsCheck = await confirmCrsTransformPlacement(sourceCrsParam, {
+          layerName: inputLayerName,
+          signal,
+          allowContinueOnUnavailable: engine !== "client",
+        });
+        if (signal.aborted || abortRef.current !== controller) {
+          return;
+        }
+        if (!crsCheck.proceed) {
+          if (abortRef.current === controller) abortRef.current = null;
+          appendLog(t("crsTransform.warning.cancelledLog"));
+          return;
+        }
+        reprojectCrsRecord = crsCheck.record;
+        reprojectSourceExpression = sourceCrsParam;
+      }
+    }
+
     // Everything the run does to the app goes through these, so a cancelled
     // run's late callbacks (an inline tool that ignores the signal, a sidecar
     // response still in flight) are dropped instead of reaching the map.
@@ -575,7 +653,7 @@ export function VectorToolsDialog({ mapControllerRef }: VectorToolsDialogProps):
             }
           }
         }
-        addResultLayer(name, fc);
+        addResultLayer(name, fc, reprojectCrsRecord, reprojectSourceExpression);
       },
     };
     const tracker = beginProcessingRun({

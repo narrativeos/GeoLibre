@@ -5,19 +5,23 @@ import { ArcgisControlHost } from "./arcgis-control-host";
 import { createArcgisZarrLayer } from "./arcgis-zarr";
 import { createArcgisArchiveLayer } from "./arcgis-tile-archives";
 import { createArcgisTemplateTileLayer } from "./arcgis-template-tiles";
+import { createArcgisWmtsMatrixLayer } from "./arcgis-wmts-tiles";
 import { attachArcgisSprite } from "./arcgis-sprite";
 import { createArcgisCogLayer, loadCogTiler } from "./arcgis-cog-imagery";
 import { cachingCogTiler, cogSourceUrl } from "./cog-imagery";
+import { awaitsGeometryBuffer, BufferResync } from "./derived-geometry";
 import { renderFillPatternCanvas } from "./fill-patterns";
 import type { FeatureCollection, Position } from "geojson";
 import {
   compileLayerFilters,
+  normalizeSourceReloadRevision,
   portableWmsTileUrl,
   ruleBasedVisibilityFilter,
   type GeoLibreLayer,
 } from "@geolibre/core";
 import {
   ARCGIS_BASE_FIELD,
+  ARCGIS_BEARING_FIELD,
   ARCGIS_HEIGHT_FIELD,
   ARCGIS_ID_FIELD,
   ARCGIS_LABEL_CLASS_FIELD,
@@ -59,6 +63,7 @@ const ARCGIS_GEOJSON_FIELDS = [
   { name: ARCGIS_HEIGHT_FIELD, type: "double" },
   { name: ARCGIS_BASE_FIELD, type: "double" },
   { name: ARCGIS_WEIGHT_FIELD, type: "double" },
+  { name: ARCGIS_BEARING_FIELD, type: "double" },
 ];
 
 /**
@@ -93,6 +98,11 @@ function mapRendererSymbols(
         })),
         ...visualVariables,
       };
+}
+
+/** Whether a renderer turns its symbols by a bearing. */
+function hasBearingVariable(renderer: ArcgisRendererJson): boolean {
+  return renderer.visualVariables?.some(({ type }) => type === "rotation") ?? false;
 }
 
 function sameBakedProperties(
@@ -186,7 +196,7 @@ function canUpdateGeoJsonRenderersInPlace(
  * identity, so a visibility toggle skips rebuilding while renderer-only edits
  * can be updated in place when {@link canUpdateGeoJsonRenderersInPlace} holds.
  */
-function planSignature(plan: ArcgisLayerPlan, layer: GeoLibreLayer): string {
+export function planSignature(plan: ArcgisLayerPlan, layer: GeoLibreLayer): string {
   const {
     title: _t,
     visible: _v,
@@ -213,7 +223,10 @@ function planSignature(plan: ArcgisLayerPlan, layer: GeoLibreLayer): string {
       filters: [layer.timeFilter, layer.embedFilter, compileLayerFilters(layer)],
     });
   }
-  return JSON.stringify(rest);
+  return JSON.stringify({
+    ...rest,
+    sourceReloadRevision: normalizeSourceReloadRevision(layer.metadata?.sourceReloadRevision),
+  });
 }
 
 /**
@@ -233,7 +246,12 @@ function geojsonCompileKey(layer: GeoLibreLayer): string {
       ? opacity
       : undefined;
   // The blend mode is applied in place, like opacity.
-  return JSON.stringify({ ...rest, labelOpacity, style: { ...rest.style, blendMode: undefined } });
+  return JSON.stringify({
+    ...rest,
+    labelOpacity,
+    awaitsBuffer: awaitsGeometryBuffer(layer.style),
+    style: { ...rest.style, blendMode: undefined },
+  });
 }
 
 /**
@@ -253,6 +271,9 @@ export abstract class ArcgisEngineLayers extends ArcgisEngineIdentify {
 
   protected cogUrls = new Set<string>();
 
+  /** The scene heading, in whole degrees, that the symbols with a bearing point by. */
+  private symbolHeading = 0;
+
   private loadCachedCogTiler(): Promise<ReturnType<typeof cachingCogTiler>> {
     return (this.cogTiler ??= loadCogTiler()
       .then(cachingCogTiler)
@@ -264,11 +285,14 @@ export abstract class ArcgisEngineLayers extends ArcgisEngineIdentify {
 
   // ------------------------------------------------------------------- layers
 
+  protected readonly bufferResync = new BufferResync(() => this.syncLayers(this.layers));
+
   syncLayers(layers: GeoLibreLayer[]): void {
     if (layersChangeHits(this.layers, layers)) this.invalidateHitCache();
     this.layers = layers;
     const map = this.map;
     if (!map) return;
+    void this.bufferResync.afterSync(layers);
     const ids = new Set(layers.map((layer) => layer.id));
     const previousCogUrls = this.cogUrls;
     this.cogUrls = new Set(
@@ -530,6 +554,13 @@ export abstract class ArcgisEngineLayers extends ArcgisEngineIdentify {
             ...(plan.copyright ? { copyright: plan.copyright } : {}),
           }),
         ];
+      case "wmts-matrix":
+        return [
+          createArcgisWmtsMatrixLayer(this.sdk, plan.wmts, {
+            ...common,
+            ...(plan.copyright ? { copyright: plan.copyright } : {}),
+          }),
+        ];
       case "wms":
         return [
           new layers.WMSLayer({
@@ -681,7 +712,7 @@ export abstract class ArcgisEngineLayers extends ArcgisEngineIdentify {
       ...common,
       url,
       geometryType: part.geometryType,
-      renderer: rendererWithFallbackMarkers(part.renderer),
+      renderer: this.partRenderer(part),
       // Hit-test graphics only carry the fields the renderer and labels
       // read unless every field is requested; identify needs the
       // compiler's identity field.
@@ -702,6 +733,41 @@ export abstract class ArcgisEngineLayers extends ArcgisEngineIdentify {
     if (part.markerStyle) void this.bakeMarkers(native, part);
     if (part.patternStyle) void this.bakePattern(native, part);
     return native;
+  }
+
+  /**
+   * The renderer to hand the SDK for a part. A flat map turns a symbol's
+   * bearing with the map, but a scene measures it from the top of the screen,
+   * so there the camera's heading comes off it.
+   */
+  private partRenderer(part: ArcgisGeoJsonPart): ArcgisRendererJson {
+    const renderer = rendererWithFallbackMarkers(part.renderer);
+    const heading = this.symbolHeading;
+    if (heading === 0 || !hasBearingVariable(renderer)) return renderer;
+    return {
+      ...renderer,
+      visualVariables: [
+        {
+          type: "rotation",
+          rotationType: "geographic",
+          valueExpression: `$feature.${ARCGIS_BEARING_FIELD} - (${heading})`,
+        },
+      ],
+    } as ArcgisRendererJson;
+  }
+
+  /** Point the symbols that have a bearing again once a scene's camera has turned. */
+  protected turnBearingSymbols(): void {
+    const heading = this.sceneView() ? Math.round(this.bearing()) : 0;
+    if (heading === this.symbolHeading) return;
+    this.symbolHeading = heading;
+    for (const { plan, layers } of this.natives.values()) {
+      if (plan.kind !== "geojson") continue;
+      plan.parts.forEach((part, index) => {
+        const native = layers[index];
+        if (native && hasBearingVariable(part.renderer)) native.renderer = this.partRenderer(part);
+      });
+    }
   }
 
   protected removeLayer(id: string): void {

@@ -72,7 +72,12 @@ def test_remove_layer_scrubs_bookmarks_storymap_and_secondary_views():
         on_exit=[{"layer": layer_a, "opacity": 0.0}],
     )
     project["secondaryMapViews"] = [
-        {"id": "pane-1", "layerVisibility": {layer_a: True, layer_b: False}}
+        {
+            "id": "pane-1",
+            "layerVisibility": {layer_a: True, layer_b: False},
+            "layerStyles": {layer_a: {"opacity": 0.5}, layer_b: {"opacity": 1.0}},
+            "layerFilters": {layer_a: [], layer_b: []},
+        }
     ]
 
     authoring.remove_layer(project, layer_a)
@@ -82,6 +87,8 @@ def test_remove_layer_scrubs_bookmarks_storymap_and_secondary_views():
     assert [e["layerId"] for e in chapter["onChapterEnter"]] == [layer_b]
     assert chapter["onChapterExit"] == []
     assert project["secondaryMapViews"][0]["layerVisibility"] == {layer_b: False}
+    assert project["secondaryMapViews"][0]["layerStyles"] == {layer_b: {"opacity": 1.0}}
+    assert project["secondaryMapViews"][0]["layerFilters"] == {layer_b: []}
 
 
 def test_non_finite_numeric_values_are_rejected():
@@ -269,12 +276,15 @@ def test_live_relay_ipv6_url_and_pid_alive(monkeypatch):
     assert mcp_live._pid_alive(12345) is False
 
 
-def test_server_raster_tile_returns_204_on_tile_outside_bounds(monkeypatch):
+def test_server_raster_tile_returns_204_on_tile_outside_bounds(monkeypatch, tmp_path):
     class FakeTileOutsideBounds(Exception):
         pass
 
     class FakeReader:
         def __init__(self, _path):
+            pass
+
+        def close(self):
             pass
 
         def __enter__(self):
@@ -299,6 +309,9 @@ def test_server_raster_tile_returns_204_on_tile_outside_bounds(monkeypatch):
     monkeypatch.setitem(sys.modules, "rio_tiler.errors", fake_errors)
     monkeypatch.setitem(sys.modules, "rio_tiler.io", fake_io)
 
+    fake_tif = tmp_path / "fake.tif"
+    fake_tif.write_bytes(b"")
+
     handler = object.__new__(_QuietHandler)
     statuses: list[int] = []
     headers: list[tuple[str, str]] = []
@@ -307,6 +320,8 @@ def test_server_raster_tile_returns_204_on_tile_outside_bounds(monkeypatch):
     handler.end_headers = lambda: None  # type: ignore[method-assign]
     handler.send_error = lambda code, msg="": statuses.append(code)  # type: ignore[method-assign]
 
-    handler._serve_raster_tile(("/tmp/fake.tif", None, None, None, 5, 99, 99), head_only=False)
+    handler._serve_raster_tile(
+        ("tok-outside", fake_tif, None, None, None, 5, 99, 99), head_only=False
+    )
     assert statuses == [204]
     assert ("Access-Control-Allow-Origin", "*") in headers

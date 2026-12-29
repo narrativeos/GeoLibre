@@ -172,6 +172,7 @@ generated final policy; build-only grants do not configure its guards.
 | `GEOLIBRE_MSSQL_HOSTS` | unset unless needed | Enables SQL Server endpoints only for the listed hosts/IPs and optional ports. Requires a derived image with the `mssql` extra and separately installed ODBC Driver 18; named instances require a host-only entry. |
 | `GEOLIBRE_DB_MAX_FEATURES` | unset (1,000,000) | The most features an editable PostGIS or SQL Server layer may load and save back. Each such layer travels whole as one GeoJSON response and is diffed whole on save, so raise it only as far as the sidecar's and the browser's memory allow (reading a 1.2M-point table produces about 190 MB of GeoJSON and peaks near 2 GB of sidecar memory). On a shared deployment, where several people can read at once, consider lowering it. |
 | `GEOLIBRE_MSSQL_ALLOW_MANAGED_IDENTITY` | unset unless needed | Managed identity authentication is disabled, because it signs in as the container's own Azure identity for every caller sharing the sidecar. Set to `1` only when the sidecar is single-tenant and its identity should back database access. `GEOLIBRE_MSSQL_DESKTOP_AUTH=1`, which also enables Windows and interactive Entra sign-in, implies this opt-in, so never set it on a shared sidecar. |
+| `GEOLIBRE_LAYER_LIBRARY_URL` | unset, or a URL | Layer Library bundle offered read-only as **Shared layers** in the Browser panel: an `https://` URL (or `http://` on a loopback host), or one relative to the app such as `/layers/library.json`. Sets `layerLibrary.url` in the generated policy, overriding the policy file. See [Deployment Policy: Read-only deployment Layer Library](deployment-policy.md#read-only-deployment-layer-library-layerlibrary). |
 | `GEOLIBRE_DISABLE_REGIONAL_BASEMAPS` | unset, or `1`/`true` to disable them | Disables the regional basemaps (Amap and Tencent), whose tiles are served from mainland China: the basemap dialogs hide them and a project that names one opens on the default basemap with a notice instead of a prompt. `1` or `true` (any case) sets `basemaps.regional: false` in the generated policy; `0` or `false` sets `true`, overriding the policy file. Any other nonblank value fails the boot. `VITE_GEOLIBRE_DISABLE_REGIONAL_BASEMAPS` is the equivalent build arg. See [Deployment Policy: Regional basemaps](deployment-policy.md#regional-basemaps). |
 | `GEOLIBRE_DISABLE_SIDECAR` | `1` if you do not need it | Skips uvicorn regardless of capabilities; every `/sidecar/` request returns HTTP 403 with an `application/json` detail response. |
 | `GEOLIBRE_EMBED_ORIGINS` | unset, or the exact host page origin | Off by default, so a framed deployment cannot be driven by whoever frames it. |
@@ -415,6 +416,10 @@ time from `/api/settings/feature-flags/`). When it is off, the plugin shows
 saving as unavailable rather than offering a write that would fail halfway
 through.
 
+A save sends only the attributes and geometry that changed. A column added to
+the dataset after the layer was loaded keeps its values, and so does a column
+whose field you delete in the attribute table.
+
 ### How credentials are handled
 
 This is the part that matters for data sovereignty:
@@ -545,6 +550,7 @@ is used:
 | Geocoding | Public Nominatim | Point it at a self-hosted Nominatim or Pelias (see [Data Integrations](user-guide/data-integrations.md#geocoding)). |
 | Routing and isochrones | Public FOSSGIS Valhalla (`valhalla1.openstreetmap.de`) | Set `VITE_ROUTING_ENDPOINT` to your own Valhalla server. This covers Processing → GeoLibre Toolbox → Network and the **Drive time** / **Walk time** [quick actions](user-guide/map-controls.md#quick-analysis-from-a-clicked-point). It is read at build time, or per browser from Settings → Environment variables; the Docker image has no build arg or runtime variable for it. An HTTPS endpoint needs no CSP change. |
 | Pointer elevation readout | Public Open-Meteo elevation API, whenever 3D terrain has no sample for the point | Leave the readout off (it is off by default), or decline the consent prompt GeoLibre shows before the first remote lookup — that is the gate the resolver checks. Enabling 3D terrain makes the remote call rare but does not rule it out, since a point terrain cannot answer still falls through. |
+| Route Animation flight plan | Public Open-Meteo elevation API, for the ground under a plan while 3D terrain is on and the map is below zoom 11 | Plan with the map at zoom 11 or closer, or with 3D terrain off. |
 | Python (Pyodide) vector engine | Loads Pyodide from jsDelivr | Set `VITE_PYODIDE_INDEX_URL` to a mirrored copy of the Pyodide distribution (at build time, or per browser in Settings → Environment variables). Serve the mirror from your own origin, or add it to the CSP `script-src`, which pins only the jsDelivr Pyodide path. |
 | AI assistant | Off unless configured | Leave `GEOLIBRE_AI_URL` unset, or route it through your own proxy. |
 | Project sharing | `share.geolibre.app` | `GEOLIBRE_SHARE_URL=off`, or your own [projects server](server-api.md). |

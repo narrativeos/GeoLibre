@@ -5,6 +5,12 @@ import type {
   GeoLibrePluginCapability,
   PluginManager,
 } from "@geolibre/plugins";
+import {
+  assertPluginApiCompatible,
+  isValidPluginApiVersionRange,
+  PluginApiIncompatibleError,
+  resolveHostPluginApiVersion,
+} from "@geolibre/plugins/runtime";
 import { invoke } from "@tauri-apps/api/core";
 import { sealSecureCredentialReads } from "./credential-store";
 import {
@@ -31,8 +37,11 @@ import {
 } from "./plugin-asset-url";
 import { readBodyBytesWithCap } from "./capped-body";
 import { isSafePluginAssetRelativePath } from "./plugin-asset-path";
+import { loadPluginStyleReader } from "./plugin-layer-style";
 import {
+  computeLegacyPluginBundleHash,
   computePluginBundleHash,
+  matchesPluginBundleHash,
   pinPluginBundle,
   removePluginBundlePin,
   verifyPluginBundleIntegrity,
@@ -96,8 +105,10 @@ interface ExternalPluginBundleLoadResult {
 export interface ExternalPluginLoadIssue {
   archiveName: string;
   sourceUrl?: string;
+  pluginId?: string;
   message: string;
   policyDenial?: PluginPolicyDenial;
+  apiIncompatibleError?: PluginApiIncompatibleError;
   integrityStatus?: "changed";
   /** Set when the changed version is a registry-announced update. */
   heldBack?: HeldBackPluginBundle;
@@ -156,6 +167,22 @@ const inFlightUrlUpgrades = new Map<
 // again (#2318). Recording the attempt instead of the registration covers it.
 const pinnedUrlLoadAttempts = new Set<string>();
 
+// External plugin sources whose bundles were refused for API incompatibility
+// before registration, keyed by source URL or archive name -> plugin id, so
+// uninstalling a source clears its compatibility deferral on the plugin manager
+// once no other refused source still references that id.
+const apiIncompatiblePluginIdsBySource = new Map<string, string>();
+
+function releaseApiIncompatibleSource(manager: PluginManager, sourceKey: string): void {
+  const refusedPluginId = apiIncompatiblePluginIdsBySource.get(sourceKey);
+  if (refusedPluginId === undefined) return;
+  apiIncompatiblePluginIdsBySource.delete(sourceKey);
+  for (const remainingId of apiIncompatiblePluginIdsBySource.values()) {
+    if (remainingId === refusedPluginId) return;
+  }
+  manager.clearApiIncompatible(refusedPluginId);
+}
+
 // Bundles the pin held back this session, by manifest URL. The marketplace's
 // Update action registers one of these as a fresh plugin (there is no loaded
 // version to replace) and re-pins it.
@@ -187,6 +214,8 @@ export async function loadExternalPlugins(
     registryManifestUrls?: readonly string[];
     /** Original settings directories when the caller suppresses them for policy. */
     configuredPluginDirectories?: readonly string[];
+    /** Override host plugin API version for compatibility checks (defaults to resolveHostPluginApiVersion()). */
+    hostApiVersion?: string;
     /** Aborts in-flight URL fetches and prevents stale scans from registering plugins. */
     signal?: AbortSignal;
   } = {},
@@ -297,8 +326,13 @@ export async function loadExternalPlugins(
         continue;
       }
 
-      const plugin = await importExternalPlugin(bundle);
+      const plugin = await importExternalPlugin(
+        bundle,
+        manager,
+        resolveHostPluginApiVersion(options.hostApiVersion),
+      );
       if (options.signal?.aborted) break;
+      apiIncompatiblePluginIdsBySource.delete(bundle.sourceUrl ?? bundle.archiveName);
       manager.register(plugin);
       // Deployment defaults may opt permitted external plugins in; manifest
       // activeByDefault remains bundled-only. Restore uses these marks only
@@ -324,11 +358,23 @@ export async function loadExternalPlugins(
       }
       loadedPluginIds.push(plugin.id);
     } catch (error) {
+      if (
+        error instanceof PluginApiIncompatibleError &&
+        !registeredPluginIds.has(bundle.manifest.id)
+      ) {
+        manager.markApiIncompatible(bundle.manifest.id, error);
+        apiIncompatiblePluginIdsBySource.set(
+          bundle.sourceUrl ?? bundle.archiveName,
+          bundle.manifest.id,
+        );
+      }
       issues.push({
         archiveName: bundle.archiveName,
         sourceUrl: bundle.sourceUrl,
+        pluginId: bundle.manifest.id,
         message: error instanceof Error ? error.message : "Could not load external plugin.",
         ...(error instanceof PluginPolicyError ? { policyDenial: error.policyDenial } : {}),
+        ...(error instanceof PluginApiIncompatibleError ? { apiIncompatibleError: error } : {}),
       });
     }
   }
@@ -349,13 +395,19 @@ export async function loadExternalPlugins(
  * @param bundle - The bundle about to be imported.
  * @throws When the bundle is blocklisted.
  */
+async function findBlocklistedBundle(bundle: ExternalPluginBundle, precomputedV2Hash?: string) {
+  if (!hasPluginBlocklistEntries()) return undefined;
+  const v2Hash = precomputedV2Hash ?? (await computePluginBundleHash(bundle));
+  return (
+    getBlocklistedBundle(bundle.manifest.id, v2Hash) ??
+    getBlocklistedBundle(bundle.manifest.id, await computeLegacyPluginBundleHash(bundle))
+  );
+}
+
 export async function assertBundleNotBlocklisted(bundle: ExternalPluginBundle): Promise<void> {
   // Nothing to compare against: skip hashing (the usual case).
   if (!hasPluginBlocklistEntries()) return;
-  const blocklisted = getBlocklistedBundle(
-    bundle.manifest.id,
-    await computePluginBundleHash(bundle),
-  );
+  const blocklisted = await findBlocklistedBundle(bundle);
   if (blocklisted) {
     throw new PluginPolicyError(
       bundle.archiveName,
@@ -440,7 +492,7 @@ async function loadPluginUrlBundles(
           // A bundle the registry's blocklist names is never executed, whatever
           // the pin says (a whole-plugin block was already refused by policy).
           const bundleHash = await computePluginBundleHash(bundle);
-          const blocklisted = getBlocklistedBundle(bundle.manifest.id, bundleHash);
+          const blocklisted = await findBlocklistedBundle(bundle, bundleHash);
           if (blocklisted) {
             const decision = blocklistedDecision(bundle.manifest.id, blocklisted.reason);
             issues.push({
@@ -622,14 +674,31 @@ async function fetchPluginText(url: string, label: string, signal?: AbortSignal)
  * @param bundle - The unpacked external plugin bundle.
  * @returns A promise resolving to the validated {@link GeoLibrePlugin}.
  */
-async function importExternalPlugin(bundle: ExternalPluginBundle): Promise<GeoLibrePlugin> {
+async function importExternalPlugin(
+  bundle: ExternalPluginBundle,
+  manager?: PluginManager,
+  hostApiVersion: string = resolveHostPluginApiVersion(),
+): Promise<GeoLibrePlugin> {
+  // Refuse manifests whose `plugin.json` declares an incompatible or invalid
+  // `pluginApiVersion` before evaluating plugin code or spawning a sandbox.
+  // Declarations present only on the exported plugin object are checked below
+  // after module evaluation and before registration or activation.
+  assertPluginApiCompatible(bundle.manifest, hostApiVersion);
   // Plugin code running in the host context can call any Tauri command; saved
   // credentials must be unreadable first (#2858). Sandboxed worker/iframe
   // plugins execute in isolation with explicit manifest capability enforcement.
   await sealSecureCredentialReads();
+  // Plugins call `importLayerStyle` synchronously, so its readers load before their code runs.
+  await loadPluginStyleReader();
   const runtimeMode = resolvePluginRuntimeMode(bundle.manifest);
   if (runtimeMode === "worker" || runtimeMode === "iframe") {
-    return createSandboxedExternalPlugin(bundle, runtimeMode).plugin;
+    return createSandboxedExternalPlugin(bundle, runtimeMode, {
+      onUnexpectedStop(pluginId, activeApp) {
+        if (manager?.isActive(pluginId)) {
+          manager.deactivate(pluginId, activeApp);
+        }
+      },
+    }).plugin;
   }
 
   const moduleUrl = URL.createObjectURL(
@@ -665,6 +734,26 @@ async function importExternalPlugin(bundle: ExternalPluginBundle): Promise<GeoLi
     }
     if (bundle.manifest.assistant && !candidate.assistant) {
       candidate.assistant = bundle.manifest.assistant;
+    }
+    if (candidate.pluginApiVersion !== undefined) {
+      if (!isValidPluginApiVersionRange(candidate.pluginApiVersion)) {
+        throw new PluginApiIncompatibleError({
+          pluginId: candidate.id,
+          pluginName: candidate.name,
+          declaredApiVersion: String(candidate.pluginApiVersion),
+          hostApiVersion,
+          reason: "invalid-declaration",
+        });
+      }
+      if (
+        bundle.manifest.pluginApiVersion !== undefined &&
+        candidate.pluginApiVersion !== bundle.manifest.pluginApiVersion
+      ) {
+        throw new Error("Exported plugin pluginApiVersion does not match plugin.json.");
+      }
+      assertPluginApiCompatible(candidate, hostApiVersion);
+    } else if (bundle.manifest.pluginApiVersion) {
+      candidate.pluginApiVersion = bundle.manifest.pluginApiVersion;
     }
     return candidate;
   } finally {
@@ -779,8 +868,8 @@ export async function installWebPluginArchive(
   enforcePluginPolicy(bundle.manifest.id, "zip", policy, fileName);
   await assertBundleNotBlocklisted(bundle);
   // importExternalPlugin validates the exported plugin, that it matches the
-  // manifest id/name/version, and rejects activeByDefault.
-  const plugin = await importExternalPlugin(bundle);
+  // manifest id/name/version, checks pluginApiVersion, and rejects activeByDefault.
+  const plugin = await importExternalPlugin(bundle, manager, resolveHostPluginApiVersion(app));
 
   const existingSource = externallyLoadedPluginSources.get(plugin.id);
   if (existingSource === undefined) {
@@ -816,7 +905,7 @@ export async function installWebPluginArchive(
   if (bundle.styleSource && resolvePluginRuntimeMode(bundle.manifest) === "host") {
     injectExternalPluginStyle(plugin.id, bundle.styleSource);
   }
-  if (wasActive) manager.activate(plugin.id, app);
+  if (wasActive) void manager.activate(plugin.id, app);
 
   return plugin.id;
 }
@@ -832,6 +921,7 @@ export async function uninstallWebPlugin(
   app: GeoLibreAppAPI,
 ): Promise<void> {
   await deletePluginArchive(pluginId);
+  releaseApiIncompatibleSource(manager, webPluginSource(pluginId));
   const source = externallyLoadedPluginSources.get(pluginId);
   if (source === webPluginSource(pluginId)) {
     manager.unregister(pluginId, app);
@@ -1022,8 +1112,12 @@ export function unloadRemovedUrlPlugins(
   for (const url of pinnedUrlLoadAttempts) {
     if (!pinKeep.has(url)) removedUrls.add(url);
   }
+  for (const source of apiIncompatiblePluginIdsBySource.keys()) {
+    if (isManagedUrlSource(source) && !pinKeep.has(source)) removedUrls.add(source);
+  }
   for (const url of removedUrls) {
     if (pinKeep.has(url)) continue;
+    releaseApiIncompatibleSource(manager, url);
     pinnedUrlLoadAttempts.delete(url);
     heldBackBundles.delete(url);
     removePluginBundlePin(url);
@@ -1131,6 +1225,25 @@ export function unloadFilesystemPlugin(
   onlyMatchingSources?: readonly string[],
   onlyWithinDirectory?: string,
 ): boolean {
+  for (const [refusedSource, refusedId] of Array.from(apiIncompatiblePluginIdsBySource)) {
+    if (refusedId !== pluginId || isManagedUrlSource(refusedSource)) continue;
+    if (
+      onlyMatchingSources &&
+      !onlyMatchingSources.some(
+        (candidate) =>
+          normalizePluginSourcePath(candidate) === normalizePluginSourcePath(refusedSource),
+      )
+    ) {
+      continue;
+    }
+    if (
+      onlyWithinDirectory !== undefined &&
+      !isPluginSourceWithinDirectory(refusedSource, onlyWithinDirectory)
+    ) {
+      continue;
+    }
+    releaseApiIncompatibleSource(manager, refusedSource);
+  }
   const source = externallyLoadedPluginSources.get(pluginId);
   if (source === undefined || isManagedUrlSource(source)) return false;
   if (onlyMatchingSources) {
@@ -1264,12 +1377,15 @@ async function reloadExternalUrlPluginUncoalesced(
     // Hash before importing: code that doesn't match the reviewed bundle the
     // registry announced must never be evaluated.
     bundleHash = await computePluginBundleHash(bundle);
-    if (options.expectedHash !== undefined && bundleHash !== options.expectedHash) {
+    if (
+      options.expectedHash !== undefined &&
+      !(await matchesPluginBundleHash(bundle, options.expectedHash, bundleHash))
+    ) {
       throw new Error(
         `Cannot update plugin: the code downloaded from '${manifestUrl}' does not match the version the registry lists. It may still be publishing; refresh the plugin list and try again in a few minutes.`,
       );
     }
-    const blocklisted = getBlocklistedBundle(bundle.manifest.id, bundleHash);
+    const blocklisted = await findBlocklistedBundle(bundle, bundleHash);
     if (blocklisted) {
       throw new PluginPolicyError(
         manifestUrl,
@@ -1280,7 +1396,7 @@ async function reloadExternalUrlPluginUncoalesced(
     // The timeout only bounds the fetch/stream above; a dynamic import() of a
     // local blob URL can't be aborted, but it evaluates near-instantly so it is
     // not a practical hang risk.
-    plugin = await importExternalPlugin(bundle);
+    plugin = await importExternalPlugin(bundle, undefined, resolveHostPluginApiVersion(app));
   } finally {
     clearTimeout(timeout);
   }
@@ -1299,7 +1415,7 @@ async function reloadExternalUrlPluginUncoalesced(
     externallyLoadedPluginSources.set(plugin.id, manifestUrl);
     pinPluginBundle(manifestUrl, bundleHash, bundle.manifest.version);
     heldBackBundles.delete(manifestUrl);
-    if (bundle.styleSource) {
+    if (bundle.styleSource && resolvePluginRuntimeMode(bundle.manifest) === "host") {
       injectExternalPluginStyle(plugin.id, bundle.styleSource);
     }
     return plugin;
@@ -1343,9 +1459,9 @@ async function reloadExternalUrlPluginUncoalesced(
   // Explicit user reload: accept this version as the new trusted baseline so the
   // next auto-scan doesn't flag it as changed.
   pinPluginBundle(manifestUrl, bundleHash, bundle.manifest.version);
-  if (bundle.styleSource) {
+  if (bundle.styleSource && resolvePluginRuntimeMode(bundle.manifest) === "host") {
     injectExternalPluginStyle(plugin.id, bundle.styleSource);
   }
-  if (wasActive) manager.activate(plugin.id, app);
+  if (wasActive) void manager.activate(plugin.id, app);
   return plugin;
 }

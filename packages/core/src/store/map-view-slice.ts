@@ -20,15 +20,26 @@ import {
 import {
   DEFAULT_BASEMAP,
   DEFAULT_MAP_GRID_LAYOUT,
+  DEFAULT_OVERVIEW_MAP_CONFIG,
   DEFAULT_PRIMARY_RENDERER,
   DEFAULT_PROJECT_PREFERENCES,
   MAX_MAP_GRID_DIM,
+  MAX_SMALL_MULTIPLES,
+  type LayerQuickFilter,
   type MapGridLayout,
   type MapRendererKind,
   type MapViewState,
+  type OverviewMapConfig,
   type ProjectPreferences,
+  type SecondaryLayerStyleOverride,
   type SecondaryMapView,
 } from "../types";
+import { compileQuickFilter } from "../quick-filters";
+import {
+  normalizeSecondaryLayerStyleOverride,
+  normalizeSecondaryOverrideColor,
+  normalizeSecondaryOverrideOpacity,
+} from "../secondary-pane";
 import type { AppState, SliceCreator } from "./types";
 import { replaceHistoryBasemap, withoutHistory } from "./undo-history";
 
@@ -170,6 +181,55 @@ function fitGrid(total: number, preferredCols: number): { rows: number; cols: nu
   return best ? { rows: best.rows, cols: best.cols } : { rows: 1, cols: 1 };
 }
 
+/** The layout with a new size, noting the cells that `total` maps leave empty. */
+function resizeGrid(
+  layout: MapGridLayout,
+  rows: number,
+  cols: number,
+  total = rows * cols,
+): MapGridLayout {
+  const { emptyCells: _previous, ...rest } = layout;
+  const emptyCells = rows * cols - total;
+  return { ...rest, rows, cols, ...(emptyCells > 0 ? { emptyCells } : {}) };
+}
+
+/**
+ * A camera adjusted to small multiples in a grid of another size, so the maps
+ * keep showing the same area. Only the longer side of the grid counts: every way
+ * back to a single map then ends at the zoom it started from. (Not from a view
+ * of the whole world: the zoom stops at 0 on the way out, so it ends closer in.)
+ */
+function viewForGrid(
+  view: MapViewState,
+  from: MapGridLayout,
+  rows: number,
+  cols: number,
+): MapViewState {
+  const shrink = Math.max(rows, cols) / Math.max(from.rows, from.cols);
+  if (shrink === 1) return view;
+  return { ...view, zoom: Math.max(0, view.zoom - Math.log2(shrink)) };
+}
+
+/** The cameras once a grid that may hold small multiples has another size. */
+function viewsForGrid(
+  { mapView, mapLayout, secondaryMapViews }: AppState,
+  panes: SecondaryMapView[],
+  rows: number,
+  cols: number,
+): Pick<AppState, "mapView" | "secondaryMapViews"> {
+  // An ordinary split view keeps its zoom, as each of its maps is a map of its own.
+  if (!secondaryMapViews.some((pane) => pane.layerFilters)) {
+    return { mapView, secondaryMapViews: panes };
+  }
+  return {
+    mapView: viewForGrid(mapView, mapLayout, rows, cols),
+    secondaryMapViews: panes.map((pane) => ({
+      ...pane,
+      view: viewForGrid(pane.view, mapLayout, rows, cols),
+    })),
+  };
+}
+
 export interface MapViewSlice {
   mapView: MapViewState;
   basemapStyleUrl: string;
@@ -186,12 +246,14 @@ export interface MapViewSlice {
    */
   mapLayout: MapGridLayout;
   /**
-   * Secondary map panes (everything past the primary pane). The store keeps
-   * exactly `rows * cols - 1` entries in sync with `mapLayout`.
+   * Secondary map panes (everything past the primary pane). The store keeps one
+   * entry per remaining cell of `mapLayout`, less its `emptyCells`.
    */
   secondaryMapViews: SecondaryMapView[];
   /** User-entered label for the primary pane (shown only in multi-map mode). */
   primaryMapLabel: string;
+  /** Optional on-map overview / minimap state (issue #4139). */
+  overviewMap: OverviewMapConfig;
   /**
    * Which engine draws the primary map area (issue #2217): the 2D MapLibre map
    * or the 3D Cesium globe. Both render the same store state, so switching
@@ -208,8 +270,27 @@ export interface MapViewSlice {
    * clone the primary map's current camera and basemap.
    */
   setMapGrid: (rows: number, cols: number) => void;
+  /**
+   * Show a layer as small multiples: the primary map keeps every feature, and
+   * each filter gets a synchronized map of its own beside it. Replaces the
+   * current split view, but a map that already shows one of the filters stays as
+   * it is. The camera zooms out as the maps shrink, so the area in view stays the
+   * same, and in again when the grid gets smaller or gives way to a single map.
+   * Filters past {@link MAX_SMALL_MULTIPLES} are dropped.
+   *
+   * @param layerId - The layer to filter (no-op if unknown).
+   * @param filters - One filter per map (no-op if empty).
+   * @param portrait - The maps share a space that is taller than it is wide.
+   */
+  setSmallMultiples: (
+    layerId: string,
+    filters: readonly LayerQuickFilter[],
+    portrait?: boolean,
+  ) => void;
   /** Toggle synchronized camera across all panes. */
   setSyncView: (syncView: boolean) => void;
+  /** Toggle locked layer visibility and styling across all split-view panes. */
+  setSyncLayers: (syncLayers: boolean) => void;
   /** Patch one secondary pane's camera by id (no-op if the id is unknown). */
   setSecondaryMapView: (id: string, view: Partial<MapViewState>, markDirty?: boolean) => void;
   /**
@@ -218,6 +299,31 @@ export interface MapViewSlice {
    * independent of the primary map's visibility.
    */
   setSecondaryLayerVisibility: (id: string, layerId: string, visible: boolean) => void;
+  /**
+   * Override a layer's opacity or color in one secondary pane, or pass `null`
+   * to clear the style override for that layer.
+   */
+  setSecondaryLayerStyle: (
+    id: string,
+    layerId: string,
+    patch: Partial<SecondaryLayerStyleOverride> | null,
+  ) => void;
+  /** Clear both visibility and style overrides for a single layer in one secondary pane. */
+  clearSecondaryLayerOverride: (id: string, layerId: string) => void;
+  /** Drop a layer's filters in one secondary pane, so the pane shows all of it again. */
+  clearSecondaryLayerFilters: (id: string, layerId: string) => void;
+  /** Reset one secondary pane's layer visibility and style overrides to mirror the primary map. */
+  mirrorPrimaryLayersToPane: (id: string) => void;
+  /** Reset all secondary panes' layer visibility and style overrides to mirror the primary map. */
+  mirrorPrimaryLayersToAllPanes: () => void;
+  /** Patch the on-map overview / minimap configuration. */
+  setOverviewMap: (
+    patch: Partial<OverviewMapConfig>,
+    markDirty?: boolean,
+    options?: { trustedBasemapChoice?: boolean },
+  ) => void;
+  /** Record a user's session consent decision for an overview regional basemap URL. */
+  answerRegionalBasemapPrompt: (styleUrl: string, allow: boolean) => void;
   /** Set the primary pane's custom label. */
   setPrimaryMapLabel: (label: string) => void;
   /**
@@ -305,6 +411,7 @@ export const createMapViewSlice: SliceCreator<MapViewSlice> = (set, get) => ({
   mapLayout: { ...DEFAULT_MAP_GRID_LAYOUT },
   secondaryMapViews: [],
   primaryMapLabel: "",
+  overviewMap: { ...DEFAULT_OVERVIEW_MAP_CONFIG, layerIds: [] },
   primaryRenderer: DEFAULT_PRIMARY_RENDERER,
   regionalBasemapPolicy: "allow",
   regionalBasemapHold: null,
@@ -339,12 +446,49 @@ export const createMapViewSlice: SliceCreator<MapViewSlice> = (set, get) => ({
         secondaryMapViews = [...secondaryMapViews, ...additions];
       }
       return {
-        mapLayout: {
-          ...s.mapLayout,
-          rows: clampedRows,
-          cols: clampedCols,
-        },
-        secondaryMapViews,
+        ...viewsForGrid(s, secondaryMapViews, clampedRows, clampedCols),
+        mapLayout: resizeGrid(s.mapLayout, clampedRows, clampedCols),
+        isDirty: true,
+      };
+    }),
+  setSmallMultiples: (layerId, filters, portrait = false) =>
+    set((s) => {
+      const shown = filters.slice(0, MAX_SMALL_MULTIPLES - 1);
+      if (shown.length === 0 || !s.layers.some((layer) => layer.id === layerId)) return s;
+      const total = shown.length + 1;
+      // Up to three maps go side by side (or stacked); more form a block.
+      const longSide = total <= 3 ? total : Math.ceil(Math.sqrt(total));
+      const shortSide = Math.ceil(total / longSide);
+      const [rows, cols] = portrait ? [longSide, shortSide] : [shortSide, longSide];
+      const mapView = viewForGrid(s.mapView, s.mapLayout, rows, cols);
+
+      const filterKey = (filter: LayerQuickFilter) => JSON.stringify(compileQuickFilter(filter));
+      const reusable = new Map<string, SecondaryMapView>();
+      for (const pane of s.secondaryMapViews) {
+        const paneFilters = pane.layerFilters?.[layerId];
+        if (paneFilters?.length === 1) reusable.set(filterKey(paneFilters[0]), pane);
+      }
+      return {
+        mapView,
+        // A label typed for an earlier comparison ("Before") does not fit the map
+        // that shows everything.
+        primaryMapLabel: s.secondaryMapViews.some((pane) => pane.layerFilters)
+          ? s.primaryMapLabel
+          : "",
+        mapLayout: { ...resizeGrid(s.mapLayout, rows, cols, total), syncView: true },
+        secondaryMapViews: shown.map((filter) => {
+          const key = filterKey(filter);
+          const pane = reusable.get(key);
+          reusable.delete(key);
+          // A kept map's own camera shows once the maps stop moving together.
+          if (pane) return { ...pane, view: viewForGrid(pane.view, s.mapLayout, rows, cols) };
+          return {
+            id: uuidv4(),
+            view: { ...mapView },
+            layerVisibility: {},
+            layerFilters: { [layerId]: [filter] },
+          };
+        }),
         isDirty: true,
       };
     }),
@@ -353,6 +497,16 @@ export const createMapViewSlice: SliceCreator<MapViewSlice> = (set, get) => ({
       mapLayout: { ...s.mapLayout, syncView },
       isDirty: true,
     })),
+  setSyncLayers: (syncLayers) =>
+    set((s) => {
+      const normalized = Boolean(syncLayers);
+      if (Boolean(s.mapLayout.syncLayers) === normalized) return s;
+      const { syncLayers: _previous, ...rest } = s.mapLayout;
+      return {
+        mapLayout: normalized ? { ...rest, syncLayers: true } : rest,
+        isDirty: true,
+      };
+    }),
   setSecondaryMapView: (id, view, markDirty = false) =>
     set((s) => {
       let changed = false;
@@ -378,6 +532,12 @@ export const createMapViewSlice: SliceCreator<MapViewSlice> = (set, get) => ({
       let changed = false;
       const secondaryMapViews = s.secondaryMapViews.map((pane) => {
         if (pane.id !== id) return pane;
+        if (
+          Object.hasOwn(pane.layerVisibility, layerId) &&
+          pane.layerVisibility[layerId] === visible
+        ) {
+          return pane;
+        }
         changed = true;
         return {
           ...pane,
@@ -386,6 +546,194 @@ export const createMapViewSlice: SliceCreator<MapViewSlice> = (set, get) => ({
       });
       if (!changed) return s;
       return { secondaryMapViews, isDirty: true };
+    }),
+  setSecondaryLayerStyle: (id, layerId, patch) =>
+    set((s) => {
+      let changed = false;
+      const secondaryMapViews = s.secondaryMapViews.map((pane) => {
+        if (pane.id !== id) return pane;
+        const prevMap = pane.layerStyles ?? {};
+        const prevEntry = Object.hasOwn(prevMap, layerId) ? prevMap[layerId] : undefined;
+        if (patch === null) {
+          if (!prevEntry) return pane;
+          const nextMap = { ...prevMap };
+          delete nextMap[layerId];
+          changed = true;
+          const nextStyles = Object.keys(nextMap).length > 0 ? nextMap : undefined;
+          const { layerStyles: _drop, ...rest } = pane;
+          return nextStyles ? { ...rest, layerStyles: nextStyles } : rest;
+        }
+        const merged: SecondaryLayerStyleOverride = { ...prevEntry };
+        if ("opacity" in patch) {
+          const opacity = normalizeSecondaryOverrideOpacity(patch.opacity);
+          if (opacity === undefined) delete merged.opacity;
+          else merged.opacity = opacity;
+        }
+        if ("fillColor" in patch) {
+          const fillColor = normalizeSecondaryOverrideColor(patch.fillColor);
+          if (fillColor === undefined) delete merged.fillColor;
+          else merged.fillColor = fillColor;
+        }
+        if ("strokeColor" in patch) {
+          const strokeColor = normalizeSecondaryOverrideColor(patch.strokeColor);
+          if (strokeColor === undefined) delete merged.strokeColor;
+          else merged.strokeColor = strokeColor;
+        }
+        const normalized = normalizeSecondaryLayerStyleOverride(merged);
+        if (!normalized) {
+          if (!prevEntry) return pane;
+          const nextMap = { ...prevMap };
+          delete nextMap[layerId];
+          changed = true;
+          const nextStyles = Object.keys(nextMap).length > 0 ? nextMap : undefined;
+          const { layerStyles: _drop, ...rest } = pane;
+          return nextStyles ? { ...rest, layerStyles: nextStyles } : rest;
+        }
+        if (
+          prevEntry &&
+          prevEntry.opacity === normalized.opacity &&
+          prevEntry.fillColor === normalized.fillColor &&
+          prevEntry.strokeColor === normalized.strokeColor
+        ) {
+          return pane;
+        }
+        changed = true;
+        return {
+          ...pane,
+          layerStyles: { ...prevMap, [layerId]: normalized },
+        };
+      });
+      if (!changed) return s;
+      return { secondaryMapViews, isDirty: true };
+    }),
+  clearSecondaryLayerOverride: (id, layerId) =>
+    set((s) => {
+      let changed = false;
+      const secondaryMapViews = s.secondaryMapViews.map((pane) => {
+        if (pane.id !== id) return pane;
+        const hasVis = Object.hasOwn(pane.layerVisibility, layerId);
+        const hasStyle = Boolean(pane.layerStyles && Object.hasOwn(pane.layerStyles, layerId));
+        if (!hasVis && !hasStyle) return pane;
+        changed = true;
+        const nextVis = { ...pane.layerVisibility };
+        delete nextVis[layerId];
+        const nextStyleMap = pane.layerStyles ? { ...pane.layerStyles } : undefined;
+        if (nextStyleMap) delete nextStyleMap[layerId];
+        const keptStyles =
+          nextStyleMap && Object.keys(nextStyleMap).length > 0 ? nextStyleMap : undefined;
+        const { layerStyles: _drop, ...rest } = pane;
+        return keptStyles
+          ? { ...rest, layerVisibility: nextVis, layerStyles: keptStyles }
+          : { ...rest, layerVisibility: nextVis };
+      });
+      if (!changed) return s;
+      return { secondaryMapViews, isDirty: true };
+    }),
+  clearSecondaryLayerFilters: (id, layerId) =>
+    set((s) => {
+      const pane = s.secondaryMapViews.find((candidate) => candidate.id === id);
+      if (!pane?.layerFilters || !Object.hasOwn(pane.layerFilters, layerId)) return s;
+      const { layerFilters, ...rest } = pane;
+      const { [layerId]: _dropped, ...kept } = layerFilters;
+      const next = Object.keys(kept).length > 0 ? { ...rest, layerFilters: kept } : rest;
+      return {
+        secondaryMapViews: s.secondaryMapViews.map((other) => (other === pane ? next : other)),
+        isDirty: true,
+      };
+    }),
+  mirrorPrimaryLayersToPane: (id) =>
+    set((s) => {
+      let changed = false;
+      const secondaryMapViews = s.secondaryMapViews.map((pane) => {
+        if (pane.id !== id) return pane;
+        const hasVis = Object.keys(pane.layerVisibility).length > 0;
+        const hasStyles = Boolean(pane.layerStyles && Object.keys(pane.layerStyles).length > 0);
+        if (!hasVis && !hasStyles) return pane;
+        changed = true;
+        const { layerStyles: _drop, ...rest } = pane;
+        return { ...rest, layerVisibility: {} };
+      });
+      if (!changed) return s;
+      return { secondaryMapViews, isDirty: true };
+    }),
+  mirrorPrimaryLayersToAllPanes: () =>
+    set((s) => {
+      let changed = false;
+      const secondaryMapViews = s.secondaryMapViews.map((pane) => {
+        const hasVis = Object.keys(pane.layerVisibility).length > 0;
+        const hasStyles = Boolean(pane.layerStyles && Object.keys(pane.layerStyles).length > 0);
+        if (!hasVis && !hasStyles) return pane;
+        changed = true;
+        const { layerStyles: _drop, ...rest } = pane;
+        return { ...rest, layerVisibility: {} };
+      });
+      if (!changed) return s;
+      return { secondaryMapViews, isDirty: true };
+    }),
+  setOverviewMap: (patch, markDirty = true, options) =>
+    set((s) => {
+      let basemapStyleUrl =
+        "basemapStyleUrl" in patch ? patch.basemapStyleUrl : s.overviewMap.basemapStyleUrl;
+      let regionalBasemapAnswers = s.regionalBasemapAnswers;
+      if ("basemapStyleUrl" in patch && basemapStyleUrl) {
+        const trusted = options?.trustedBasemapChoice === true;
+        // Always enforce the block policy; only record session consent when
+        // the user explicitly picked the basemap in the UI (`trusted = true`)
+        // so project `interaction.controls.minimap` or plugins cannot bypass
+        // the `"prompt"` consent bar.
+        const gated = gateRegionalBasemap(
+          basemapStyleUrl,
+          s.regionalBasemapPolicy,
+          DEFAULT_BASEMAP,
+          trusted,
+        );
+        if (gated.held === "blocked") {
+          console.warn(
+            `Regional basemaps are disabled by this deployment; ignoring overview basemap "${basemapStyleUrl}".`,
+          );
+          basemapStyleUrl = undefined;
+        } else if (trusted && getRegionalBasemapByStyleUrl(basemapStyleUrl) !== undefined) {
+          regionalBasemapAnswers = { ...s.regionalBasemapAnswers, [basemapStyleUrl]: true };
+        }
+      }
+      const next: OverviewMapConfig = {
+        ...s.overviewMap,
+        ...patch,
+        basemapStyleUrl,
+        layerIds: patch.layerIds !== undefined ? [...patch.layerIds] : s.overviewMap.layerIds,
+      };
+      if (
+        regionalBasemapAnswers === s.regionalBasemapAnswers &&
+        next.visible === s.overviewMap.visible &&
+        next.collapsed === s.overviewMap.collapsed &&
+        next.position === s.overviewMap.position &&
+        next.width === s.overviewMap.width &&
+        next.height === s.overviewMap.height &&
+        next.zoomOffset === s.overviewMap.zoomOffset &&
+        next.datasetMode === s.overviewMap.datasetMode &&
+        next.basemapStyleUrl === s.overviewMap.basemapStyleUrl &&
+        next.layerIds.length === s.overviewMap.layerIds.length &&
+        next.layerIds.every((id, index) => id === s.overviewMap.layerIds[index])
+      ) {
+        return s;
+      }
+      return { overviewMap: next, regionalBasemapAnswers, isDirty: markDirty || s.isDirty };
+    }),
+  answerRegionalBasemapPrompt: (styleUrl, allow) =>
+    set((s) => {
+      if (s.regionalBasemapPolicy === "block") return s;
+      const regionalBasemapAnswers = { ...s.regionalBasemapAnswers, [styleUrl]: allow };
+      if (allow) return { regionalBasemapAnswers };
+      const clearedOverride = s.overviewMap.basemapStyleUrl === styleUrl;
+      return {
+        regionalBasemapAnswers,
+        ...(clearedOverride
+          ? {
+              overviewMap: { ...s.overviewMap, basemapStyleUrl: undefined },
+              isDirty: true,
+            }
+          : {}),
+      };
     }),
   setPrimaryMapLabel: (label) => set({ primaryMapLabel: label, isDirty: true }),
   setPrimaryRenderer: (renderer) =>
@@ -426,8 +774,8 @@ export const createMapViewSlice: SliceCreator<MapViewSlice> = (set, get) => ({
       const total = secondaryMapViews.length + 1;
       const { rows, cols } = fitGrid(total, s.mapLayout.cols);
       return {
-        secondaryMapViews,
-        mapLayout: { ...s.mapLayout, rows, cols },
+        ...viewsForGrid(s, secondaryMapViews, rows, cols),
+        mapLayout: resizeGrid(s.mapLayout, rows, cols, total),
         isDirty: true,
       };
     }),

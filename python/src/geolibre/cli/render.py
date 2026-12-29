@@ -8,6 +8,7 @@ import struct
 import xml.sax.saxutils as saxutils
 import zlib
 from dataclasses import asdict, dataclass, field
+from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -53,12 +54,13 @@ def _collect_feature_coords(geom: dict[str, Any], pts: list[tuple[float, float]]
     def walk(c: Any) -> None:
         if not isinstance(c, list) or not c:
             return
-        if isinstance(c[0], (int, float)):
-            if len(c) >= 2 and math.isfinite(c[0]) and math.isfinite(c[1]):
-                pts.append((float(c[0]), float(c[1])))
+        xy = _finite_xy(c)
+        if xy is not None:
+            pts.append(xy)
             return
         for item in c:
-            walk(item)
+            if isinstance(item, list):
+                walk(item)
 
     if geom.get("type") == "GeometryCollection":
         for child in geom.get("geometries") or ():
@@ -183,6 +185,45 @@ def _project(
     return (px, py)
 
 
+def _finite_xy(coord: Any) -> tuple[float, float] | None:
+    if not isinstance(coord, list) or len(coord) < 2:
+        return None
+    if isinstance(coord[0], bool) or isinstance(coord[1], bool):
+        return None
+    try:
+        lon, lat = float(coord[0]), float(coord[1])
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (math.isfinite(lon) and math.isfinite(lat)):
+        return None
+    return (lon, lat)
+
+
+def _numeric_style(style: dict[str, Any], key: str, default: float) -> float:
+    raw = style.get(key, default)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return default
+    try:
+        val = float(raw)
+    except OverflowError:
+        return default
+    return val if math.isfinite(val) else default
+
+
+def _stroke_width(style: dict[str, Any], default: float, *, maximum: float | None = None) -> float:
+    if style.get("strokeWidthUnit") == "meters":
+        return default
+    value = _numeric_style(style, "strokeWidth", default)
+    if value < 0.0:
+        return default
+    return min(value, maximum) if maximum is not None else value
+
+
+def _color_style(style: dict[str, Any], key: str, default: str) -> str:
+    raw = style.get(key)
+    return raw if isinstance(raw, str) and raw.strip() else default
+
+
 def _iter_primitives(
     geom: dict[str, Any],
 ) -> tuple[
@@ -196,29 +237,28 @@ def _iter_primitives(
     gtype = geom.get("type")
     coords = geom.get("coordinates")
 
-    if gtype == "Point" and isinstance(coords, list) and len(coords) >= 2:
-        points.append((float(coords[0]), float(coords[1])))
+    if gtype == "Point":
+        pt = _finite_xy(coords)
+        if pt is not None:
+            points.append(pt)
     elif gtype == "MultiPoint" and isinstance(coords, list):
-        for pt in coords:
-            if isinstance(pt, list) and len(pt) >= 2:
-                points.append((float(pt[0]), float(pt[1])))
+        for raw_pt in coords:
+            pt = _finite_xy(raw_pt)
+            if pt is not None:
+                points.append(pt)
     elif gtype == "LineString" and isinstance(coords, list):
-        lines.append(
-            [(float(c[0]), float(c[1])) for c in coords if isinstance(c, list) and len(c) >= 2]
-        )
+        pts = [pt for c in coords if (pt := _finite_xy(c)) is not None]
+        if len(pts) >= 2:
+            lines.append(pts)
     elif gtype == "MultiLineString" and isinstance(coords, list):
         for line in coords:
             if isinstance(line, list):
-                lines.append(
-                    [
-                        (float(c[0]), float(c[1]))
-                        for c in line
-                        if isinstance(c, list) and len(c) >= 2
-                    ]
-                )
+                pts = [pt for c in line if (pt := _finite_xy(c)) is not None]
+                if len(pts) >= 2:
+                    lines.append(pts)
     elif gtype == "Polygon" and isinstance(coords, list) and coords:
         rings = [
-            [(float(c[0]), float(c[1])) for c in ring if isinstance(c, list) and len(c) >= 2]
+            [pt for c in ring if (pt := _finite_xy(c)) is not None]
             for ring in coords
             if isinstance(ring, list)
         ]
@@ -229,11 +269,7 @@ def _iter_primitives(
         for poly in coords:
             if isinstance(poly, list) and poly:
                 rings = [
-                    [
-                        (float(c[0]), float(c[1]))
-                        for c in ring
-                        if isinstance(c, list) and len(c) >= 2
-                    ]
+                    [pt for c in ring if (pt := _finite_xy(c)) is not None]
                     for ring in poly
                     if isinstance(ring, list)
                 ]
@@ -293,6 +329,10 @@ def _escape_attr(value: str) -> str:
     return saxutils.escape(value, {'"': "&quot;", "'": "&#39;"})
 
 
+# Beyond this many pixels, segment clipping switches to exact arithmetic.
+_EXACT_CLIP_THRESHOLD = 1e12
+
+
 def _clip_line_to_rect(
     x0: float,
     y0: float,
@@ -329,6 +369,49 @@ def _clip_line_to_rect(
     )
 
 
+def _clip_segment_to_box(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    box: tuple[float, float, float, float],
+) -> tuple[float, float, float, float] | None:
+    """Clip a segment to ``box`` (min x, min y, max x, max y) using Liang-Barsky.
+
+    Far-off ends are clipped with exact fractions, since in floats the segment's
+    length can overflow and its clipped ends lose their precision.
+    """
+    coords: tuple[Any, ...] = (x0, y0, x1, y1, *box)
+    if max(abs(value) for value in coords) > _EXACT_CLIP_THRESHOLD:
+        coords = tuple(Fraction(value) for value in coords)
+    x0, y0, x1, y1, min_x, min_y, max_x, max_y = coords
+    dx = x1 - x0
+    dy = y1 - y0
+    t0, t1 = 0, 1
+    for p, q in ((-dx, x0 - min_x), (dx, max_x - x0), (-dy, y0 - min_y), (dy, max_y - y0)):
+        if p == 0:
+            if q < 0:
+                return None
+        else:
+            r = q / p
+            if p < 0:
+                if r > t1:
+                    return None
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return None
+                if r < t1:
+                    t1 = r
+    ends = (x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy)
+    lows = (min_x, min_y, min_x, min_y)
+    highs = (max_x, max_y, max_x, max_y)
+    return tuple(  # type: ignore[return-value]
+        float(min(max(value, low), high)) for value, low, high in zip(ends, lows, highs)
+    )
+
+
 def _draw_line(
     buf: bytearray,
     width: int,
@@ -362,6 +445,127 @@ def _draw_line(
         if e2 <= dx:
             err += dx
             y0 += sy
+
+
+def _capsule_row_spans(
+    width: int,
+    height: int,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    radius: float,
+) -> list[tuple[int, int, int]]:
+    """Return inclusive pixel spans for a round-capped segment.
+
+    Integer coordinates identify pixel centres, so pixel ``(x, y)`` is sampled at
+    ``(x + 0.5, y + 0.5)``. The tiny positive centreline offset is a tie-breaker:
+    inclusive boundary comparisons keep the bottom/right pixel and exclude the
+    top/left pixel. Thus an integer stroke width covers exactly that many rows or
+    columns without affecting non-boundary samples.
+    """
+    boundary_tie_break = 1e-6
+    cx0, cy0 = x0 + 0.5 + boundary_tie_break, y0 + 0.5 + boundary_tie_break
+    cx1, cy1 = x1 + 0.5 + boundary_tie_break, y1 + 0.5 + boundary_tie_break
+    # Clip to the canvas widened by more than the radius. A cap at a clipped end
+    # then lies off the canvas, and far-off vertices can't overflow the math below.
+    pad = radius + 1.0
+    box = (0.5 - pad, 0.5 - pad, width - 0.5 + pad, height - 0.5 + pad)
+    clipped = _clip_segment_to_box(cx0, cy0, cx1, cy1, box)
+    if clipped is None:
+        return []
+    cx0, cy0, cx1, cy1 = clipped
+
+    min_y = max(0, math.ceil(min(cy0, cy1) - radius - 0.5))
+    max_y = min(height - 1, math.floor(max(cy0, cy1) + radius - 0.5))
+    if min_y > max_y:
+        return []
+
+    dx, dy = cx1 - cx0, cy1 - cy0
+    length_squared = dx * dx + dy * dy
+    length = math.sqrt(length_squared)
+    radius_squared = radius * radius
+    spans: list[tuple[int, int, int]] = []
+    for y in range(min_y, max_y + 1):
+        py = y + 0.5
+        intervals: list[tuple[float, float]] = []
+
+        # The two discs are the end caps.
+        for cx, cy in ((cx0, cy0), (cx1, cy1)):
+            disc_dx_squared = radius_squared - (py - cy) ** 2
+            if disc_dx_squared >= 0.0:
+                disc_dx = math.sqrt(max(0.0, disc_dx_squared))
+                intervals.append((cx - disc_dx, cx + disc_dx))
+
+        # Intersect this row with the swept rectangle. The capsule is convex, so
+        # the union of the rectangle and cap intervals is one contiguous span.
+        if length_squared > 0.0:
+            row_dy = py - cy0
+            left, right = -math.inf, math.inf
+            if dx == 0.0:
+                projection = dy * row_dy
+                if projection < 0.0 or projection > length_squared:
+                    left, right = 1.0, 0.0
+            else:
+                projection_bounds = sorted(
+                    (cx0 - dy * row_dy / dx, cx0 + (length_squared - dy * row_dy) / dx)
+                )
+                left, right = max(left, projection_bounds[0]), min(right, projection_bounds[1])
+
+            if dy == 0.0:
+                if abs(dx * row_dy) > radius * length:
+                    left, right = 1.0, 0.0
+            else:
+                strip_bounds = sorted(
+                    (
+                        cx0 + (dx * row_dy - radius * length) / dy,
+                        cx0 + (dx * row_dy + radius * length) / dy,
+                    )
+                )
+                left, right = max(left, strip_bounds[0]), min(right, strip_bounds[1])
+            if left <= right:
+                intervals.append((left, right))
+
+        if not intervals:
+            continue
+        left = min(interval[0] for interval in intervals)
+        right = max(interval[1] for interval in intervals)
+        start_x = max(0, math.ceil(left - 0.5))
+        end_x = min(width - 1, math.floor(right - 0.5))
+        if start_x <= end_x:
+            spans.append((y, start_x, end_x))
+    return spans
+
+
+def _draw_wide_paths(
+    buf: bytearray,
+    width: int,
+    height: int,
+    paths: list[list[tuple[int, int]]],
+    rgb: tuple[int, int, int],
+    alpha: float,
+    stroke_width: float,
+) -> None:
+    """Rasterize paths as merged capsule spans and blend each covered pixel once."""
+    radius = stroke_width / 2.0
+    row_spans: dict[int, list[tuple[int, int]]] = {}
+    for points in paths:
+        for (x0, y0), (x1, y1) in zip(points, points[1:]):
+            for y, start_x, end_x in _capsule_row_spans(width, height, x0, y0, x1, y1, radius):
+                row_spans.setdefault(y, []).append((start_x, end_x))
+
+    for y, spans in row_spans.items():
+        spans.sort()
+        start_x, end_x = spans[0]
+        for next_start, next_end in spans[1:]:
+            if next_start <= end_x + 1:
+                end_x = max(end_x, next_end)
+                continue
+            for x in range(start_x, end_x + 1):
+                _blend_pixel(buf, width, height, x, y, rgb, alpha)
+            start_x, end_x = next_start, next_end
+        for x in range(start_x, end_x + 1):
+            _blend_pixel(buf, width, height, x, y, rgb, alpha)
 
 
 def _fill_polygon(
@@ -446,7 +650,9 @@ def _render_png_bytes(
         opacity = float(layer.get("opacity", 1.0))
         fill_rgb = _hex_to_rgb(style.get("fillColor"), (37, 99, 235))
         stroke_rgb = _hex_to_rgb(style.get("strokeColor"), (15, 23, 42))
-        radius = max(2, min(16, int(round(float(style.get("circleRadius", 5))))))
+        # Bound raster work for pathological project styles while preserving useful widths.
+        stroke_width = _stroke_width(style, 1.0, maximum=64.0)
+        radius = max(2, min(16, int(round(_numeric_style(style, "circleRadius", 5.0)))))
 
         for feat in fc.get("features") or ():
             if not isinstance(feat, dict) or not isinstance(feat.get("geometry"), dict):
@@ -459,33 +665,61 @@ def _render_png_bytes(
                     for ring in poly_rings
                 ]
                 _fill_polygon(buf, width, height, proj_rings, fill_rgb, opacity * 0.65)
-                for proj in proj_rings:
-                    for i in range(len(proj) - 1):
+                pixel_paths = [
+                    [(int(round(px)), int(round(py))) for px, py in proj] for proj in proj_rings
+                ]
+                if stroke_width > 1.0:
+                    _draw_wide_paths(
+                        buf,
+                        width,
+                        height,
+                        pixel_paths,
+                        stroke_rgb,
+                        opacity,
+                        stroke_width,
+                    )
+                elif stroke_width > 0.0:
+                    for pixel_path in pixel_paths:
+                        for (x0, y0), (x1, y1) in zip(pixel_path, pixel_path[1:]):
+                            _draw_line(
+                                buf,
+                                width,
+                                height,
+                                x0,
+                                y0,
+                                x1,
+                                y1,
+                                stroke_rgb,
+                                opacity,
+                            )
+            pixel_paths = []
+            for line in lines:
+                proj = [_project(lon, lat, bbox, width, height) for lon, lat in line]
+                pixel_paths.append([(int(round(px)), int(round(py))) for px, py in proj])
+            if stroke_width > 1.0:
+                _draw_wide_paths(
+                    buf,
+                    width,
+                    height,
+                    pixel_paths,
+                    stroke_rgb,
+                    opacity,
+                    stroke_width,
+                )
+            elif stroke_width > 0.0:
+                for pixel_path in pixel_paths:
+                    for (x0, y0), (x1, y1) in zip(pixel_path, pixel_path[1:]):
                         _draw_line(
                             buf,
                             width,
                             height,
-                            int(round(proj[i][0])),
-                            int(round(proj[i][1])),
-                            int(round(proj[i + 1][0])),
-                            int(round(proj[i + 1][1])),
+                            x0,
+                            y0,
+                            x1,
+                            y1,
                             stroke_rgb,
                             opacity,
                         )
-            for line in lines:
-                proj = [_project(lon, lat, bbox, width, height) for lon, lat in line]
-                for i in range(len(proj) - 1):
-                    _draw_line(
-                        buf,
-                        width,
-                        height,
-                        int(round(proj[i][0])),
-                        int(round(proj[i][1])),
-                        int(round(proj[i + 1][0])),
-                        int(round(proj[i + 1][1])),
-                        stroke_rgb,
-                        opacity,
-                    )
             for lon, lat in pts:
                 px, py = _project(lon, lat, bbox, width, height)
                 _draw_circle(
@@ -528,10 +762,10 @@ def _render_svg_text(
             continue
         style = layer.get("style") if isinstance(layer.get("style"), dict) else {}
         opacity = max(0.0, min(1.0, float(layer.get("opacity", 1.0))))
-        fill = str(style.get("fillColor") or "#2563eb")
-        stroke = str(style.get("strokeColor") or "#0f172a")
-        stroke_w = float(style.get("strokeWidth", 1.5))
-        radius = float(style.get("circleRadius", 5))
+        fill = _color_style(style, "fillColor", "#2563eb")
+        stroke = _color_style(style, "strokeColor", "#0f172a")
+        stroke_w = _numeric_style(style, "strokeWidth", 1.5)
+        radius = _numeric_style(style, "circleRadius", 5.0)
 
         for feat in fc.get("features") or ():
             if not isinstance(feat, dict) or not isinstance(feat.get("geometry"), dict):
@@ -602,6 +836,7 @@ def _render_geopdf_bytes(
         if opacity <= 0.0:
             continue
         style = layer.get("style") if isinstance(layer.get("style"), dict) else {}
+        stroke_width = _stroke_width(style, 1.2, maximum=64.0)
         fr, fg, fb = _hex_to_rgb(style.get("fillColor"), (37, 99, 235))
         sr, sg, sb = _hex_to_rgb(style.get("strokeColor"), (15, 23, 42))
         gs_key = (round(opacity * 0.65, 3), round(opacity, 3))
@@ -612,7 +847,13 @@ def _render_geopdf_bytes(
         stream_lines.append("q")
         stream_lines.append(f"/{gs_name} gs")
         stream_lines.append(f"{fr / 255:.3f} {fg / 255:.3f} {fb / 255:.3f} rg")
-        stream_lines.append(f"{sr / 255:.3f} {sg / 255:.3f} {sb / 255:.3f} RG 1.2 w")
+        stroke_color = f"{sr / 255:.3f} {sg / 255:.3f} {sb / 255:.3f} RG"
+        if stroke_width == 1.2:
+            stream_lines.append(f"{stroke_color} 1.2 w")
+        elif stroke_width > 0.0:
+            stream_lines.append(f"{stroke_color} {max(stroke_width, 0.01):.2f} w")
+        else:
+            stream_lines.append(stroke_color)
         for feat in fc.get("features") or ():
             if not isinstance(feat, dict) or not isinstance(feat.get("geometry"), dict):
                 continue
@@ -629,21 +870,25 @@ def _render_geopdf_bytes(
                     cmds.extend(f"{px:.2f} {height - py:.2f} l" for px, py in proj[1:])
                     cmds.append("h")
                 if cmds:
-                    cmds.append("B*")
+                    cmds.append("B*" if stroke_width > 0.0 else "f*")
                     stream_lines.append(" ".join(cmds))
             for line in lines:
-                if len(line) < 2:
+                if len(line) < 2 or stroke_width <= 0.0:
                     continue
                 proj = [_project(lon, lat, bbox, width, height, margin) for lon, lat in line]
                 cmds = [f"{proj[0][0]:.2f} {height - proj[0][1]:.2f} m"]
                 cmds.extend(f"{px:.2f} {height - py:.2f} l" for px, py in proj[1:])
                 cmds.append("S")
                 stream_lines.append(" ".join(cmds))
+            if pts and stroke_width != 1.2:
+                stream_lines.append("1.2 w")
             for lon, lat in pts:
                 px, py = _project(lon, lat, bbox, width, height, margin)
                 pdf_y = height - py
                 r = 4.0
                 stream_lines.append(f"{px - r:.2f} {pdf_y - r:.2f} {2 * r:.2f} {2 * r:.2f} re B")
+            if pts and stroke_width > 0.0 and stroke_width != 1.2:
+                stream_lines.append(f"{max(stroke_width, 0.01):.2f} w")
         stream_lines.append("Q")
 
     content_bytes = ("\n".join(stream_lines) + "\n").encode("ascii")
@@ -735,7 +980,7 @@ def render_project(
     atlas_field: str | None = None,
 ) -> RenderReport:
     """Render a `.geolibre.json` project headlessly to PNG, SVG, GeoPDF, or Atlas."""
-    data = json.loads(project_path.read_text(encoding="utf-8"))
+    data = json.loads(project_path.read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict) or not isinstance(data.get("layers"), list):
         raise ValueError("Project file must contain a JSON object with a layers list.")
 

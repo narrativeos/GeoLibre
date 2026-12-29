@@ -32,11 +32,13 @@ export interface InterfacePolicy {
   hiddenMenuItems?: string[];
 }
 
-/** External plugin loading policy. */
+/** Plugin marketplace, external loading, and built-in plugin policy. */
 export interface PluginsPolicy {
   registryUrl?: string;
   allowed?: string[];
   blocked?: string[];
+  /** Built-in plugin ids disabled by deployment policy. */
+  disabledBuiltins?: string[];
   sideload?: boolean;
   defaultActive?: string[];
   openPanel?: string;
@@ -56,6 +58,11 @@ export interface DeploymentServiceEntry {
 export interface ServicesPolicy {
   builtins?: boolean;
   catalog?: DeploymentServiceEntry[];
+}
+
+/** Read-only deployment Layer Library policy. */
+export interface LayerLibraryPolicy {
+  url?: string;
 }
 
 /** Basemap availability. */
@@ -103,6 +110,7 @@ export interface DeploymentPolicy {
   interface?: InterfacePolicy;
   plugins?: PluginsPolicy;
   services?: ServicesPolicy;
+  layerLibrary?: LayerLibraryPolicy;
   basemaps?: BasemapsPolicy;
   sharing?: SharingPolicy;
   geolens?: GeoLensPolicy;
@@ -140,6 +148,7 @@ const TOP_LEVEL_KEYS = new Set([
   "interface",
   "plugins",
   "services",
+  "layerLibrary",
   "basemaps",
   "sharing",
   "geolens",
@@ -280,6 +289,7 @@ function readPlugins(v: unknown): Result<PluginsPolicy> {
     "registryUrl",
     "allowed",
     "blocked",
+    "disabledBuiltins",
     "sideload",
     "defaultActive",
     "openPanel",
@@ -290,6 +300,7 @@ function readPlugins(v: unknown): Result<PluginsPolicy> {
     registryUrl: (x) => readNonBlank(x, "registryUrl"),
     allowed: (x) => readIdList(x, "allowed"),
     blocked: (x) => readIdList(x, "blocked"),
+    disabledBuiltins: (x) => readIdList(x, "disabledBuiltins"),
     sideload: (x) => readBoolean(x, "sideload"),
     defaultActive: (x) => readIdList(x, "defaultActive"),
     openPanel: (x) => {
@@ -365,6 +376,13 @@ function readServices(v: unknown): Result<ServicesPolicy> {
   return { value: out };
 }
 
+function readLayerLibrary(v: unknown): Result<LayerLibraryPolicy> {
+  const obj = readObject(v, ["url"]);
+  if ("error" in obj) return obj;
+  const r = readFields(obj.value, { url: (x) => readNonBlank(x, "url") });
+  return "error" in r ? r : { value: r.value as LayerLibraryPolicy };
+}
+
 function readBasemaps(v: unknown): Result<BasemapsPolicy> {
   const obj = readObject(v, ["regional"]);
   if ("error" in obj) return obj;
@@ -430,6 +448,7 @@ const SECTION_READERS: Record<string, (v: unknown) => Result<unknown>> = {
   interface: readInterface,
   plugins: readPlugins,
   services: readServices,
+  layerLibrary: readLayerLibrary,
   basemaps: readBasemaps,
   sharing: readSharing,
   geolens: readGeoLens,

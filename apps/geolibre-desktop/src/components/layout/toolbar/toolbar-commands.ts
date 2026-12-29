@@ -3,6 +3,7 @@ import type { MapEngine } from "@geolibre/map";
 import type { GeoLibrePlugin } from "@geolibre/plugins";
 import type { TFunction } from "i18next";
 import {
+  AppWindow,
   Archive,
   ArrowLeft,
   ArrowRight,
@@ -11,6 +12,7 @@ import {
   Compass,
   Crosshair,
   Database,
+  ExternalLink,
   Eye,
   EyeOff,
   FilePen,
@@ -19,6 +21,7 @@ import {
   FolderOpen,
   Globe,
   Grid2x2,
+  Grid3x3,
   Images,
   Info,
   Keyboard,
@@ -30,6 +33,7 @@ import {
   MessageSquare,
   Moon,
   Mountain,
+  Package,
   Palette,
   Printer,
   RefreshCw,
@@ -57,6 +61,12 @@ import { WORKSPACE_MODES, applyWorkspaceMode } from "../../../lib/workspace-mode
 import { IS_MAS_BUILD } from "../../../lib/build-flags";
 import type { Command } from "../../../lib/commands";
 import { resolveProjectStorage } from "../../../lib/project-storage";
+import {
+  canOpenLocalProjectInNewWindow,
+  canOpenNewProjectWindow,
+  openNewProjectWindow,
+  openProjectInNewWindow,
+} from "../../../lib/project-window";
 import { CVD_MODE_LABEL_KEYS, useCvdPreviewStore } from "../../../lib/cvd-preview-store";
 import { CVD_MODES } from "../../../lib/cvd-simulation";
 import { useCogoTool } from "../../../lib/cogo-store";
@@ -141,6 +151,7 @@ export interface ToolbarCommandContext {
   toggleMapControl: (control: ToolbarMapControl) => void;
   onAddComment: () => void;
   onOpenDiagnostics: () => void;
+  onOpenOfflineDataPackage?: () => void;
   onToggleThemeMode: () => void;
   setNewProjectDialogOpen: SetOpen;
   /** Open New Project with its Examples (starter projects) section expanded. */
@@ -155,6 +166,7 @@ export interface ToolbarCommandContext {
   /** Open Settings → Interface, where the UI profiles live. */
   onSimplifyInterface: () => void;
   setSetViewOpen: SetOpen;
+  setSmallMultiplesOpen: SetOpen;
   setShortcutsOpen: SetOpen;
   setAboutOpen: SetOpen;
   setManagePluginsOpen: SetOpen;
@@ -229,6 +241,7 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
     setGpsTrackingOpen,
     onSimplifyInterface,
     setSetViewOpen,
+    setSmallMultiplesOpen,
     setShortcutsOpen,
     setAboutOpen,
     setManagePluginsOpen,
@@ -268,6 +281,21 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       shortcut: { key: "n", mod: true, shift: false },
       run: () => setNewProjectDialogOpen(true),
     },
+    ...(canOpenNewProjectWindow()
+      ? [
+          {
+            id: "project.new-window",
+            title: t("toolbar.command.projectNewWindow"),
+            group: t("toolbar.commandGroup.project"),
+            keywords: "window tab multiple side by side compare workspace",
+            icon: AppWindow,
+            ...(canOpenLocalProjectInNewWindow()
+              ? { shortcut: { key: "n", mod: true, shift: true } }
+              : {}),
+            run: () => void openNewProjectWindow(),
+          },
+        ]
+      : []),
     // The starter projects sit in a collapsed section of the New Project
     // dialog; this opens it already expanded (#2884).
     {
@@ -293,6 +321,18 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
         }
       },
     },
+    ...(canOpenLocalProjectInNewWindow()
+      ? [
+          {
+            id: "project.open-file-new-window",
+            title: t("toolbar.command.projectOpenFileInNewWindow"),
+            group: t("toolbar.commandGroup.project"),
+            keywords: "load window multiple side by side compare",
+            icon: ExternalLink,
+            run: () => void openProjectInNewWindow(),
+          },
+        ]
+      : []),
     {
       id: "project.open-url",
       title: t("toolbar.command.projectOpenUrl"),
@@ -377,6 +417,18 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       icon: Printer,
       run: () => setPrintLayoutOpen(true),
     },
+    ...(context.onOpenOfflineDataPackage
+      ? [
+          {
+            id: "project.offline-data-package",
+            title: t("toolbar.command.projectOfflineDataPackage"),
+            group: t("toolbar.commandGroup.project"),
+            keywords: "offline package data layers download cache",
+            icon: Package,
+            run: () => context.onOpenOfflineDataPackage?.(),
+          },
+        ]
+      : []),
     // Add Data
     {
       id: "add.vector",
@@ -865,6 +917,14 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
         "set view go to coordinates center zoom pitch bearing camera location longitude latitude",
       icon: Crosshair,
       run: () => setSetViewOpen(true),
+    },
+    {
+      id: "view.small-multiples",
+      title: t("toolbar.command.smallMultiples"),
+      group: t("toolbar.commandGroup.view"),
+      keywords: "small multiples split view grid facet panel compare category year month",
+      icon: Grid3x3,
+      run: () => setSmallMultiplesOpen(true),
     },
     {
       id: "view.comments",

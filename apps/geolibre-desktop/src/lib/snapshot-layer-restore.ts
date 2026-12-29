@@ -4,6 +4,7 @@ import {
   hydrateProjectLayer,
   normalizeGroupContiguity,
   normalizeLegendConfig,
+  normalizeOverviewMapConfig,
   normalizePrintLayoutConfig,
   normalizeProjectComments,
   normalizeSecondaryMapViews,
@@ -15,6 +16,7 @@ import {
   type GeoLibreProject,
   type LayerGroup,
   type LegendConfig,
+  type OverviewMapConfig,
   type PrintLayoutConfig,
   type ProjectComment,
   type SecondaryMapView,
@@ -87,12 +89,13 @@ export interface LayerReferenceState {
   storymap: StoryMap | null;
   secondaryMapViews: SecondaryMapView[];
   printLayout: PrintLayoutConfig;
+  overviewMap?: OverviewMapConfig;
 }
 
 /**
  * Bring back the references to a layer that deleting it scrubbed (dashboard
  * widgets, feature comments, legend order and overrides, story-map chapter
- * opacity rows, per-pane visibility, and Print Layout data/atlas blocks), taken
+ * opacity rows, per-pane settings, and Print Layout data/atlas blocks), taken
  * from the snapshot the layer is being restored from. Companion to
  * {@link restoreLayerFromSnapshot} for a layer that no longer exists.
  *
@@ -147,10 +150,20 @@ export function restoreLayerReferencesFromSnapshot(
   );
   let panesChanged = false;
   const secondaryMapViews = current.secondaryMapViews.map((pane) => {
-    const visible = snapshotPanes.get(pane.id)?.layerVisibility[layerId];
-    if (visible === undefined || layerId in pane.layerVisibility) return pane;
-    panesChanged = true;
-    return { ...pane, layerVisibility: { ...pane.layerVisibility, [layerId]: visible } };
+    const snapPane = snapshotPanes.get(pane.id);
+    if (!snapPane) return pane;
+    let restored = pane;
+    for (const key of ["layerVisibility", "layerStyles", "layerFilters"] as const) {
+      const saved = snapPane[key];
+      if (!saved || !Object.hasOwn(saved, layerId)) continue;
+      if (pane[key] && Object.hasOwn(pane[key], layerId)) continue;
+      restored = {
+        ...restored,
+        [key]: Object.fromEntries([...Object.entries(pane[key] ?? {}), [layerId, saved[layerId]]]),
+      };
+    }
+    if (restored !== pane) panesChanged = true;
+    return restored;
   });
   if (panesChanged) patch.secondaryMapViews = secondaryMapViews;
 
@@ -160,6 +173,19 @@ export function restoreLayerReferencesFromSnapshot(
     layerId,
   );
   if (printLayout !== current.printLayout) patch.printLayout = printLayout;
+
+  if (current.overviewMap) {
+    const snapOverview = normalizeOverviewMapConfig(snapshot.overviewMap);
+    if (
+      snapOverview?.layerIds.includes(layerId) &&
+      !current.overviewMap.layerIds.includes(layerId)
+    ) {
+      patch.overviewMap = {
+        ...current.overviewMap,
+        layerIds: [...current.overviewMap.layerIds, layerId],
+      };
+    }
+  }
 
   return patch;
 }

@@ -1,3 +1,4 @@
+import { withoutEmbeddedProjectRaster } from "@geolibre/plugins/raster-layer-sync";
 import { useAppStore } from "@geolibre/core";
 import {
   Button,
@@ -32,8 +33,7 @@ import {
 import { RemoteSignInDialog } from "./RemoteSignInDialog";
 import { SaveTemplateDialog } from "../SaveTemplateDialog";
 import { EmbedVectorDataDialog } from "./EmbedVectorDataDialog";
-import { ArcgisImportReportDialog } from "./ArcgisImportReportDialog";
-import { QgisImportReportDialog } from "./QgisImportReportDialog";
+import { ArcgisImportReportDialog, LazyDialogMount, QgisImportReportDialog } from "./LazyDialogs";
 import { SaveLayerEditsDialog } from "./SaveLayerEditsDialog";
 
 interface ProjectFileDialogsProps {
@@ -202,7 +202,9 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
           </div>
         </DialogContent>
       </Dialog>
-      <ArcgisImportReportDialog report={projectFiles.arcgisImportReport} />
+      <LazyDialogMount open={projectFiles.arcgisImportReport.warnings !== null}>
+        <ArcgisImportReportDialog report={projectFiles.arcgisImportReport} />
+      </LazyDialogMount>
       <Dialog
         open={projectFiles.actionError !== null}
         onOpenChange={(open: boolean) => {
@@ -228,7 +230,45 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
           projectFiles.openProjectFromShareUrl(rawUrl, { authToken: token, asCopy: true })
         }
       />
-      <QgisImportReportDialog projectFiles={projectFiles} />
+      <Dialog
+        open={projectFiles.openProjectPromptOpen}
+        onOpenChange={(open: boolean) => {
+          if (!open) void projectFiles.resolveOpenProjectPrompt("cancel");
+        }}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t("toolbar.openProject.savePromptTitle")}</DialogTitle>
+            <DialogDescription>{t("toolbar.openProject.savePromptDescription")}</DialogDescription>
+          </DialogHeader>
+          <div className="flex justify-end gap-2">
+            <Button
+              variant="outline"
+              onClick={() => void projectFiles.resolveOpenProjectPrompt("cancel")}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="secondary"
+              onClick={() => void projectFiles.resolveOpenProjectPrompt("discard")}
+            >
+              {t("newProject.doNotSave")}
+            </Button>
+            <Button onClick={() => void projectFiles.resolveOpenProjectPrompt("save")}>
+              {t("common.save")}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+      <LazyDialogMount
+        open={
+          projectFiles.qgisImportWarnings !== null ||
+          projectFiles.qgisImportFormNotes !== null ||
+          projectFiles.qgisImportStyleNotes !== null
+        }
+      >
+        <QgisImportReportDialog projectFiles={projectFiles} />
+      </LazyDialogMount>
       <Dialog
         open={projectFiles.layerStyleImportResult !== null}
         onOpenChange={(open: boolean) => {
@@ -367,7 +407,10 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
         getProject={() => {
           const { project } = projectFiles.buildCurrentProject();
           const currentName = useAppStore.getState().projectName;
-          return { project, defaultProjectName: currentName };
+          // Templates live in browser storage as a whole, so leave out the
+          // raster bytes an earlier file save embedded.
+          const layers = project.layers.map(withoutEmbeddedProjectRaster);
+          return { project: { ...project, layers }, defaultProjectName: currentName };
         }}
       />
     </>

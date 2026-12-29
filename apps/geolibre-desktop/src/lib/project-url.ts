@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { isTauri } from "./tauri-io";
 import type { ShareRole } from "./share-geolibre";
 import { normalizeProjectUrl } from "./urls";
-import { WHITEBOX_TOOL_PARAM } from "./whitebox-tool-url";
+import { WHITEBOX_TOOL_PARAM } from "./whitebox-tool-param";
 
 // Query parameters that carry a `.geolibre.json` project URL deep link. A bare
 // `?https://...` query (no key) is also accepted by `projectUrlFromLocation`.

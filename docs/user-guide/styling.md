@@ -62,6 +62,18 @@ The map legend names the method under a graduated layer's field, for example "Qu
 
 Below the renderer controls, a **Diagram** control draws a small chart on each feature instead of (or as well as) a plain symbol: **Pie chart**, **Donut chart**, **Bar chart**, or **Stacked bar chart**, built from the numeric fields you pick. Set it to **None** to turn diagrams off. It is the usual way to show a composition — vote share, land-cover mix, age structure — per polygon or per point.
 
+### Arrows sized by a value
+
+Under **Geometry generator**, set **Derived geometry** to **Arrows by value** to draw one arrow per feature, starting at its center: the larger the value, the longer the arrow, in one color for positive values and another for negative ones. It suits a change since the last count, a swing between two votes, or wind, which the [Dynamical](web-services.md#dynamical) plugin adds this way from weather forecasts.
+
+- **Value field** is the number the arrows show. A feature gets no arrow if its value is missing, not a number, or too close to zero to show (less than 1/64 of the value that gets the longest arrow).
+- **Longest at value** and **Longest (px)** set the scale: the value that gets the longest arrow, and how long that arrow is on screen. Choosing a value field fills in the first from the data. Lengths grow in proportion from zero, so an arrow half as long stands for half the value. A value past the scale gets the longest arrow, and the legend then puts "≥" or "≤" in front of that arrow's value.
+- **Direction** is **Right if positive, left if negative**, **Up if positive, down if negative**, or **From a bearing field**, which turns each arrow by a column of degrees clockwise from north. A negative value then points the other way, and a feature without a bearing gets no arrow. Tick **Bearings say where it comes from, as for wind** when 270 means a wind from the west, which blows to the east.
+
+Arrows keep their size on screen as you zoom, though a tilted map draws distant ones smaller. On MapLibre and Mapbox, arrows with a bearing lie on the ground, so they also look shorter on a tilted map and toward the edge of the globe. On ArcGIS, picture markers cap arrow length at 99 pixels while keeping lengths proportional, and the legends match that cap. The legends show the longest arrow and one half as long, at the length they have on a flat map, or smaller where they would not fit: the on-map legend panel shrinks arrows longer than 48 pixels.
+
+Like the other derived geometries, arrows need a layer of up to 50,000 features whose data is loaded into GeoLibre. They are not drawn on the Cesium globe or in the lightweight HTML, story-map and style-file exports. On MapLibre and Mapbox they are not drawn either while the layer is shown in 3D (as an extrusion or by its Z values), or while some of its features are hidden by a filter, the Time Slider, or a rule-based style. The legends leave them out in those cases, even on ArcGIS, which goes on drawing them for a filtered layer.
+
 ### Quick filters
 
 Below the renderer and label controls, the **Quick filters** section narrows what
@@ -116,6 +128,32 @@ clustering is on the bubbles and their counts still describe data those have not
 narrowed. Switch the point renderer back to **Single symbol** to see the
 filtered features drawn individually, one circle each, with no cluster counts to
 misread.
+
+### Small multiples
+
+**View → Split view → Small multiples...** splits a layer into small maps, one for
+each value of a field: one per land-use class, or one per year. The main map keeps
+every feature, and all of them share the layer's colors and move together, so
+values that hide one another on a single map can be compared side by side.
+
+Pick the layer and the field. If the layer is colored by categories, that field is
+already chosen. Each value is listed with its number of features, and up to 12 of
+them get a map beside the main one. A field with more starts with its latest dates
+or years, or else its most common values, and you can choose others. Dates are
+grouped by year, or by month or day when they all fall in one year or month. Other
+fields can have up to 200 different values. Set **Split by** to **Values** for one
+map per exact date, or when long code numbers were taken for dates. For a layer
+of vector tiles, the values and their counts come from the tiles loaded so far, so
+zoom or pan to the whole area first if one is missing.
+
+Each map is titled with the value it shows; type over the title to change it. The
+maps are ordinary [split view](rendering-engines.md#mix-engines-in-split-panes)
+panes and are saved with the project. A map's **Layers** button names its filter
+and can remove it, and the filter comes on top of the layer's own quick filters.
+Open the dialog again to change which values are shown, or choose **Split view →
+Single map** to go back. The maps zoom out as they get smaller, and in again on the
+way back, so that they keep showing the same area. Print layouts and the lightweight
+HTML export show the main map only.
 
 ### Floor picker
 
@@ -177,9 +215,12 @@ Further down the Style panel, the **Popup** section designs what a viewer sees w
 - **Body expression** replaces the whole popup body — the field rows and the feature id row with them — with a sentence built from the feature's properties, for authors who want prose rather than a table. Both boxes open the same expression builder that backs [data-driven styling](#style-type-data-driven-styling), labels, and filters.
 - **Fields** chooses which attributes appear and in what order. Add a field from the picker, drag its handle (or use the arrow buttons) to reorder, and give it a **Label** to show instead of the raw column name. Leave the list empty — or remove every field you added — to keep the default: every visible field, in the data's own order.
 - **Value type** formats the value: **Number** (decimals, thousands separator), **Date** (date, date and time, time, ISO 8601, or year), **Link**, **Image**, or plain **Text**. For **Text**, **Number** and **Date** fields, **Prefix** and **Suffix** wrap the result, which is where a currency symbol or a unit goes.
+- **Rank in layer**, on a **Number** field, adds where the feature stands among the layer's features under the value in the click popup, such as "12th highest of 67", with a thin bar showing how large the value is among them. Choose **Highest is 1st** for a value where more comes first (population, sales) or **Lowest is 1st** where less does (response time, price). Features that share a value share a place ("3rd highest of 67, tied with 1 other"), and a feature with no number in the field is left out. The rank counts every feature of the layer, including ones a filter currently hides, and is worked out when the popup opens, so it follows edits to the data. It needs the layer's features, so the lightweight HTML and story-map exports, which carry each popup as finished text, show the value without its rank. A layer that loads only the features in view, such as an ArcGIS feature layer, has no **Rank in layer** control: the features it holds change as the map moves.
 - **In hover tooltip** puts a field in the tooltip's short subset. Keep it to one or two fields: the tip follows the pointer, so it is a glance, not a table. Image fields are skipped there and stay in the click popup, where there is room to show the picture.
 
 Layers loaded through **Add Vector Layer** are designed here too, once the panel has handed them over to GeoLibre, which it does for every layer it loads in GeoJSON mode with up to 100,000 features (see [Adding data](adding-data.md#files)). A layer the panel keeps, such as a tiled or streamed one, has no features in GeoLibre for the designer to read, so the Popup section does not appear for it. The panel's own **Popup** checkbox opens a separate, unstyled attribute table on click; it is off by default so the two do not both answer the same click. Tick it only if you want the control's raw table back.
+
+GeoLibre can keep a layer of more than 50,000 features in columnar storage rather than as a list of features, as it does for most large files dropped on the map. Such a layer is designed here like any other, with one difference: the expression builder previews an expression on the layer's first 500 features instead of all of them, and says so under the preview. `@feature_count` and **Rank in layer** still cover the whole layer.
 
 Fields you hid or excluded from the [attribute table](attribute-table.md) stay out of the popup: the popup design selects from the visible fields and cannot re-expose a hidden one. A layer with nothing configured behaves exactly as before, and the whole design saves with the project, so it travels to the Python package and the MCP authoring tools as well.
 

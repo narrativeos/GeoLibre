@@ -1,5 +1,6 @@
 import {
   applyGroupEffects,
+  applySecondaryPaneOverrides,
   availableCesiumBasemap,
   basemapToCesiumImagery,
   sameCesiumImagery,
@@ -11,14 +12,17 @@ import {
 import type { CesiumWidget, ImageryLayer } from "@cesium/engine";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { applyBasemapAppearance, applyBasemapImagery } from "./cesium-basemap";
-import { isSameView } from "./cesium-camera";
+import { isSameReadoutView } from "./cesium-camera";
 import { installCesiumInteractions } from "./cesium-interactions";
+import { DEFAULT_POPUP_RANK_LABELS, type PopupRankLabels } from "./feature-popup";
 import { CesiumEngine } from "./cesium-engine";
+import { notifyMapDisplayCrsChange } from "./active-map-crs";
 import { consumePendingIdentifyRestore } from "./map-identify-lifecycle";
 import type { MapDiagnosticEvent } from "./map-diagnostic";
 import type { BuiltInMapControl, MapEngine } from "./map-engine";
 import { applySelectionHighlight, selectionFitKey } from "./map-selection";
-import { CesiumControlHost, setPrimaryCesiumControlHost } from "./cesium-control-host";
+import { CesiumControlHost } from "./cesium-control-host";
+import { setPrimaryCesiumControlHost } from "./cesium-primary-state";
 import type {
   CesiumWidgetControlHandle,
   CesiumWidgetControls,
@@ -117,6 +121,8 @@ export interface CesiumCanvasProps {
   controlLabels?: CesiumWidgetControlLabels;
   /** Translated accessible label for the Identify popup close button. */
   popupCloseLabel?: string;
+  /** Translated text of a ranked popup field's standing ("12th highest of 67"). */
+  popupRankLabels?: PopupRankLabels;
   /**
    * Forwards a layer that failed to load to the app's Diagnostics panel, the
    * way `MapCanvas` and `MapboxCanvas` forward their renderer failures.
@@ -168,6 +174,7 @@ export const CesiumCanvas = memo(function CesiumCanvas({
   onEngineReady,
   controlLabels,
   popupCloseLabel,
+  popupRankLabels,
   onMapDiagnosticEvent,
 }: CesiumCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -201,6 +208,8 @@ export const CesiumCanvas = memo(function CesiumCanvas({
   onEngineReadyRef.current = onEngineReady;
   const popupCloseLabelRef = useRef(popupCloseLabel);
   popupCloseLabelRef.current = popupCloseLabel;
+  const popupRankLabelsRef = useRef(popupRankLabels);
+  popupRankLabelsRef.current = popupRankLabels;
   const controlLabelsRef = useRef(controlLabels);
   controlLabelsRef.current = controlLabels;
   const onMapDiagnosticEventRef = useRef(onMapDiagnosticEvent);
@@ -230,22 +239,30 @@ export const CesiumCanvas = memo(function CesiumCanvas({
   const selectedFeatureIds = useAppStore((s) => s.selectedFeatureIds);
   const zoomToSelectedFeature = useAppStore((s) => s.ui.zoomToSelectedFeature);
   const layerGroups = useAppStore((s) => s.layerGroups);
+  const syncLayers = useAppStore((s) => Boolean(s.mapLayout.syncLayers));
   const layerVisibility = useAppStore((s) =>
     viewId === undefined
       ? undefined
       : s.secondaryMapViews.find((p) => p.id === viewId)?.layerVisibility,
   );
+  const layerStyles = useAppStore((s) =>
+    viewId === undefined
+      ? undefined
+      : s.secondaryMapViews.find((p) => p.id === viewId)?.layerStyles,
+  );
+  const layerFilters = useAppStore((s) =>
+    viewId === undefined
+      ? undefined
+      : s.secondaryMapViews.find((p) => p.id === viewId)?.layerFilters,
+  );
   const paneLayers = useMemo<GeoLibreLayer[]>(() => {
-    const withOverrides = !layerVisibility
-      ? layers
-      : layers.map((layer) => {
-          const override = layerVisibility[layer.id];
-          return override === undefined || override === layer.visible
-            ? layer
-            : { ...layer, visible: override };
-        });
+    const withOverrides = applySecondaryPaneOverrides(
+      layers,
+      layerVisibility ? { layerVisibility, layerStyles, layerFilters } : undefined,
+      syncLayers,
+    );
     return applyGroupEffects(withOverrides, layerGroups);
-  }, [layers, layerVisibility, layerGroups]);
+  }, [layers, layerVisibility, layerStyles, layerFilters, syncLayers, layerGroups]);
   // Read the latest layers from the mount effect's initial sync without making
   // that dependency-free effect re-run.
   const paneLayersRef = useRef(paneLayers);
@@ -330,7 +347,7 @@ export const CesiumCanvas = memo(function CesiumCanvas({
   // Push a store view into the camera. The engine remembers it as the expected
   // echo and re-applies it if terrain settles at a different height.
   function applyView(view: MapViewState): void {
-    engineInstanceRef.current?.applyView(view);
+    void engineInstanceRef.current?.applyView(view);
   }
 
   /**
@@ -341,7 +358,7 @@ export const CesiumCanvas = memo(function CesiumCanvas({
    */
   function isEchoOfOurOwnCamera(view: MapViewState): boolean {
     const applied = engineInstanceRef.current?.getLastAppliedView();
-    return Boolean(applied && isSameView(view, applied));
+    return Boolean(applied && isSameReadoutView(view, applied));
   }
 
   // Create the viewer exactly once. The deps are intentionally empty; everything
@@ -521,11 +538,13 @@ export const CesiumCanvas = memo(function CesiumCanvas({
             viewer,
             engine,
             () => popupCloseLabelRef.current ?? "Close",
+            () => popupRankLabelsRef.current ?? DEFAULT_POPUP_RANK_LABELS,
           );
 
         // Publish the engine only for the primary globe — see `engineRef`.
         if (isPrimaryRef.current && engineRefProp.current) {
           engineRefProp.current.current = engine;
+          notifyMapDisplayCrsChange();
           onEngineReadyRef.current?.();
         }
 
@@ -664,6 +683,8 @@ export const CesiumCanvas = memo(function CesiumCanvas({
   // Synced: follow the shared global camera. Depend on primitives so an
   // equal-valued mapView object does not re-apply. `ready` re-runs this once the
   // viewer exists (the initial seed above already covers the mount value).
+  const globalLng = globalView.center[0];
+  const globalLat = globalView.center[1];
   useEffect(() => {
     if (!ready || !syncView) return;
     // The view this canvas just published arrives straight back here through the
@@ -672,33 +693,27 @@ export const CesiumCanvas = memo(function CesiumCanvas({
     // Only a camera that genuinely differs is worth applying.
     if (isEchoOfOurOwnCamera(globalView)) return;
     applyView(globalView);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- depend on camera primitives so equal-valued objects do not re-apply
   }, [
     ready,
     syncView,
-    globalView.center[0],
-    globalView.center[1],
+    globalLng,
+    globalLat,
     globalView.zoom,
     globalView.bearing,
     globalView.pitch,
   ]);
 
   // Not synced: follow this pane's own saved camera.
+  const entryLng = entryView?.center[0];
+  const entryLat = entryView?.center[1];
   useEffect(() => {
     if (!ready || syncView || !entryView) return;
     // Same echo guard as the synced effect above.
     if (isEchoOfOurOwnCamera(entryView)) return;
     applyView(entryView);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    ready,
-    syncView,
-    entryView?.center[0],
-    entryView?.center[1],
-    entryView?.zoom,
-    entryView?.bearing,
-    entryView?.pitch,
-  ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- depend on camera primitives so equal-valued objects do not re-apply
+  }, [ready, syncView, entryLng, entryLat, entryView?.zoom, entryView?.bearing, entryView?.pitch]);
 
   return (
     <div

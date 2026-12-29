@@ -9,6 +9,12 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..authoring import MAX_PROJECT_BYTES
+from ..project import LAYER_TYPES, VECTOR_TOOL_LAYER_PARAM_KEYS
+
+_KNOWN_LAYER_TYPES = frozenset(LAYER_TYPES)
+_VECTOR_TOOL_LAYER_PARAM_KEYS = VECTOR_TOOL_LAYER_PARAM_KEYS
+
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Stripe live key", re.compile(r"sk_live_[A-Za-z0-9]{16,}")),
     ("GitHub token", re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}")),
@@ -65,6 +71,42 @@ def _is_finite_number(val: Any) -> bool:
         return False
 
 
+def _is_position(coords: Any) -> bool:
+    return (
+        isinstance(coords, list)
+        and len(coords) >= 2
+        and not any(isinstance(value, list) for value in coords)
+    )
+
+
+def _is_line(coords: Any) -> bool:
+    return isinstance(coords, list) and len(coords) >= 2 and all(map(_is_position, coords))
+
+
+def _is_ring(coords: Any) -> bool:
+    return isinstance(coords, list) and len(coords) >= 4 and all(map(_is_position, coords))
+
+
+def _is_polygon(coords: Any) -> bool:
+    return isinstance(coords, list) and bool(coords) and all(map(_is_ring, coords))
+
+
+def _has_valid_coordinate_structure(gtype: str, coords: Any) -> bool:
+    if gtype == "Point":
+        return _is_position(coords)
+    if gtype == "MultiPoint":
+        return isinstance(coords, list) and bool(coords) and all(map(_is_position, coords))
+    if gtype == "LineString":
+        return _is_line(coords)
+    if gtype == "MultiLineString":
+        return isinstance(coords, list) and bool(coords) and all(map(_is_line, coords))
+    if gtype == "Polygon":
+        return _is_polygon(coords)
+    if gtype == "MultiPolygon":
+        return isinstance(coords, list) and bool(coords) and all(map(_is_polygon, coords))
+    return False
+
+
 def _walk_coordinates(coords: Any, stats: dict[str, Any]) -> None:
     if not isinstance(coords, list) or not coords:
         stats["invalid_coords"] += 1
@@ -77,6 +119,12 @@ def _walk_coordinates(coords: Any, stats: dict[str, Any]) -> None:
         if _is_finite_number(x) and _is_finite_number(y):
             if abs(x) > 180 or abs(y) > 90:
                 stats["out_of_wgs84"] = True
+            # Nested arrays in trailing slots are reported as invalid geometries
+            # by _has_valid_coordinate_structure, so only scalars are checked here.
+            if any(
+                not isinstance(value, list) and not _is_finite_number(value) for value in coords[2:]
+            ):
+                stats["invalid_coords"] += 1
         else:
             stats["invalid_coords"] += 1
         return
@@ -94,39 +142,56 @@ def _inspect_geometry(geom: Any, stats: dict[str, Any]) -> None:
         return
     if gtype == "GeometryCollection":
         children = geom.get("geometries")
-        if isinstance(children, list):
-            for child in children:
-                _inspect_geometry(child, stats)
+        if not isinstance(children, list):
+            stats["invalid_geoms"] += 1
+            return
+        for child in children:
+            if not isinstance(child, dict):
+                stats["invalid_geoms"] += 1
+                continue
+            _inspect_geometry(child, stats)
         return
     coords = geom.get("coordinates")
     if not isinstance(coords, list) or len(coords) == 0:
         stats["invalid_geoms"] += 1
         return
+    if not _has_valid_coordinate_structure(gtype, coords):
+        stats["invalid_geoms"] += 1
     _walk_coordinates(coords, stats)
 
 
 def _detect_dag_cycles(edges: dict[str, list[str]]) -> list[list[str]]:
     visited: set[str] = set()
     in_stack: set[str] = set()
-    stack: list[str] = []
+    path: list[str] = []
     cycles: list[list[str]] = []
 
-    def dfs(node: str) -> None:
-        visited.add(node)
-        in_stack.add(node)
-        stack.append(node)
-        for nxt in edges.get(node, ()):
-            if nxt not in visited:
-                dfs(nxt)
-            elif nxt in in_stack:
-                idx = stack.index(nxt)
-                cycles.append(stack[idx:] + [nxt])
-        stack.pop()
-        in_stack.remove(node)
+    for start in edges:
+        if start in visited:
+            continue
+        visited.add(start)
+        in_stack.add(start)
+        path.append(start)
+        frames: list[tuple[str, int]] = [(start, 0)]
 
-    for node in edges:
-        if node not in visited:
-            dfs(node)
+        while frames:
+            node, idx = frames[-1]
+            neighbors = edges.get(node, ())
+            if idx < len(neighbors):
+                frames[-1] = (node, idx + 1)
+                nxt = neighbors[idx]
+                if nxt not in visited:
+                    visited.add(nxt)
+                    in_stack.add(nxt)
+                    path.append(nxt)
+                    frames.append((nxt, 0))
+                elif nxt in in_stack:
+                    cycle_start = path.index(nxt)
+                    cycles.append(path[cycle_start:] + [nxt])
+            else:
+                frames.pop()
+                path.pop()
+                in_stack.remove(node)
     return cycles
 
 
@@ -145,7 +210,14 @@ def _scan_secrets(value: Any, findings: list[str], path: str = "") -> None:
 
 def _scan_credential_fields(data: dict[str, Any], findings: list[str]) -> None:
     """Inspect only credential-bearing project fields without flagging benign settings."""
-    from ..project.credentials import _LAYER_CREDENTIAL_FIELDS, _redact_config, _redact_url
+    from ..project.credentials import (
+        _LAYER_CREDENTIAL_FIELDS,
+        _redact_config,
+        _redact_layer_config_field,
+        _redact_url,
+        redact_app_parameter,
+        redact_model,
+    )
 
     basemap = data.get("basemapStyleUrl")
     if isinstance(basemap, str) and _redact_url(basemap) != basemap:
@@ -163,18 +235,23 @@ def _scan_credential_fields(data: dict[str, Any], findings: list[str]) -> None:
             api_keys = geocoding.get("apiKeys")
             if isinstance(api_keys, dict) and any(api_keys.values()):
                 findings.append("Geocoding API key detected in preferences.geocoding.apiKeys.")
-            for field in ("forwardEndpoint", "reverseEndpoint"):
-                endpoint = geocoding.get(field)
+            for field_name in ("forwardEndpoint", "reverseEndpoint"):
+                endpoint = geocoding.get(field_name)
                 if isinstance(endpoint, str) and _redact_url(endpoint) != endpoint:
                     findings.append(
-                        f"Credential parameter detected in preferences.geocoding.{field}."
+                        f"Credential parameter detected in preferences.geocoding.{field_name}."
                     )
+            locators = geocoding.get("locators")
+            if locators is not None and _redact_config(locators) != locators:
+                findings.append("Credential detected in preferences.geocoding.locators.")
         map_prefs = prefs.get("map")
         if isinstance(map_prefs, dict):
-            for field in ("mapboxStyleUrl", "terrainSource"):
-                val = map_prefs.get(field)
+            for field_name in ("mapboxStyleUrl", "terrainSource"):
+                val = map_prefs.get(field_name)
                 if isinstance(val, str) and _redact_url(val) != val:
-                    findings.append(f"Credential parameter detected in preferences.map.{field}.")
+                    findings.append(
+                        f"Credential parameter detected in preferences.map.{field_name}."
+                    )
 
     layers = data.get("layers")
     if isinstance(layers, list):
@@ -182,9 +259,13 @@ def _scan_credential_fields(data: dict[str, Any], findings: list[str]) -> None:
             if not isinstance(layer, dict):
                 continue
             lid = layer.get("id") or f"index {idx}"
-            for field in _LAYER_CREDENTIAL_FIELDS:
-                if field in layer and _redact_config(layer[field]) != layer[field]:
-                    findings.append(f"Credential detected in layer '{lid}' field '{field}'.")
+            for field_name in _LAYER_CREDENTIAL_FIELDS:
+                if (
+                    field_name in layer
+                    and _redact_layer_config_field(field_name, layer[field_name])
+                    != layer[field_name]
+                ):
+                    findings.append(f"Credential detected in layer '{lid}' field '{field_name}'.")
 
     plugins = data.get("plugins")
     if isinstance(plugins, dict):
@@ -199,8 +280,102 @@ def _scan_credential_fields(data: dict[str, Any], findings: list[str]) -> None:
                 if _redact_config(cfg) != cfg:
                     findings.append(f"Credential detected in plugins.settings['{plugin_id}'].")
 
+    for section in ("storymap", "processingHistory", "obia"):
+        if (
+            section in data
+            and data[section] is not None
+            and _redact_config(data[section]) != data[section]
+        ):
+            findings.append(f"Credential detected in top-level project {section}.")
+
     if "metadata" in data and _redact_config(data["metadata"]) != data["metadata"]:
         findings.append("Credential detected in top-level project metadata.")
+
+    for models_key in ("models", "processingModels"):
+        models = data.get(models_key)
+        if isinstance(models, list):
+            for idx, model in enumerate(models):
+                if isinstance(model, dict) and redact_model(model) != model:
+                    mid = model.get("id") or f"index {idx}"
+                    findings.append(f"Credential detected in {models_key} '{mid}'.")
+
+    app_params = data.get("appParameters")
+    if isinstance(app_params, list):
+        for idx, param in enumerate(app_params):
+            if isinstance(param, dict) and redact_app_parameter(param) != param:
+                pid = param.get("id") or f"index {idx}"
+                findings.append(f"Credential detected in appParameters '{pid}'.")
+
+
+def _extract_derivation_upstream_ids(
+    layer: dict[str, Any],
+    models_by_id: dict[str, dict[str, Any]],
+    app_params_by_id: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Extract upstream layer ids from ``layer.derivation`` (or legacy ``derivedFrom``)."""
+    derivation = layer.get("derivation")
+    if isinstance(derivation, dict):
+        deps: list[str] = []
+        kind = derivation.get("kind")
+        if kind == "vector-tool":
+            parameters = derivation.get("parameters")
+            bindings = derivation.get("parameterBindings")
+            bindings_dict = bindings if isinstance(bindings, dict) else {}
+            if isinstance(parameters, dict):
+                for param_key, value in parameters.items():
+                    if param_key not in _VECTOR_TOOL_LAYER_PARAM_KEYS:
+                        continue
+                    bound_id = bindings_dict.get(param_key)
+                    if (
+                        isinstance(bound_id, str)
+                        and app_params_by_id.get(bound_id, {}).get("type") == "aoi"
+                    ):
+                        continue
+                    if isinstance(value, str) and value.strip():
+                        deps.append(value)
+                    elif isinstance(value, list):
+                        for item in value:
+                            if isinstance(item, str) and item.strip():
+                                deps.append(item)
+        elif kind == "sql-query":
+            upstream_ids = derivation.get("upstreamLayerIds")
+            if isinstance(upstream_ids, list):
+                for uid in upstream_ids:
+                    if isinstance(uid, str) and uid.strip():
+                        deps.append(uid)
+        elif kind == "model-graph":
+            model_id = derivation.get("modelId")
+            model = models_by_id.get(model_id) if isinstance(model_id, str) else None
+            graph = model.get("graph") if isinstance(model, dict) else None
+            if isinstance(graph, dict):
+
+                def _collect_nodes(nodes: Any, depth: int = 0) -> None:
+                    if depth > 32 or not isinstance(nodes, list):
+                        return
+                    for node in nodes:
+                        if not isinstance(node, dict):
+                            continue
+                        if node.get("kind") == "input":
+                            lid = node.get("layerId")
+                            if isinstance(lid, str) and lid.strip():
+                                deps.append(lid)
+                        body = node.get("body")
+                        if isinstance(body, dict):
+                            _collect_nodes(body.get("nodes"), depth + 1)
+
+                _collect_nodes(graph.get("nodes"))
+        return list(dict.fromkeys(deps))
+
+    deps = []
+    derived = layer.get("derivedFrom")
+    if isinstance(derived, dict):
+        inputs = derived.get("inputLayerIds")
+        if isinstance(inputs, list):
+            deps.extend(d for d in inputs if isinstance(d, str) and d.strip())
+        parent = derived.get("sourceLayerId")
+        if isinstance(parent, str) and parent.strip():
+            deps.append(parent)
+    return list(dict.fromkeys(deps))
 
 
 def validate_project(
@@ -226,7 +401,28 @@ def validate_project(
         return ValidationReport(str(project_path), False, 0, 0, errors, warnings)
 
     try:
-        raw_text = project_path.read_text(encoding="utf-8")
+        file_size = project_path.stat().st_size
+        if file_size > MAX_PROJECT_BYTES:
+            errors.append(
+                ValidationIssue(
+                    "error",
+                    "file_too_large",
+                    f"Project file exceeds the {MAX_PROJECT_BYTES // (1024 * 1024)} MB limit.",
+                )
+            )
+            return ValidationReport(str(project_path), False, 0, 0, errors, warnings)
+        with project_path.open("rb") as fh:
+            raw_bytes = fh.read(MAX_PROJECT_BYTES + 1)
+        if len(raw_bytes) > MAX_PROJECT_BYTES:
+            errors.append(
+                ValidationIssue(
+                    "error",
+                    "file_too_large",
+                    f"Project file exceeds the {MAX_PROJECT_BYTES // (1024 * 1024)} MB limit.",
+                )
+            )
+            return ValidationReport(str(project_path), False, 0, 0, errors, warnings)
+        raw_text = raw_bytes.decode("utf-8-sig")
         data = json.loads(raw_text)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         errors.append(ValidationIssue("error", "invalid_json", f"Failed to parse JSON: {exc}"))
@@ -256,6 +452,21 @@ def validate_project(
     dag_edges: dict[str, list[str]] = {}
     total_features = 0
     project_dir = project_path.parent
+
+    models_by_id: dict[str, dict[str, Any]] = {}
+    for models_key in ("processingModels", "models"):
+        raw_models = data.get(models_key)
+        if isinstance(raw_models, list):
+            for model in raw_models:
+                if isinstance(model, dict) and isinstance(model.get("id"), str):
+                    models_by_id[model["id"]] = model
+
+    app_params_by_id: dict[str, dict[str, Any]] = {}
+    raw_params = data.get("appParameters")
+    if isinstance(raw_params, list):
+        for param in raw_params:
+            if isinstance(param, dict) and isinstance(param.get("id"), str):
+                app_params_by_id[param["id"]] = param
 
     for idx, layer in enumerate(layers):
         if not isinstance(layer, dict):
@@ -294,17 +505,18 @@ def validate_project(
                     "error", "missing_layer_type", f"Layer '{layer_id}' lacks a type.", layer_id
                 )
             )
+        elif layer_type not in _KNOWN_LAYER_TYPES:
+            errors.append(
+                ValidationIssue(
+                    "error",
+                    "unknown_layer_type",
+                    f"Layer '{layer_id}' has unsupported layer type '{layer_type}'.",
+                    layer_id,
+                )
+            )
 
         # Reactive dataflow lineage edges
-        deps: list[str] = []
-        derived = layer.get("derivedFrom")
-        if isinstance(derived, dict):
-            inputs = derived.get("inputLayerIds")
-            if isinstance(inputs, list):
-                deps.extend(str(d) for d in inputs if isinstance(d, str))
-            parent = derived.get("sourceLayerId")
-            if isinstance(parent, str):
-                deps.append(parent)
+        deps = _extract_derivation_upstream_ids(layer, models_by_id, app_params_by_id)
         if deps:
             dag_edges[layer_id] = deps
 

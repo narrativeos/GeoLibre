@@ -2,6 +2,8 @@
 
 The **Add Data** menu is the main way to bring layers into GeoLibre. It groups sources into Files, Web services, Cloud formats, 3D layers, and Databases. You can also drag files straight onto the map.
 
+**Add Data → Quick add or paste URL…** searches every data source by name, or detects a pasted URL's format and offers the dialog or panel that loads it. A dialog or panel it can't fill in, such as the vector, STAC, LiDAR, Gaussian splatting, 3D Tiles, NetCDF, glTF, OSM PBF, ArcGIS VTPK/TPKX or CityJSON one, opens empty with the URL copied to the clipboard to paste there. The copy is the whole URL, so an API key, token or password in it, such as a Google Maps `key=` or the password in `https://user:password@host/…`, is copied too, and it stays on the clipboard after the dialog closes, and in the clipboard history if your system keeps one. When the URL carries credentials, the notice that confirms the copy says they were copied and shows the URL without them. If the copy fails, the notice shows the whole URL for you to copy, and says when it includes credentials. The clipboard is outside the [credential redaction](../project-format.md#credential-redaction) that keeps such keys out of shared and exported projects.
+
 For a consolidated list of file formats, service protocols, and platform limitations, see [Supported Data Formats](../data-formats.md).
 
 To collect supported dataset links from a catalog or other webpage and open several at once, use the [GeoLibre Chrome extension](chrome-extension.md), available from the [Chrome Web Store](https://chromewebstore.google.com/detail/open-data-in-geolibre/joinecgbfoldanidcoakpjgkbaceaooj).
@@ -14,7 +16,7 @@ To collect supported dataset links from a catalog or other webpage and open seve
 | --- | --- |
 | **Vector Layer** | Opens the Add Vector panel (backed by `maplibre-gl-vector`). Loads GeoJSON, GeoParquet, FlatGeobuf, zipped Shapefile, GeoPackage, KML/KMZ, GML, and other vector formats from a file or URL. |
 | **Raster Layer** | Opens the Add Raster panel (backed by `maplibre-gl-raster`). Loads GeoTIFF and Cloud-Optimized GeoTIFF (COG) from a file or URL. |
-| **Delimited Text Layer** | Loads CSV/TSV from a file or URL, using longitude and latitude columns to build point features, or by geocoding one or more address columns (see [Geocoding](data-integrations.md#geocoding)). A file with no coordinates can be added as a non-spatial attribute table. |
+| **Delimited Text Layer** | Loads CSV/TSV from a file or URL, or a [Google Sheet](#google-sheets) from its link, using longitude and latitude columns to build point features, or by geocoding one or more address columns (see [Geocoding](data-integrations.md#geocoding)). A file with no coordinates can be added as a non-spatial attribute table. |
 | **CAD (DXF/DWG) Layer** | Loads AutoCAD drawings, converting their entities to vector features. Coordinate Z values (contours, 3D polylines, surveyed points) are kept and rendered in 3D unless **Render Z values in 3D** is unchecked. |
 | **File Geodatabase (GDB)** | Opens an Esri file geodatabase (`.gdb` folder) and adds one of its feature classes as a layer. It is read by the local GeoLibre server, so it needs the desktop app. |
 | **Geotagged Photos** | Reads the EXIF GPS tags from a set of photos and places each one on the map as a point with a thumbnail. |
@@ -66,6 +68,16 @@ GeoParquet opens across its variants: 1.0 and 1.1 files (including one carrying 
 
     Openings, amenities and occupants are lines and points, so they are drawn on the ground rather than at their floor's height in a tilted view; pick a floor to see each floor's doors and points of interest in a top-down view.
 
+### Google Sheets
+
+Paste the link of a Google Sheet into **Quick add or paste URL…**, or into the **Delimited text URL** field of the Delimited Text Layer dialog, to put its rows on the map. The link that **Share → Copy link** gives will do, and so will the one in the browser's address bar.
+
+- **Sharing**: in Google Sheets, set **Share → General access** to **Anyone with the link**. GeoLibre does not sign in to Google, so it cannot read a private sheet, nor one whose owner has turned off downloads for viewers. A sheet published to the web can be read too, but Google updates the published copy only every few minutes.
+- **Tab**: GeoLibre reads the tab the link points to. To use another one, open it in Google Sheets and copy the link from the address bar. A link that names no tab gives the first one.
+- **Rows**: the first row must hold the column names.
+
+The layer keeps the link, so a refresh brings in later edits to the sheet, by hand or on a timer. See [Refreshing live layers](layers.md#refreshing-live-layers).
+
 ### IndoorGML buildings
 
 **Add Data → IndoorGML Layer** reads an [OGC IndoorGML](https://www.ogc.org/standards/indoorgml/) 1.0 document (`.gml`), by file or URL, into three layers:
@@ -102,7 +114,12 @@ Many IndoorGML files name no coordinate system. When the file has a `srsName` it
 Pick the **Layer type** that matches the service, then give it a service URL or a
 portal item ID. For a secured service, set **Authentication** to **Sign in with
 ArcGIS** or paste an access token; see
-[Signing in with ArcGIS](../arcgis-editing.md#signing-in-with-arcgis).
+[Signing in with ArcGIS](../arcgis-editing.md#signing-in-with-arcgis). When
+**Quick add or paste URL…** detects a URL with a `token` in it as an ArcGIS REST
+service, choosing **Open source** (or pressing Enter) opens this dialog with the
+token already entered under **Authentication**. Add an I3S scene layer with
+**3D Tiles Layer** under [3D layers](#3d-layers) instead, and leave its token in
+the URL.
 
 | Layer type | Service | How it loads |
 | --- | --- | --- |

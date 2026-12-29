@@ -11,11 +11,12 @@ import {
   pmtilesVectorLayerId,
 } from "./pmtiles-layer";
 import type * as maplibregl from "maplibre-gl";
-import { ensurePMTilesProtocol } from "./pmtiles-archive";
+import { ensurePMTilesProtocol, resetRemotePMTilesArchive } from "./pmtiles-archive";
 import { ensureGeneratedImageHandler } from "./generated-images";
 import { prepareLineDecoration } from "./line-decorations";
 import { circlePaint, fillPaint, linePaint, rasterPaint } from "./style-mapper";
 import { isViteDevServer, proxyWmsTileUrl } from "./wms-proxy";
+import { webWmsTiles } from "./wms-tile-protocol";
 import { getActiveMapCrs, tileTemplatesForMapCrs } from "./active-map-crs";
 import {
   withFeatureFilters,
@@ -26,7 +27,10 @@ import {
   stringSource,
   ensureLayer,
   removeIfExists,
+  getExternalNativeLayerIds,
   getExternalSourceIds,
+  consumeSourceReloadRevision,
+  resetSourceReloadRevision,
 } from "./layer-sync-common";
 
 export function isPMTilesExternalLayer(layer: GeoLibreLayer): boolean {
@@ -49,13 +53,20 @@ export function ensurePMTilesExternalLayer(
 
   ensurePMTilesProtocol(rawUrl);
 
-  if (!map.getSource(sourceId)) {
+  const existingSource = map.getSource(sourceId);
+  if (!existingSource) {
+    // Reinitialize the tracked reload revision for this source lifetime so a
+    // recreated source / new project reusing `layer.id` accepts a fresh
+    // `sourceReloadRevision: 1` without triggering an immediate redundant reload.
+    resetSourceReloadRevision(map, layer);
     const tileUrl = normalizePMTilesUrl(rawUrl);
+    const attribution = stringSource(layer.source.attribution);
     if (getPMTilesTileType(layer) === "raster") {
       map.addSource(sourceId, {
         type: "raster",
         url: tileUrl,
         tileSize: 256,
+        ...(attribution ? { attribution } : {}),
       });
     } else {
       const encoding = layer.source.encoding;
@@ -64,8 +75,17 @@ export function ensurePMTilesExternalLayer(
         url: tileUrl,
         // An MLT archive decodes through a different worker path than plain MVT.
         ...(encoding === "mlt" ? { encoding } : {}),
+        ...(attribution ? { attribution } : {}),
       });
     }
+  } else if (consumeSourceReloadRevision(map, layer)) {
+    resetRemotePMTilesArchive(rawUrl);
+    const tileUrl = normalizePMTilesUrl(rawUrl);
+    const tileSource = existingSource as { setUrl?: (url: string) => void };
+    if (typeof tileSource.setUrl === "function") {
+      tileSource.setUrl(tileUrl);
+    }
+    map.triggerRepaint();
   }
 
   if (getPMTilesTileType(layer) === "raster") {
@@ -310,6 +330,24 @@ function getPMTilesNativeLayerId(
   if (nativeLayerIds.includes(encoded)) return encoded;
   const raw = pmtilesControlLayerId(sourceId, sourceLayer, kind);
   return nativeLayerIds.includes(raw) ? raw : encoded;
+}
+
+/**
+ * The ids a vector archive's own style layers are drawn under. `metadata.nativeLayerIds` lists them
+ * as well, except in a project from the Python package, which writes a placeholder there.
+ *
+ * @param layer - The store layer.
+ * @returns The style layer ids, or an empty list for any layer but a vector archive.
+ */
+export function pmtilesDrawnLayerIds(layer: GeoLibreLayer): string[] {
+  const sourceId = getPMTilesSourceId(layer);
+  if (layer.type !== "pmtiles" || !sourceId || getPMTilesTileType(layer) === "raster") return [];
+  const nativeLayerIds = getExternalNativeLayerIds(layer);
+  return getPMTilesRenderableSourceLayers(layer, sourceId, nativeLayerIds).flatMap((sourceLayer) =>
+    pmtilesLayerKinds.map((kind) =>
+      getPMTilesNativeLayerId(nativeLayerIds, sourceId, sourceLayer, kind),
+    ),
+  );
 }
 
 export function isWaybackExternalRasterLayer(layer: GeoLibreLayer): boolean {
@@ -558,12 +596,17 @@ export function syncWebServiceTileRasterLayer(
 // getRenderableRasterTiles, hence the dedicated proxying here.
 function getWebServiceTiles(map: maplibregl.Map, layer: GeoLibreLayer): string[] {
   const tiles = tileTemplatesForMapCrs(map, getBasemapControlTiles(layer));
-  if (layer.type !== "wms" || !isViteDevServer()) return tiles;
-  return tiles.map((tile) =>
-    // Skip already proxied templates so repeated sync passes cannot nest
-    // proxy URLs.
-    /\{bbox(-epsg-3857)?\}/.test(tile) && /^https?:\/\//i.test(tile) ? proxyWmsTileUrl(tile) : tile,
-  );
+  if (layer.type !== "wms") return tiles;
+  const proxied = isViteDevServer()
+    ? tiles.map((tile) =>
+        // Skip already proxied templates so repeated sync passes cannot nest
+        // proxy URLs.
+        /\{bbox(-epsg-3857)?\}/.test(tile) && /^https?:\/\//i.test(tile)
+          ? proxyWmsTileUrl(tile)
+          : tile,
+      )
+    : tiles;
+  return webWmsTiles(layer.type, proxied);
 }
 
 // Concrete XYZ tile templates from the registration's own `source.tiles`. This

@@ -41,6 +41,10 @@ import {
   unregisterFileHandler,
 } from "../packages/plugins/src/file-handler-registry";
 import { GEO_EDITOR_PLUGIN_ID } from "../packages/plugins/src/plugin-ids";
+import {
+  PLUGIN_API_VERSION,
+  PluginApiIncompatibleError,
+} from "../packages/plugins/src/plugin-api-version";
 import { PluginManager } from "../packages/plugins/src/plugin-manager";
 import {
   closeRightPanel,
@@ -199,6 +203,7 @@ function fakeHost(overrides: Partial<AppApiHost> = {}): { host: AppApiHost; call
     clearTimelineRange: () => false,
     setTimelineGranularity: () => false,
     setPluginDeckLayers: () => undefined,
+    startPluginMapRecording: unused("startPluginMapRecording"),
     queryOvertureFeatures: unused("queryOvertureFeatures"),
     registerRightPanel,
     unregisterRightPanel,
@@ -274,6 +279,7 @@ describe("plugin app API contract", () => {
       if (actual !== expected) wrong.push(`${name}: expected ${expected}, got ${actual}`);
     }
     assert.deepEqual(wrong, []);
+    assert.equal((api.getPluginApiVersion as () => string)(), PLUGIN_API_VERSION);
   });
 
   it("adds the desktop-only members inside the Tauri runtime", () => {
@@ -298,6 +304,30 @@ describe("plugin app API contract", () => {
     const api = createAppAPI(engineRef(), fakeHost().host);
     const extra = Object.keys(api).filter((name) => !declared.has(name));
     assert.deepEqual(extra, []);
+  });
+});
+
+describe("plugin app API map recording", () => {
+  it("records the current map for the owner the plugin scope injects", async () => {
+    const calls: unknown[][] = [];
+    const { host } = fakeHost({
+      startPluginMapRecording: (async (...args: unknown[]) => {
+        calls.push(args);
+        return "recording";
+      }) as unknown as AppApiHost["startPluginMapRecording"],
+    });
+    const surface = {};
+    const api = createAppAPI(engineRef({ getRenderSurface: () => surface as never }), host);
+    const start = api.startMapRecording as unknown as (...args: unknown[]) => Promise<unknown>;
+    const options = { fps: 24 };
+    const owner = { id: "a", name: "A", signal: new AbortController().signal };
+    assert.equal(await start(options, owner), "recording");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]![0], surface);
+    assert.equal(calls[0]![1], options);
+    assert.equal(calls[0]![2], owner);
+    await assert.rejects(start(options), /Only a plugin/);
+    assert.equal(calls.length, 1);
   });
 });
 
@@ -2136,6 +2166,24 @@ describe("plugin app API plugin lifecycle", () => {
     assert.deepEqual(applied, [["alpha", { zoom: 3 }]]);
   });
 
+  it("resolves false from activatePlugin on PluginApiIncompatibleError while rethrowing other errors", async () => {
+    const { host } = fakeHost();
+    host.plugins.activate = (id) => {
+      if (id === "incompatible") {
+        throw new PluginApiIncompatibleError({
+          pluginId: "incompatible",
+          pluginName: "Incompatible",
+          declaredApiVersion: "^2.0.0",
+          hostApiVersion: PLUGIN_API_VERSION,
+        });
+      }
+      throw new Error("unexpected boom");
+    };
+    const api = createAppAPI(undefined, host);
+    assert.equal(await api.activatePlugin("incompatible"), false);
+    await assert.rejects(() => api.activatePlugin("broken"), /unexpected boom/);
+  });
+
   it("deactivates and persists the plugin state, and ignores inactive plugins", async () => {
     const { host, calls } = fakeHost();
     const api = createAppAPI(undefined, host);
@@ -2285,5 +2333,207 @@ describe("addZarrLayer", () => {
     assert.equal(id, "zarr-1");
     assert.equal(seen?.url, "https://example.org/precip.icechunk/");
     assert.deepEqual(seen?.icechunk, { branch: "dev" });
+  });
+});
+
+describe("plugin app API layer capabilities, popups, PMTiles attribution, and Layer Library (#4242, #4245, #4246)", () => {
+  it("stores attribution on addPMTilesLayer and rejects non-string attribution (#4245)", async () => {
+    const { host } = fakeHost();
+    const api = createAppAPI(engineRef(), host);
+    await assert.rejects(
+      () =>
+        api.addPMTilesLayer?.("Bad attr", "https://example.org/a.pmtiles", {
+          attribution: 123 as unknown as string,
+        }) ?? Promise.resolve(""),
+      /attribution must be a string/i,
+    );
+  });
+
+  it("sets layer capability flags without exposing view and returns false for unknown ids (#4246)", () => {
+    const { host } = fakeHost();
+    const api = createAppAPI(engineRef(), host);
+    const id = api.addGeoJsonLayer("Protected", { type: "FeatureCollection", features: [] });
+    // Seed a server saved view to verify plugins can neither set nor clobber it.
+    useAppStore.getState().updateLayer(id, { capabilities: { view: "server_view_1" } });
+
+    assert.equal(
+      api.setLayerCapabilities?.(id, {
+        export: false,
+        create: false,
+        view: "spoofed_view",
+      } as Record<string, unknown>),
+      true,
+    );
+    const updated = useAppStore.getState().layers.find((l) => l.id === id);
+    assert.deepEqual(updated?.capabilities, {
+      export: false,
+      create: false,
+      view: "server_view_1",
+    });
+
+    // Unset flags return to defaults; unknown layer returns false.
+    assert.equal(api.setLayerCapabilities?.(id, {}), true);
+    assert.deepEqual(useAppStore.getState().layers.find((l) => l.id === id)?.capabilities, {
+      view: "server_view_1",
+    });
+    assert.equal(api.setLayerCapabilities?.("missing-id", { export: false }), false);
+    assert.throws(
+      () => api.setLayerCapabilities?.(id, { export: "no" as unknown as boolean }),
+      /must be a boolean/i,
+    );
+    assert.throws(
+      () => api.setLayerCapabilities?.(id, null as unknown as Record<string, boolean>),
+      /must be an object/i,
+    );
+  });
+
+  it("sets and clears layer popup config and returns false for unknown ids (#4246)", () => {
+    const { host } = fakeHost();
+    const api = createAppAPI(engineRef(), host);
+    const id = api.addGeoJsonLayer("Parks", { type: "FeatureCollection", features: [] });
+    const popup = {
+      titleField: "name",
+      fields: [{ field: "designation", label: "Designation" }],
+    };
+
+    assert.equal(api.setLayerPopup?.(id, popup), true);
+    popup.titleField = "mutated";
+    assert.equal(useAppStore.getState().layers.find((l) => l.id === id)?.popup?.titleField, "name");
+
+    assert.equal(api.setLayerPopup?.(id, null), true);
+    assert.equal(useAppStore.getState().layers.find((l) => l.id === id)?.popup, undefined);
+
+    assert.equal(api.setLayerPopup?.("missing-id", null), false);
+    assert.throws(
+      () => api.setLayerPopup?.(id, "invalid" as unknown as null),
+      /must be an object or null/i,
+    );
+    assert.throws(
+      () => api.setLayerPopup?.(id, { fields: "name" } as unknown as null),
+      /fields must be an array/i,
+    );
+  });
+
+  it("lists deployment entries before user entries and adds layers from the library (#4242)", async () => {
+    const { host } = fakeHost();
+    const api = createAppAPI(engineRef(), host);
+    const existingId = api.addGeoJsonLayer("Top layer", {
+      type: "FeatureCollection",
+      features: [],
+    });
+
+    useAppStore.getState().setDeploymentLayerLibrary(
+      [
+        {
+          id: "deployment:protected-areas",
+          name: "Protected areas",
+          addedAt: "",
+          layerType: "pmtiles",
+          source: {
+            type: "vector",
+            tileType: "vector",
+            url: "https://tiles.example.org/protected-areas.pmtiles",
+            sourceLayers: ["protected_areas"],
+            attribution: "Example Agency",
+          },
+          style: { ...DEFAULT_LAYER_STYLE, fillColor: "#2e7d32" },
+          opacity: 0.9,
+          metadata: { sourceKind: "pmtiles-url", tileType: "vector" },
+          popup: { titleField: "name" },
+          capabilities: { export: false },
+        },
+      ],
+      "loaded",
+    );
+    useAppStore.getState().setLayerLibrary([
+      {
+        id: "user-cities",
+        name: "Saved cities",
+        addedAt: "2026-12-21T00:00:00Z",
+        layerType: "geojson",
+        source: { data: "https://example.org/cities.geojson" },
+        style: { ...DEFAULT_LAYER_STYLE },
+        opacity: 1,
+        metadata: {},
+      },
+      {
+        id: "user-local-only",
+        name: "Huge local file",
+        addedAt: "2026-12-21T00:00:00Z",
+        layerType: "geojson",
+        source: {},
+        style: { ...DEFAULT_LAYER_STYLE },
+        opacity: 1,
+        metadata: {},
+        sourcePath: "/data/huge.geojson",
+        needsLocalFile: true,
+      },
+    ]);
+
+    try {
+      const items = (await api.listLayerLibrary?.()) ?? [];
+      assert.deepEqual(
+        items.map((item) => [item.id, item.origin]),
+        [
+          ["deployment:protected-areas", "deployment"],
+          ["user-cities", "user"],
+          ["user-local-only", "user"],
+        ],
+      );
+      // Returned items are deep copies.
+      items[0].name = "Mutated";
+      assert.equal(useAppStore.getState().deploymentLayerLibrary[0]?.name, "Protected areas");
+
+      const addedId = await api.addLayerFromLibrary?.("deployment:protected-areas", {
+        beforeLayerId: existingId,
+        headers: { Authorization: "Bearer tok-1" },
+      });
+      assert.ok(addedId);
+      const layers = useAppStore.getState().layers;
+      const addedLayer = layers.find((l) => l.id === addedId);
+      assert.ok(addedLayer);
+      assert.equal(addedLayer.name, "Protected areas");
+      assert.deepEqual(addedLayer.capabilities, { export: false });
+      assert.equal(addedLayer.popup?.titleField, "name");
+      assert.equal(addedLayer.source.attribution, "Example Agency");
+      assert.equal(addedLayer.metadata.externalNativeLayer, true);
+      assert.ok(
+        Array.isArray(addedLayer.metadata.nativeLayerIds) &&
+          addedLayer.metadata.nativeLayerIds.length === 3,
+      );
+      // Inserted directly beneath existingId; the store lists layers bottom to top.
+      assert.equal(
+        layers.findIndex((l) => l.id === addedId),
+        layers.findIndex((l) => l.id === existingId) - 1,
+      );
+      assert.deepEqual(tileRequestHeadersFor("https://tiles.example.org/protected-areas.pmtiles"), {
+        Authorization: "Bearer tok-1",
+      });
+
+      // Headers that have no request to go with are refused before the add.
+      const countBefore = useAppStore.getState().layers.length;
+      await assert.rejects(
+        () =>
+          api.addLayerFromLibrary?.("user-cities", { headers: { "X-Key": "k" } }) ??
+          Promise.resolve(""),
+        /needs an entry with a tile or archive URL/i,
+      );
+      assert.equal(useAppStore.getState().layers.length, countBefore);
+
+      await assert.rejects(
+        () => api.addLayerFromLibrary?.("no-such-entry") ?? Promise.resolve(""),
+        /unknown layer library entry/i,
+      );
+      const stale = api.addLayerFromLibrary?.("user-cities") ?? Promise.resolve("");
+      useAppStore.setState((state) => ({ projectGeneration: state.projectGeneration + 1 }));
+      await assert.rejects(stale, /project changed/i);
+      await assert.rejects(
+        () => api.addLayerFromLibrary?.("user-local-only") ?? Promise.resolve(""),
+        /requires a local file/i,
+      );
+    } finally {
+      useAppStore.getState().setDeploymentLayerLibrary([], "idle", null);
+      useAppStore.getState().setLayerLibrary([]);
+    }
   });
 });

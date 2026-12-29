@@ -76,9 +76,14 @@ writer wins on that one value. A layer's `geojson` FeatureCollection is stored
 feature by feature (`meta`, `features` keyed by a generated key, and an `order`
 array), so concurrent edits to different features of one layer merge too, and
 editing one feature of a large layer sends a few hundred bytes rather than the
-layer. Each feature is one value, though: two people editing the same feature
-at once (even different attributes of it) resolve to one of the two edits. A
-delete wins over a concurrent edit of the deleted layer or feature.
+layer. Each feature is one value, though, so two people editing the same
+feature at once (even different attributes of it) is a conflict. The document
+records each feature's revisions, so a concurrent edit to the same feature, or
+an edit racing a delete of that feature, is flagged as a conflict: both
+versions are preserved (with their authors, except that a version written by a
+snapshot-fallback peer shows an unknown participant), the live feature is
+provisional until resolved (edits made while partitioned may already show one
+of the versions, or the delete), and a participant chooses which version wins.
 
 `ProjectDoc.write(project, origin)` diffs a whole project against the document
 and records only the differences in one transaction tagged with `origin`;
@@ -87,29 +92,48 @@ update touched. `createLocalUndoManager` gives each participant a
 `Y.UndoManager` that records only that participant's own transactions, so
 undoing never reverts a collaborator's edit.
 
-Updates travel as base64 in JSON frames. `splitUpdate` cuts an update larger
-than `MAX_UPDATE_CHUNK_BYTES` (512 KiB) into numbered chunks and
-`UpdateAssembler` rebuilds it on the far side, so a project well beyond the
-snapshot cap syncs without any single WebSocket message nearing a platform
-limit.
+Updates travel either as base64 in JSON frames (`crdt-v1`) or as raw binary
+WebSocket frames (`crdt-bin-v1`, defined in `packages/collab-core/src/crdt-binary.ts`),
+saving ~25% wire bandwidth by avoiding base64 expansion. `splitUpdate` /
+`splitUpdateBytes` cut an update larger than `MAX_UPDATE_CHUNK_BYTES` (512 KiB)
+into numbered chunks and `UpdateAssembler` rebuilds it on the far side, so a
+project well beyond the snapshot cap syncs without any single WebSocket message
+nearing a platform limit.
 
 ### Op-level sync over the relays
 
-Both relays keep each session's authoritative document in a `RelayDoc`
-(`packages/collab-core/src/crdt-relay.ts`, `@geolibre/collab-core/crdt-relay`):
+Both relays share one runtime-agnostic `CollabSessionController`
+(`packages/collab-core/src/session-controller.ts`) and keep each session's
+authoritative document in a `RelayDoc` (`packages/collab-core/src/crdt-relay.ts`,
+`@geolibre/collab-core/crdt-relay`):
 
-1. A client that speaks the protocol joins with `features: ["crdt-v1"]`. The
-   relay answers every join with `features: ["crdt-v1"]` in `welcome`, and for
-   such a client leaves `welcome.snapshot` null.
-2. The client sends `doc-sync { stateVector }` (its Yjs state vector, base64,
-   `""` when empty). The relay replies with the updates the client lacks as
-   `doc-update` frames, then `doc-synced { stateVector, rev }` with its own
-   vector, from which the client computes and sends whatever the relay lacks.
-   A reconnecting client keeps its document, so edits made while offline
-   reach the session on the next sync.
-3. Each local change is one `doc-update { update, chunk? }`. The relay applies
-   it to its document, stores it, and fans it out to the other op-level
-   clients as `doc-update { update, chunk?, origin, rev }`.
+1. A client that speaks op-level sync joins with `features: ["crdt-v1"]`, or
+   `features: ["crdt-v1", "crdt-bin-v1"]` to opt into binary Yjs framing. The
+   relay answers with `features: ["crdt-v1"]` (or `["crdt-v1", "crdt-bin-v1"]`
+   when binary framing was negotiated) in `welcome`, and leaves `welcome.snapshot`
+   null.
+2. The client sends `doc-sync` (as a JSON `{ type: "doc-sync", stateVector }`
+   frame or a `crdt-bin-v1` binary type `3` frame carrying the raw state vector).
+   The relay replies with the updates the client lacks followed by `doc-synced`
+   (matching the request's framing), from which the client computes and sends
+   whatever the relay lacks. A reconnecting client keeps its document, so edits
+   made while offline reach the session on the next sync.
+3. Each local change is one `doc-update` (JSON `{ update, chunk? }` or binary
+   `crdt-bin-v1` type `1`). The relay applies it to its document, stores it, and
+   fans it out to each peer in that peer's negotiated format: binary `crdt-bin-v1`
+   type `2` frames to binary peers, JSON `doc-update` frames to JSON CRDT peers,
+   and whole `snapshot` frames to legacy snapshot peers.
+
+**Binary frame layout (`crdt-bin-v1`).** Every binary WebSocket frame starts
+with an 8-byte header: 4-byte ASCII magic `"GLCB"` (`0x47 0x4c 0x43 0x42`),
+version `0x01`, frame type (`1` = client `doc-update`, `2` = server
+`doc-update`, `3` = client `doc-sync`, `4` = server `doc-synced`), flags bitmask
+(`0x01` = chunk header present), and a reserved zero byte. Multi-byte integers
+are big-endian; server frames carry `rev` (`u32`) and (for `doc-update`) a
+length-prefixed UTF-8 `origin` before the optional chunk header and raw Yjs
+payload bytes. All binary frames pass through the same `SessionEngine` size
+caps, join/negotiation checks, permissions, locked-layer reverts, and protected
+field guards as JSON frames.
 
 The relay enforces the same rules as for snapshots. An update from a
 participant who cannot edit is refused with `error: forbidden`. An update from
@@ -157,7 +181,7 @@ Client → server:
 
 | type | payload | notes |
 | --- | --- | --- |
-| `join` | `displayName, color, hostToken?, inviteToken?, identityToken?, features?` | first frame after connect; the relay assigns the `clientId` (returned in `welcome`); `features: ["crdt-v1"]` opts into op-level sync |
+| `join` | `displayName, color, hostToken?, inviteToken?, identityToken?, features?` | first frame after connect; the relay assigns the `clientId` (returned in `welcome`); `features: ["crdt-v1", "crdt-bin-v1"]` opts into op-level sync and binary Yjs framing |
 | `doc-sync` | `stateVector` | op-level clients: ask for the document updates this client lacks |
 | `doc-update` | `update, chunk?` | op-level clients: one Yjs update (or one chunk of it); co-editors only |
 | `snapshot` | `project, rev` | a debounced project push; co-editors only |
@@ -553,9 +577,12 @@ environment. Until that env var is set, the feature stays dark.
 ## Limitations / v2
 
 - **Conflict granularity**: concurrent edits merge per property and per
-  feature. Two people changing the *same* property (or the same feature) at
-  once still resolve to one of the two values, and arrays other than a
-  layer's features (layer groups, bookmarks, widgets) are single values.
+  feature. Two people changing the *same* property at once still resolve to
+  one of the two values, and arrays other than a layer's features (layer
+  groups, bookmarks, widgets) are single values. Concurrent edits to the same
+  feature are flagged for a participant to resolve instead, with the live
+  value provisional until then (op-level sessions only; the snapshot fallback
+  keeps last-write-wins).
 - **Payload size**: op-level sessions are bounded by `COLLAB_MAX_DOC_BYTES`
   (32 MiB by default) rather than the 10 MB frame cap. Clients on the
   snapshot fallback are still bound by `COLLAB_MAX_SNAPSHOT_BYTES` and stop

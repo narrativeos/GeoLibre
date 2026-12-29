@@ -112,16 +112,19 @@ so and skips the relay; the table notes those cases.
 | OGC API Processes | `demo.pygeoapi.io` is the prefilled demo endpoint, contacted only after Retrieve processes or Run. Users can enter another server; advertised execution/result links may name other hosts. Inputs are sent only by the explicit Run action. | All | Direct (same-origin development proxy during local development) |
 | Basemap picker and Basemaps plugin | CARTO (`basemaps.cartocdn.com`), Esri (`server.arcgisonline.com`, `services.arcgisonline.com`), EOX (`tiles.maps.eox.at`), USGS (`basemap.nationalmap.gov`), NASA GIBS, OpenStreetMap, Protomaps, Mapbox, MapTiler, Stadia, TomTom, HERE, Amazon Location, Tianditu, Google, swisstopo, BKG, Waymarked Trails, OpenRailwayMap. OpenFreeMap is the default basemap (see above). Opening the Basemaps panel loads a thumbnail per visible row, which contacts many of these hosts before the user picks one. Keyed providers receive the key the user or build supplies. | All | Direct |
 | Print Layout overview map | OpenFreeMap styles, tiles, and glyphs (default hosts above), or `tile.openstreetmap.org` when the OpenStreetMap overview basemap is selected. Enabling the overview loads a separate basemap for the print preview and export. | All | Direct |
+| Coordinate system explorer globe | `tile.openstreetmap.org`, when the user selects a system that has an area-of-use box and WebGL is available. The globe draws the box over OpenStreetMap tiles, so the request carries the user's IP address. Without a network or WebGL the box is still listed as text. | All | Direct |
 | Other planetary basemaps | USGS Astrogeology WMS (`planetarymaps.usgs.gov`) for Mercury, Venus, the Galilean moons, Titan, Pluto, and Charon, reprojected to Web Mercator in the app. Only when the user selects one of those bodies. | All | Direct |
 | Regional basemaps (China) | Amap (`webst01.is.autonavi.com`, `wprd01.is.autonavi.com`) and Tencent (`rt0.map.gtimg.com`). Only when the user selects one, or opens a project that selected one. | All | Direct |
-| Place search and reverse geocoding | Nominatim (`nominatim.openstreetmap.org`) by default; Pelias (`api.geocode.earth`), ArcGIS (`geocode.arcgis.com`), Mapbox, Google (`maps.googleapis.com`), and CartoCiudad (`www.cartociudad.es`) when configured. The query text or clicked point is sent. Reverse geocoding asks for consent first. | All | Direct |
+| Place search and reverse geocoding | Nominatim (`nominatim.openstreetmap.org`) by default; Pelias (`api.geocode.earth`), ArcGIS (`geocode.arcgis.com`), Mapbox, Mapricot (`api.mapricot.com`), Google (`maps.googleapis.com`), and CartoCiudad (`www.cartociudad.es`) when configured. The query text or clicked point is sent. Reverse geocoding asks for consent first. | All | Direct |
 | Routing, isochrones, drive and walk time | `valhalla1.openstreetmap.de` (FOSSGIS Valhalla), or `VITE_ROUTING_ENDPOINT`. The Directions plugin uses `router.project-osrm.org` and asks for consent first. | All | Direct |
 | Pointer elevation readout, elevation profile | `api.open-meteo.com` when 3D terrain has no sample. The status-bar readout is off by default and asks for consent first. | All | Direct |
+| Route Animation flight plan | `api.open-meteo.com`, with the points of the planned path, when 3D terrain is on and the map is zoomed out below zoom 11 (Earth only). | All | Direct |
 | 3D terrain | `s3.amazonaws.com/elevation-tiles-prod` (Terrarium and GeoTIFF tiles); ArcGIS renderer uses `elevation3d.arcgis.com`. | All | Direct |
 | Place info cards | `<lang>.wikipedia.org` (geosearch and page summary) after a one-time consent notice. | All | Direct |
 | Administrative boundaries | `www.geoboundaries.org`, `media.githubusercontent.com` | All | Direct |
 | Model Builder samples | `assets.geolibre.app` (the sample `.model.json` files and vector sample data) and `data.source.coop` (the sample DEM). Only when the user picks a sample. | All | Direct |
 | Add Data menus | Starter services and prefilled examples point at public hosts such as `tile.openstreetmap.org`, `ahocevar.com`, `earthquake.usgs.gov`, `*.nationalmap.gov`, `wms.gebco.net`, `api.pdok.nl`, `csw.open.canada.ca`, `sdi.eea.europa.eu`, `www.mrlc.gov`, and `data.source.coop`. Nothing is fetched until the user connects. Full list: `apps/geolibre-desktop/src/components/layout/add-data/constants.ts` and `service-library.ts`. | All | Direct |
+| Google Sheets (Delimited Text Layer) | `docs.google.com`, which sends the rows from a host under `googleusercontent.com`. A sheet that is not shared leads to Google's sign-in page (`accounts.google.com`) instead, which GeoLibre cannot read. Only for a sheet whose link the user adds, and again when its layer is refreshed. | All | Direct |
 | AI assistant | The provider the user configures: Google Gemini (`generativelanguage.googleapis.com`), Anthropic (`api.anthropic.com`), OpenAI (`api.openai.com`), OpenRouter (`openrouter.ai`), Vercel AI Gateway (`ai-gateway.vercel.sh`), Amazon Bedrock (`bedrock-runtime.<region>.amazonaws.com`), a local Ollama, or any OpenAI-compatible URL. Web search uses `api.duckduckgo.com` or Tavily (`api.tavily.com`) when enabled. Or the operator's `/ai` proxy (see `ai.geolibre.app` above). | All | Direct, or the operator's proxy |
 | Cesium renderer (3D globe) | Cesium ion (`api.cesium.com`, `assets.ion.cesium.com`) when a token is set; `tile.openstreetmap.org` as the keyless fallback imagery. Google Photorealistic 3D Tiles use `tile.googleapis.com` with a Google Maps key. | All | Direct |
 | Mapbox renderer | `api.mapbox.com` (Mapbox GL JS from Mapbox's CDN, styles, and tiles) with the user's token. | All | Direct |
@@ -159,7 +162,7 @@ under `packages/plugins/src/plugins/`.
 | Earthdata GIS | `gis.earthdata.nasa.gov` | Direct |
 | Earth Engine, GeoAgent | Google hosts listed under Earth Engine above; GeoAgent also calls the LLM provider the user configures | Direct |
 | EnviroAtlas | `enviroatlas.epa.gov` | Direct |
-| Historical Imagery (Esri Wayback) | `s3-us-west-2.amazonaws.com/config.maptiles.arcgis.com`, `wayback.maptiles.arcgis.com` | Direct |
+| Historical Imagery (Esri Wayback) | `s3-us-west-2.amazonaws.com/config.maptiles.arcgis.com`, `wayback.maptiles.arcgis.com`, `metadata.maptiles.arcgis.com` | Direct |
 | FEMA flood hazard | `hazards.fema.gov` | Direct |
 | DuckDB | `data.source.coop` (sample database), `extensions.duckdb.org`, `cdn.jsdelivr.net` (the plugin's own DuckDB engine) | Direct |
 | Fields of the World | `data.source.coop` | Direct |
@@ -193,7 +196,7 @@ under `packages/plugins/src/plugins/`.
 | Tennessee, US Federal, US State, and US Local GIS | `www.arcgis.com/sharing/rest` for search, the feature service hosts it returns, and `api.us.socrata.com` plus the dataset domain for Socrata portals. About 240 portals in `us-*-gis-catalogs.ts`; their portal URLs are links only. | Direct |
 | Timelapse | `tiles.maps.eox.at`, `gibs.earthdata.nasa.gov` | Direct |
 | USGS DEM | `tnmaccess.nationalmap.gov`, `carto.nationalmap.gov`, and the download URLs it returns | Direct |
-| USGS LiDAR | `index.nationalmap.gov`, `raw.githubusercontent.com`, `planetarycomputer.microsoft.com` | Direct |
+| USGS LiDAR | `index.nationalmap.gov`, `raw.githubusercontent.com`, `planetarycomputer.microsoft.com`, `usalidar.io` (Download Clipped COPC: order, status, and download; on desktop the order and status calls use the native HTTP client) | Direct |
 | USGS NLDI | `api.water.usgs.gov` | Direct |
 | Vantor Open Data | `vantor-opendata.s3.amazonaws.com` | Direct |
 

@@ -5,7 +5,11 @@
  */
 
 import { useAppStore } from "@geolibre/core";
-import { openArcGISOutboxSession, type ArcGISOutboxSession } from "@geolibre/plugins/arcgis-layer";
+import {
+  keepArcGISLoad,
+  openArcGISOutboxSession,
+  type ArcGISOutboxSession,
+} from "@geolibre/plugins/arcgis-layer";
 import {
   createArcGISSyncAdapter,
   readFailure,
@@ -18,7 +22,7 @@ import {
   setGeoLensSaveHandler,
 } from "@geolibre/plugins/geolens-edit-bridge";
 import i18n from "../../i18n";
-import { writeVectorToSource } from "@geolibre/processing";
+import { writeVectorToSource } from "@geolibre/processing/sidecar-client";
 import { readLocalFileBytes } from "../file-io/local-fs";
 import { isTauri } from "../is-tauri";
 import { startGeoLibreSidecar } from "../sidecar";
@@ -73,6 +77,7 @@ export function ensureEditSyncBackends(): void {
         getLayer: (id) => useAppStore.getState().layers.find((layer) => layer.id === id),
         updateLayer: (id, patch) => useAppStore.getState().updateLayer(id, patch),
         session,
+        keepLoad: keepArcGISLoad,
       });
     },
     // Never keep a token-bearing session past its attempt.

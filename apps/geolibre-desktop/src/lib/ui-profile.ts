@@ -162,6 +162,12 @@ export const DATA_SOURCE_CATALOG: readonly DataSourceCatalogEntry[] = [
     labelKey: "toolbar.layerType.deckglViz",
     tier: "advanced",
   },
+  {
+    id: "streaming",
+    section: "webServices",
+    labelKey: "toolbar.layerType.streaming",
+    tier: "advanced",
+  },
   // Cloud formats
   { id: "geoparquet", section: "cloud", labelKey: "toolbar.item.geoparquetLayer", tier: "basic" },
   {
@@ -230,6 +236,12 @@ export const DATA_SOURCE_CATALOG: readonly DataSourceCatalogEntry[] = [
     id: "iceberg",
     section: "databases",
     labelKey: "toolbar.layerType.iceberg",
+    tier: "advanced",
+  },
+  {
+    id: "warehouse",
+    section: "databases",
+    labelKey: "toolbar.layerType.warehouse",
     tier: "advanced",
   },
 ];
@@ -332,6 +344,12 @@ export interface MenuItemCatalogEntry {
 export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
   // Project
   { id: "project.new", menuId: "project", labelKey: "toolbar.item.newEllipsis", tier: "basic" },
+  {
+    id: "project.newWindow",
+    menuId: "project",
+    labelKey: "toolbar.item.newWindow",
+    tier: "basic",
+  },
   { id: "project.openFrom", menuId: "project", labelKey: "toolbar.item.openFrom", tier: "basic" },
   {
     id: "project.openRecent",
@@ -445,6 +463,12 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     tier: "advanced",
   },
   {
+    id: "project.offlineDataPackage",
+    menuId: "project",
+    labelKey: "toolbar.item.offlineDataPackageEllipsis",
+    tier: "advanced",
+  },
+  {
     id: "project.storymap",
     menuId: "project",
     labelKey: "toolbar.item.storymapEllipsis",
@@ -493,6 +517,12 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     id: "edit.pinToCompare",
     menuId: "edit",
     labelKey: "toolbar.item.pinToCompare",
+    tier: "intermediate",
+  },
+  {
+    id: "edit.findSimilar",
+    menuId: "edit",
+    labelKey: "toolbar.item.findSimilarEllipsis",
     tier: "intermediate",
   },
   {

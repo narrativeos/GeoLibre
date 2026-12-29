@@ -1,8 +1,12 @@
 import {
   effectiveLayerRenderState,
   explainS3ReadError,
+  getActiveMapCrsInfo,
   isMapClickClaimed,
+  MAP_CRS_CHANGE_EVENT,
+  parseCrsTransformMetadata,
   resolveReadableUrl,
+  type GeoLibreLayer,
   shouldZoomToNewLayers,
   styleValue,
   useAppStore,
@@ -10,6 +14,7 @@ import {
   patchJpegCogSource,
 } from "@geolibre/core";
 import type { Layer } from "@deck.gl/core";
+import type { Map as MapLibreMap } from "maplibre-gl";
 import type { Map as MapboxMap } from "mapbox-gl";
 import type {
   RasterControl,
@@ -22,14 +27,26 @@ import type {
   RenderEngine,
 } from "maplibre-gl-raster";
 import type { GeoLibreAppAPI, GeoLibreCogRenderEngine, GeoLibreMapControlPosition } from "../types";
-import { ensureMercatorProjection } from "./map-projection-utils";
+import { ensureMercatorProjection, isCustomMapLibreProjection } from "./map-projection-utils";
+import {
+  patchCogSourceForCustomCrs,
+  type ReprojectableCogModule,
+  type ReprojectableCogSource,
+} from "./cog-crs-reproject";
 import {
   ensureSharedDeckOverlay,
   onSharedDeckDevice,
   setSharedDeckLayers,
 } from "./shared-deck-overlay";
 import {
+  clearAllDeferredRasterLayerIds,
+  clearDeferredRasterLayerId,
+  isLocalScopeDeniedError,
   isRasterControlStoreLayer,
+  isRasterLayerDeferred,
+  markRasterLayersDeferred,
+  markRasterLayersRestorePending,
+  rememberInitialRasterMetadata,
   rememberLocalRasterPath,
   rememberControlRasterRenderState,
   rendersNativeMapLibreLayer,
@@ -38,16 +55,25 @@ import {
   savedRasterState,
   setTransientRasterVisibility,
   syncRasterLayersToStoreWithOptions,
+  unmarkRasterLayersRestorePending,
   unwireRasterStoreSync,
   wireRasterStoreSync,
 } from "./raster-layer-sync";
+export { clearAllDeferredRasterLayerIds } from "./raster-layer-sync";
 import { rasterMosaicFile, rasterMosaicOf } from "./raster-mosaic-manifest";
 import {
+  EMBEDDED_RASTER_KEY,
+  embeddedRasterFile,
+  MAX_EMBEDDED_RASTER_BYTES,
+} from "./raster-project-data";
+import {
   activateRasterClassification,
+  attachPaneRasterClassification,
   disposeAllRasterClassification,
   disposeRasterClassification,
 } from "./raster-symbology-texture";
 import { disposeAllPaletteLegends, disposePaletteLegend } from "./raster-palette";
+import { paneRenderEngine, type MountedPaneRasterControl } from "./pane-raster-mirror";
 import { isNonTiledRasterError } from "./non-tiled-raster-error";
 import { needsOverviewsToDrawZoomedOut, readRasterPyramidShape } from "./overviewless-raster";
 import { readableStacLayerHref } from "./stac-signing";
@@ -167,6 +193,9 @@ type MapControlHost = {
 };
 type MapboxOverlayConstructor = new (props: Record<string, unknown>) => OverlayLike;
 type RasterLayerManagerInternals = {
+  _rebuild?: () => void;
+  _cogEngine?: { sync: (layers: []) => void } | null;
+  _titilerEngine?: { sync: (layers: []) => void } | null;
   // Comparison-mirror readiness reads the real MapboxOverlay. The main-map
   // shared-overlay proxy need not expose these fields. Verified with 0.14.11.
   _overlay?: {
@@ -516,6 +545,12 @@ export async function addRasterToMap(
      */
     id?: string;
     /**
+     * Extra non-control metadata merged onto the store layer when it is first
+     * created (e.g. viewshed provenance and processing-output flags), so the
+     * initial store snapshot already carries it atomically.
+     */
+    metadata?: Record<string, unknown>;
+    /**
      * Checked before the raster is added to the map and the store, and again
      * once its header has loaded. An add aborted before that point adds
      * nothing; one aborted while the header loads has already listed the
@@ -560,6 +595,7 @@ export async function addRasterToMap(
   // The project this raster joins; a failure below cleans up only while it is
   // still open.
   const loadCount = useAppStore.getState().projectLoadCount;
+  if (options.metadata) rememberInitialRasterMetadata(rasterId, options.metadata);
   let id: string;
   try {
     id = await addRasterSource(control, readable, { ...options, id: rasterId });
@@ -580,6 +616,8 @@ export async function addRasterToMap(
     throw typeof source === "string"
       ? await explainS3ReadError(source, error, app.translate)
       : error;
+  } finally {
+    if (options.metadata) rememberInitialRasterMetadata(rasterId, undefined);
   }
   // Cancelled while the header loaded. The raster is already in the control
   // (and, through the rasteradd sync, the store), so an add that rejects must
@@ -632,7 +670,14 @@ export async function setRasterRenderEngine(
 ): Promise<void> {
   const control = await ensureRasterControl(app);
   if (!control) throw new Error("The raster control could not be initialized.");
-  if (control.getEngine() !== engine) control.setEngine(engine);
+  if (control.getEngine() !== engine) {
+    control.setEngine(engine);
+    if (control.getEngine() !== engine) {
+      throw new Error(
+        `Raster render engine "${engine}" is not supported while a custom map CRS is active.`,
+      );
+    }
+  }
 }
 
 /**
@@ -782,6 +827,7 @@ export function getRasterLoadState(layerId: string) {
 }
 
 export function closeRasterLayerPanel(app: GeoLibreAppAPI): void {
+  clearAllDeferredRasterLayerIds();
   panelOpenedInGeneration = null;
   if (restorePanelExpandTimeout !== null) {
     window.clearTimeout(restorePanelExpandTimeout);
@@ -872,10 +918,25 @@ export function readRasterWindow(
  *
  * @param app - The GeoLibre app API.
  */
-export function restoreRasterLayers(app: GeoLibreAppAPI): void {
+export function restoreRasterLayers(
+  app: GeoLibreAppAPI,
+  options?: {
+    /** Local raster paths awaiting user folder re-authorization; keep those layers in the store. */
+    skipPaths?: ReadonlySet<string>;
+    /** When set, replay only local rasters whose `metadata.localFilePath` is in this set. */
+    onlyPaths?: ReadonlySet<string>;
+    /** Called when reading a local raster hits a native filesystem-scope denial (e.g. symlink target outside pinned folder). */
+    onScopeDenied?: (paths: string[]) => void;
+  },
+): void {
+  const skipPaths = options?.skipPaths;
+  const onlyPaths = options?.onlyPaths;
+  const onScopeDenied = options?.onScopeDenied;
   if (drawsCogNatively(app)) {
     void import("./native-raster-import")
-      .then(({ restoreNativeRasterFiles }) => restoreNativeRasterFiles(localRasterFileReader))
+      .then(({ restoreNativeRasterFiles }) =>
+        restoreNativeRasterFiles(localRasterFileReader, skipPaths, onlyPaths, onScopeDenied),
+      )
       .then(reportUnrestorableRasters)
       .catch(console.error);
     return;
@@ -885,160 +946,300 @@ export function restoreRasterLayers(app: GeoLibreAppAPI): void {
 
   // The project this restore replays; a report for an older one is dropped.
   const restoreGeneration = useAppStore.getState().projectGeneration;
-  void (async () => {
-    const control = await ensureRasterControl(app);
-    if (!control) return;
+  // Protect ALL unmounted raster records owned by this full restore BEFORE
+  // `ensureRasterControl` begins awaiting async control/WASM setup, so a
+  // concurrent targeted `onlyPaths` restore that completes during that window
+  // cannot prune unrelated unmounted rasters out of the store. Uses a unique
+  // ownership token released on every exit path in `finally`.
+  const pendingRestoreIds = onlyPaths
+    ? []
+    : useAppStore
+        .getState()
+        .layers.filter(
+          (layer) => isRasterControlStoreLayer(layer) && !rasterControl?.getRaster(layer.id),
+        )
+        .map((layer) => layer.id);
+  let pendingRestoreToken: symbol | null =
+    pendingRestoreIds.length > 0 ? markRasterLayersRestorePending(pendingRestoreIds) : null;
 
-    // Read every local raster off disk BEFORE the suspension block below, so
-    // the replay stays synchronous. An await inside it would end the window
-    // early, and the next control event would then prune the not-yet-replayed
-    // layers out of the store.
-    const localFiles = await readLocalRasterFiles(control);
-    const remoteSources = new Map(
-      await Promise.all(
+  void (async () => {
+    try {
+      const control = await ensureRasterControl(app);
+      if (!control) return;
+      // Read every local raster off disk BEFORE the suspension block below, so
+      // the replay stays synchronous. An await inside it would end the window
+      // early, and the next control event would then prune the not-yet-replayed
+      // layers out of the store.
+      const scopeDeniedByLayer = new Map<string, string>();
+      const { files: localFiles, embeddedFiles } = await readLocalRasterFiles(
+        control,
+        skipPaths,
+        onlyPaths,
+        scopeDeniedByLayer,
+      );
+      // When replaying only newly authorized local paths (`onlyPaths`), skip
+      // resolving remote S3/STAC URLs so unrelated remote rasters never delay
+      // local TIFF recovery.
+      const remoteSources = onlyPaths
+        ? new Map<string, { sourceUrl: string; href: string }>()
+        : new Map(
+            await Promise.all(
+              useAppStore
+                .getState()
+                .layers.filter(isRasterControlStoreLayer)
+                .flatMap((layer) => {
+                  const url =
+                    typeof layer.source.url === "string" && layer.source.url
+                      ? layer.source.url
+                      : undefined;
+                  return url
+                    ? [
+                        readableStacLayerHref(layer, url)
+                          // An `s3://` source (or a private bucket's object URL) is
+                          // signed afresh on every load; the saved URL holds no
+                          // signature.
+                          .then((href) =>
+                            resolveReadableUrl(href).catch((error: unknown) => {
+                              // One bucket's missing credentials must not stop the
+                              // other rasters from restoring.
+                              console.error(
+                                `[GeoLibre] Could not sign S3 raster "${layer.name}"`,
+                                error,
+                              );
+                              return href;
+                            }),
+                          )
+                          .then((href) => [layer.id, { sourceUrl: url, href }] as const),
+                      ]
+                    : [];
+                }),
+            ),
+          );
+
+      // Drop a stale restore if the control was torn down or another project was
+      // loaded while local files or remote URLs were resolving.
+      if (
+        control !== rasterControl ||
+        useAppStore.getState().projectGeneration !== restoreGeneration
+      ) {
+        return;
+      }
+
+      // Re-read the store after the await: the project may have changed while
+      // the control class was loading.
+      const storeLayerIds = new Set(
         useAppStore
           .getState()
           .layers.filter(isRasterControlStoreLayer)
-          .flatMap((layer) => {
-            const url =
-              typeof layer.source.url === "string" && layer.source.url
-                ? layer.source.url
-                : undefined;
-            return url
-              ? [
-                  readableStacLayerHref(layer, url)
-                    // An `s3://` source (or a private bucket's object URL) is
-                    // signed afresh on every load; the saved URL holds no
-                    // signature.
-                    .then((href) =>
-                      resolveReadableUrl(href).catch((error: unknown) => {
-                        // One bucket's missing credentials must not stop the
-                        // other rasters from restoring.
-                        console.error(`[GeoLibre] Could not sign S3 raster "${layer.name}"`, error);
-                        return href;
-                      }),
-                    )
-                    .then((href) => [layer.id, { sourceUrl: url, href }] as const),
-                ]
-              : [];
-          }),
-      ),
-    );
-
-    // Drop a stale restore if the control was torn down or another project was
-    // loaded while local files or remote URLs were resolving.
-    if (
-      control !== rasterControl ||
-      useAppStore.getState().projectGeneration !== restoreGeneration
-    ) {
-      return;
-    }
-
-    // Re-read the store after the await: the project may have changed while
-    // the control class was loading.
-    const storeLayerIds = new Set(
-      useAppStore
-        .getState()
-        .layers.filter(isRasterControlStoreLayer)
-        .map((layer) => layer.id),
-    );
-
-    const pending: Promise<unknown>[] = [];
-    const unrestorable: string[] = [];
-    const panelCollapsed = rasterPanelCollapsedFromLayers(useAppStore.getState().layers);
-    // The suspension covers the synchronous events fired inside this block:
-    // removeRaster's rasterremove, and the rasteradd each addRaster emits
-    // before it awaits the GeoTIFF header (without it, the first rasteradd
-    // sync would prune store layers not yet replayed). The rasterchange
-    // events that follow header loads land after this window and sync
-    // incrementally; the Promise.allSettled pass below settles the rest.
-    runWithRasterStoreSyncSuspended(() => {
-      // Isolated so a DOM error from the panel-state restore cannot abort
-      // the raster replay below.
-      try {
-        // The user opened the panel after this project loaded, so their choice
-        // is newer than the saved state; leave the panel as they left it.
-        if (panelOpenedInGeneration !== useAppStore.getState().projectGeneration) {
-          applyRestoredRasterPanelState(control, panelCollapsed);
-        }
-      } catch (error) {
-        console.error("[GeoLibre] Failed to restore raster panel state", error);
-      }
-
-      for (const info of control.getRasters()) {
-        if (!storeLayerIds.has(info.id)) control.removeRaster(info.id);
-      }
-
-      // Built once here rather than handed to effectiveLayerRenderState as an
-      // array, which would rebuild it for every grouped raster in the loop.
-      const restoredGroups = new Map(
-        useAppStore.getState().layerGroups.map((group) => [group.id, group] as const),
+          .map((layer) => layer.id),
       );
-      for (const layer of useAppStore.getState().layers) {
-        if (!isRasterControlStoreLayer(layer)) continue;
-        if (control.getRaster(layer.id)) continue;
 
-        const storedUrl =
-          typeof layer.source.url === "string" && layer.source.url ? layer.source.url : undefined;
-        const resolvedSource = remoteSources.get(layer.id);
-        const url =
-          resolvedSource && resolvedSource.sourceUrl === storedUrl
-            ? resolvedSource.href
-            : storedUrl;
-        // A local file that was re-read above replays from its bytes; the
-        // control re-derives its own blob URL from the File, as on a fresh add.
-        const source = url ?? localFiles.get(layer.id);
-        if (!source) {
-          // The host turns these into an in-app notice after the replay.
-          unrestorable.push(layer.name);
-          console.info(
-            `[GeoLibre] Raster layer "${layer.name}" came from a local file and cannot be restored from the saved project.`,
-          );
-          // removeLayer fires the store subscriber synchronously; the
-          // suspension guard keeps it from echoing back at the control.
-          useAppStore.getState().removeLayer(layer.id);
-          continue;
+      const pending: Promise<unknown>[] = [];
+      const unrestorable: string[] = [];
+      const panelCollapsed = rasterPanelCollapsedFromLayers(useAppStore.getState().layers);
+      // The suspension covers the synchronous events fired inside this block:
+      // removeRaster's rasterremove, and the rasteradd each addRaster emits
+      // before it awaits the GeoTIFF header (without it, the first rasteradd
+      // sync would prune store layers not yet replayed). The rasterchange
+      // events that follow header loads land after this window and sync
+      // incrementally; the Promise.allSettled pass below settles the rest.
+      runWithRasterStoreSyncSuspended(() => {
+        // Isolated so a DOM error from the panel-state restore cannot abort
+        // the raster replay below.
+        try {
+          // The user opened the panel after this project loaded, so their choice
+          // is newer than the saved state; leave the panel as they left it.
+          if (panelOpenedInGeneration !== useAppStore.getState().projectGeneration) {
+            applyRestoredRasterPanelState(control, panelCollapsed);
+          }
+        } catch (error) {
+          console.error("[GeoLibre] Failed to restore raster panel state", error);
         }
 
-        // A parent group's visibility/opacity never touch the child layer's
-        // own fields, so replay the folded values — otherwise a project saved
-        // with a hidden group reopens with its rasters painted on the map.
-        // Recorded so the first control event after the restore reads them as
-        // this replay's echo rather than as a control-side edit.
-        const effective = effectiveLayerRenderState(layer, restoredGroups);
-        rememberControlRasterRenderState(layer.id, effective);
+        for (const info of control.getRasters()) {
+          if (!storeLayerIds.has(info.id)) control.removeRaster(info.id);
+        }
 
-        pending.push(
-          control
-            .addRaster(source, {
-              id: layer.id,
-              name: layer.name,
-              state: {
-                ...savedRasterState(layer),
-                opacity: effective.opacity,
-                visible: effective.visible,
-                // The zoom range lives on layer.style (the shared Style-panel
-                // control), not in metadata.rasterState, so it is replayed here
-                // to survive a project reload / map reinitialisation.
-                minZoom: styleValue(layer.style, "minZoom"),
-                maxZoom: styleValue(layer.style, "maxZoom"),
-              },
-              zoomTo: false,
-            })
-            .catch((error) => {
-              console.error(`[GeoLibre] Failed to restore raster layer "${layer.name}"`, error);
-              // A re-read local file that no longer opens is reported with the
-              // dropped ones; a remote failure is not a local-raster problem.
-              if (url === undefined) unrestorable.push(layer.name);
-            }),
+        // Built once here rather than handed to effectiveLayerRenderState as an
+        // array, which would rebuild it for every grouped raster in the loop.
+        const restoredGroups = new Map(
+          useAppStore.getState().layerGroups.map((group) => [group.id, group] as const),
         );
-      }
-    });
+        for (const layer of useAppStore.getState().layers) {
+          if (!isRasterControlStoreLayer(layer)) continue;
+          if (control.getRaster(layer.id)) continue;
+          if (onlyPaths) {
+            const localPath = layer.metadata.localFilePath;
+            if (typeof localPath !== "string" || !onlyPaths.has(localPath)) continue;
+          } else if (isRasterLayerDeferred(layer.id)) {
+            // Preserve still-deferred local rasters during same-project replays
+            // (for example when My Data re-adds another raster).
+            continue;
+          }
 
-    // Each addRaster syncs on its own events too, but those run while other
-    // restores may still be loading; this final pass settles the store once
-    // every raster has either loaded or failed.
-    void Promise.allSettled(pending).then(() => {
+          const storedUrl =
+            typeof layer.source.url === "string" && layer.source.url ? layer.source.url : undefined;
+          const resolvedSource = remoteSources.get(layer.id);
+          const url =
+            resolvedSource && resolvedSource.sourceUrl === storedUrl
+              ? resolvedSource.href
+              : storedUrl;
+          // A local file that was re-read above replays from its bytes; the
+          // control re-derives its own blob URL from the File, as on a fresh add.
+          const source = url ?? localFiles.get(layer.id);
+          if (!source) {
+            const localPath = layer.metadata.localFilePath;
+            if (
+              (skipPaths && typeof localPath === "string" && skipPaths.has(localPath)) ||
+              scopeDeniedByLayer.has(layer.id)
+            ) {
+              // Keep unauthorized local rasters (including symlinked TIFFs
+              // rejected by Rust's canonical scope check) in the store until
+              // the user grants folder access via the re-authorization toast.
+              markRasterLayersDeferred([layer.id]);
+              continue;
+            }
+            clearDeferredRasterLayerId(layer.id);
+            // The host turns these into an in-app notice after the replay.
+            unrestorable.push(layer.name);
+            console.info(
+              `[GeoLibre] Raster layer "${layer.name}" came from a local file and cannot be restored from the saved project.`,
+            );
+            // removeLayer fires the store subscriber synchronously; the
+            // suspension guard keeps it from echoing back at the control.
+            useAppStore.getState().removeLayer(layer.id);
+            continue;
+          }
+
+          // A parent group's visibility/opacity never touch the child layer's
+          // own fields, so replay the folded values; otherwise a project saved
+          // with a hidden group reopens with its rasters painted on the map.
+          // Recorded so the first control event after the restore reads them as
+          // this replay's echo rather than as a control-side edit.
+          clearDeferredRasterLayerId(layer.id);
+          const effective = effectiveLayerRenderState(layer, restoredGroups);
+          rememberControlRasterRenderState(layer.id, effective);
+
+          const savedCrsRecord = parseCrsTransformMetadata(layer.metadata);
+          const restoreSource = source;
+          const layerId = layer.id;
+
+          // Call `control.addRaster` synchronously inside `runWithRasterStoreSyncSuspended`
+          // so its synchronous `rasteradd` event lands inside the suspension window and
+          // never prunes not-yet-replayed rasters.
+          pending.push(
+            control
+              .addRaster(restoreSource, {
+                id: layerId,
+                name: layer.name,
+                state: {
+                  ...savedRasterState(layer),
+                  opacity: effective.opacity,
+                  visible: effective.visible,
+                  // The zoom range lives on layer.style (the shared Style-panel
+                  // control), not in metadata.rasterState, so it is replayed here
+                  // to survive a project reload / map reinitialisation.
+                  minZoom: styleValue(layer.style, "minZoom"),
+                  maxZoom: styleValue(layer.style, "maxZoom"),
+                },
+                zoomTo: false,
+              })
+              .then(async () => {
+                const bytesUrl = control.getRaster(layerId)?.source;
+                const current = useAppStore.getState();
+                const liveLayer = current.layers.find((candidate) => candidate.id === layerId);
+                const attachment = layer.metadata[EMBEDDED_RASTER_KEY];
+                if (
+                  bytesUrl?.kind === "file" &&
+                  restoreSource instanceof File &&
+                  embeddedFiles.has(restoreSource) &&
+                  control === rasterControl &&
+                  current.projectGeneration === restoreGeneration &&
+                  typeof attachment === "string" &&
+                  liveLayer &&
+                  liveLayer.metadata[EMBEDDED_RASTER_KEY] === attachment &&
+                  liveLayer.metadata.localBytesUrl !== bytesUrl.objectUrl
+                ) {
+                  current.updateLayer(layerId, {
+                    metadata: { ...liveLayer.metadata, localBytesUrl: bytesUrl.objectUrl },
+                  });
+                }
+                // If a saved raster (Web File, Desktop local URL, or remote URL)
+                // was replaced with a different CRS while the project was closed,
+                // drop the stale approval record so Layer Metadata does not
+                // present an outdated decision.
+                if (
+                  !savedCrsRecord ||
+                  control !== rasterControl ||
+                  useAppStore.getState().projectGeneration !== restoreGeneration
+                ) {
+                  return;
+                }
+                let objectUrl: string | null = null;
+                try {
+                  const inspectUrl =
+                    restoreSource instanceof File
+                      ? ((objectUrl = URL.createObjectURL(restoreSource)), objectUrl)
+                      : typeof restoreSource === "string" &&
+                          /^(?:https?:|blob:|asset:)/i.test(restoreSource)
+                        ? restoreSource
+                        : null;
+                  if (!inspectUrl) return;
+                  const { loadGeoTIFF, summarizeGeoTIFF } = await import("maplibre-gl-raster");
+                  const summary = summarizeGeoTIFF(await loadGeoTIFF(inspectUrl));
+                  if (
+                    control !== rasterControl ||
+                    useAppStore.getState().projectGeneration !== restoreGeneration
+                  ) {
+                    return;
+                  }
+                  const liveCrs =
+                    summary.crs.code !== null
+                      ? `EPSG:${summary.crs.code}`
+                      : summary.crs.label &&
+                          /^(?:EPSG\s*:\s*\d+|urn:ogc:def:crs:|(?:PROJCS|GEOGCS|PROJCRS|GEOGCRS|GEODCRS)\s*[[(])|(?:^|\s)\+proj=/i.test(
+                            summary.crs.label.trim(),
+                          )
+                        ? summary.crs.label.trim()
+                        : null;
+                  if (
+                    liveCrs &&
+                    liveCrs.replace(/\s+/g, "").toUpperCase() !==
+                      savedCrsRecord.sourceCrs.replace(/\s+/g, "").toUpperCase()
+                  ) {
+                    const current = useAppStore
+                      .getState()
+                      .layers.find((candidate) => candidate.id === layerId);
+                    if (current) {
+                      const nextMeta = { ...current.metadata };
+                      delete nextMeta.crsTransform;
+                      useAppStore.getState().updateLayer(layerId, { metadata: nextMeta });
+                    }
+                  }
+                } catch {
+                  // Best-effort verification; keep restored layer regardless.
+                } finally {
+                  if (objectUrl) URL.revokeObjectURL(objectUrl);
+                }
+              })
+              .catch((error) => {
+                console.error(`[GeoLibre] Failed to restore raster layer "${layer.name}"`, error);
+                // A re-read local file that no longer opens is reported with the
+                // dropped ones; a remote failure is not a local-raster problem.
+                if (url === undefined) unrestorable.push(layer.name);
+              }),
+          );
+        }
+      });
+
+      // Each addRaster syncs on its own events too, but those run while other
+      // restores may still be loading; this final pass settles the store once
+      // every raster has either loaded or failed.
+      await Promise.allSettled(pending);
+      if (pendingRestoreToken !== null) {
+        unmarkRasterLayersRestorePending(pendingRestoreToken);
+        pendingRestoreToken = null;
+      }
       // After every replay settled, so local files that failed to load are
       // included. Not once the control or the project was replaced
       // mid-restore: the names would describe a project that is gone.
@@ -1047,6 +1248,24 @@ export function restoreRasterLayers(app: GeoLibreAppAPI): void {
         useAppStore.getState().projectGeneration === restoreGeneration
       ) {
         reportUnrestorableRasters(unrestorable);
+        if (scopeDeniedByLayer.size > 0) {
+          const liveLayers = useAppStore.getState().layers;
+          const activeDeniedPaths = Array.from(
+            new Set(
+              Array.from(scopeDeniedByLayer.entries())
+                .filter(([layerId, path]) =>
+                  liveLayers.some(
+                    (candidate) =>
+                      candidate.id === layerId && candidate.metadata.localFilePath === path,
+                  ),
+                )
+                .map(([, path]) => path),
+            ),
+          );
+          if (activeDeniedPaths.length > 0) {
+            onScopeDenied?.(activeDeniedPaths);
+          }
+        }
       }
       // Defer one task so this sync runs after the deferred panel expand in
       // applyRestoredRasterPanelState: with no pending rasters, allSettled
@@ -1057,12 +1276,24 @@ export function restoreRasterLayers(app: GeoLibreAppAPI): void {
       // timers fire FIFO -- revisit if applyRestoredRasterPanelState ever
       // becomes async.
       window.setTimeout(() => {
-        // A control torn down mid-restore (map reinitialisation) must not
-        // let this stale callback rewrite layers owned by its successor.
-        if (control !== rasterControl) return;
+        // A control torn down mid-restore or a newer project opening must not
+        // let this stale callback rewrite or prune layers owned by its successor.
+        if (
+          control !== rasterControl ||
+          useAppStore.getState().projectGeneration !== restoreGeneration
+        ) {
+          return;
+        }
         syncRasterLayersToStoreForRuntime(control);
       }, 0);
-    });
+    } finally {
+      // Ensure early returns (stale generation / torn-down control) and thrown
+      // errors release only this restore's own ownership token.
+      if (pendingRestoreToken !== null) {
+        unmarkRasterLayersRestorePending(pendingRestoreToken);
+        pendingRestoreToken = null;
+      }
+    }
   })().catch((error) => {
     console.error("[GeoLibre] Failed to restore raster layers", error);
   });
@@ -1080,19 +1311,39 @@ export function restoreRasterLayers(app: GeoLibreAppAPI): void {
  * @param control - The mounted raster control.
  * @returns The re-read files, by store layer id.
  */
-async function readLocalRasterFiles(control: RasterControl): Promise<Map<string, File | string>> {
+async function readLocalRasterFiles(
+  control: RasterControl,
+  skipPaths?: ReadonlySet<string>,
+  onlyPaths?: ReadonlySet<string>,
+  scopeDeniedByLayer?: Map<string, string>,
+): Promise<{ files: Map<string, File | string>; embeddedFiles: Set<File> }> {
   const files = new Map<string, File | string>();
+  const embeddedFiles = new Set<File>();
   const reader = localRasterFileReader;
+  let remainingEmbeddedBytes = MAX_EMBEDDED_RASTER_BYTES;
 
   for (const layer of useAppStore.getState().layers) {
     if (!isRasterControlStoreLayer(layer)) continue;
     if (control.getRaster(layer.id)) continue;
     if (typeof layer.source.url === "string" && layer.source.url) continue;
+    if (onlyPaths) {
+      const localPath = layer.metadata.localFilePath;
+      if (typeof localPath !== "string" || !onlyPaths.has(localPath)) continue;
+    } else if (isRasterLayerDeferred(layer.id)) {
+      continue;
+    }
     // A virtual mosaic replays from its saved tile list. It has to be a File: the control tells a
     // mosaic from a GeoTIFF by name, which a blob URL does not have.
     const mosaic = rasterMosaicOf(layer.metadata);
     if (mosaic) {
       files.set(layer.id, rasterMosaicFile(mosaic));
+      continue;
+    }
+    const embedded = embeddedRasterFile(layer, remainingEmbeddedBytes);
+    if (embedded) {
+      files.set(layer.id, embedded);
+      embeddedFiles.add(embedded);
+      remainingEmbeddedBytes -= embedded.size;
       continue;
     }
     const bytesUrl = layer.metadata.localBytesUrl;
@@ -1102,6 +1353,7 @@ async function readLocalRasterFiles(control: RasterControl): Promise<Map<string,
     }
     const path = layer.metadata.localFilePath;
     if (!reader || typeof path !== "string" || !path) continue;
+    if (skipPaths?.has(path)) continue;
 
     try {
       files.set(layer.id, await reader(path));
@@ -1110,13 +1362,16 @@ async function readLocalRasterFiles(control: RasterControl): Promise<Map<string,
       // the raster would become unrestorable again.
       rememberLocalRasterPath(layer.id, path);
     } catch (error) {
+      if (isLocalScopeDeniedError(error)) {
+        scopeDeniedByLayer?.set(layer.id, path);
+      }
       console.warn(
         `[GeoLibre] Could not re-read raster layer "${layer.name}" from "${path}".`,
         error,
       );
     }
   }
-  return files;
+  return { files, embeddedFiles };
 }
 
 async function ensureRasterControl(app: GeoLibreAppAPI): Promise<RasterControl | null> {
@@ -1144,6 +1399,7 @@ async function ensureRasterControl(app: GeoLibreAppAPI): Promise<RasterControl |
     // button the user never asked for. openRasterLayerPanel shows it.
     await patchTauriRasterOverlayFactory(rasterControl);
     patchCogTilerJpegTables(rasterControl);
+    guardCustomProjectionEngineSwitch(rasterControl);
     defaultRasterZoomToPreference(rasterControl);
     await warmTauriWasmEngine(rasterControl);
     // On web the control renders interleaved, which shares deck.gl's per-map
@@ -1167,6 +1423,116 @@ async function ensureRasterControl(app: GeoLibreAppAPI): Promise<RasterControl |
   }
 
   return rasterControl;
+}
+
+// What each split-view pane's engine depends on besides its layers: the main
+// control's engine and TiTiler server. Run when that control changes or goes.
+const paneEngineUpdates = new Set<() => void>();
+
+function updatePaneEngines(): void {
+  for (const update of paneEngineUpdates) update();
+}
+
+/**
+ * Mount a hidden raster control on a secondary split-view pane. It gets the
+ * decoding, reprojection and symbology patches of the main control but none of
+ * its store sync, so a pane can only follow the project, never edit it.
+ *
+ * @param map - The pane's map.
+ * @returns The control, and the functions that switch its engine and remove it.
+ */
+export async function mountPaneRasterControl(map: MapLibreMap): Promise<MountedPaneRasterControl> {
+  const RasterControlClass = await getRasterControlClass();
+  const control = new RasterControlClass({
+    ...(defaultEpsgResolver ? { epsgResolver: datumShiftEpsgResolver(defaultEpsgResolver()) } : {}),
+    collapsed: true,
+    // Local, and drawable on any projection. Others go through setEngine below.
+    engine: "cog-tiler-wasm",
+    interleaved: !isTauriRuntime(),
+  });
+  // As on the main map: deck.gl's COG tiles cannot draw on MapLibre's globe.
+  for (const event of ["rasteradd", "rasterchange"] as const) {
+    control.on(event, () => {
+      if (rendersNativeMapLibreLayer(control.getEngine())) return;
+      if (control.getRasters().length > 0) ensureMercatorProjection(control.getMap());
+    });
+  }
+  map.addControl(control);
+  const container = control.getContainer();
+  if (container) container.style.display = "none";
+  // The inspector would open a second pixel popup on the pane's clicks.
+  control.setInspectorClickFilter(() => false);
+  const detachClassification = attachPaneRasterClassification(control);
+  let requestedEngine: RenderEngine = "cog-tiler-wasm";
+  const updateEngine = () => {
+    const engine = paneRenderEngine(
+      requestedEngine,
+      rasterControl?.getEngine(),
+      Boolean(getActiveMapCrsInfo(map)) || isCustomMapLibreProjection(map),
+    );
+    // Before the switch, so no raster is sent to the default server first.
+    if (engine === "titiler" && rasterControl) {
+      control.setTitilerEndpoint(rasterControl.getTitilerEndpoint());
+    }
+    if (control.getEngine() === engine) return;
+    control.setEngine(engine);
+    // Upstream clears the engine it leaves but not that engine's layer list, so
+    // the next style change would draw the old raster over the new one.
+    const manager = (control as unknown as RasterControlInternals)._layerManager;
+    if (engine !== "cog-tiler-wasm") manager?._cogEngine?.sync([]);
+    if (engine !== "titiler") manager?._titilerEngine?.sync([]);
+  };
+  // The deck.gl overlay picks its globe or flat view when its layers are set.
+  // The switch to mercator above can land later, once the pane's style settles,
+  // so set them again or the raster stays blank.
+  const onProjectionChange = () => {
+    updateEngine();
+    if (rendersNativeMapLibreLayer(control.getEngine())) return;
+    (control as unknown as RasterControlInternals)._layerManager?._rebuild?.();
+  };
+  map.on("projectiontransition", onProjectionChange);
+  window.addEventListener(MAP_CRS_CHANGE_EVENT, updateEngine);
+  paneEngineUpdates.add(updateEngine);
+  const remove = () => {
+    paneEngineUpdates.delete(updateEngine);
+    window.removeEventListener(MAP_CRS_CHANGE_EVENT, updateEngine);
+    map.off("projectiontransition", onProjectionChange);
+    detachClassification();
+    (
+      control as unknown as { _geolibreCustomCrsListenerDispose?: () => void }
+    )._geolibreCustomCrsListenerDispose?.();
+    try {
+      map.removeControl(control);
+    } catch (error) {
+      // The pane's map may already be gone.
+      console.debug("[GeoLibre] pane raster control removal", error);
+    }
+  };
+  try {
+    await patchTauriRasterOverlayFactory(control);
+  } catch (error) {
+    remove();
+    throw error;
+  }
+  patchCogTilerJpegTables(control);
+  guardCustomProjectionEngineSwitch(control);
+  const setEngine = (engine: RenderEngine) => {
+    requestedEngine = engine;
+    updateEngine();
+  };
+  return { control, setEngine, remove };
+}
+
+/**
+ * The address a split-view pane reads a remote raster from: signed afresh, as
+ * in {@link restoreRasterLayers}, because the store never holds a signature.
+ *
+ * @param layer - The raster's store layer.
+ * @param url - The layer's stored URL.
+ */
+export async function readablePaneRasterUrl(layer: GeoLibreLayer, url: string): Promise<string> {
+  const href = await readableStacLayerHref(layer, url);
+  return resolveReadableUrl(href);
 }
 
 /**
@@ -1209,10 +1575,105 @@ function patchCogTilerJpegTables(control: RasterControl): void {
     await configureLercWasmUrl(module);
     return {
       ...module,
-      openCog: async (input: unknown) => patchJpegCogSource(await module.openCog(input)),
+      openCog: async (input: unknown) => {
+        const opened = patchJpegCogSource(await module.openCog(input));
+        return patchCogSourceForCustomCrs(
+          opened as ReprojectableCogSource,
+          module as ReprojectableCogModule,
+          () => getActiveMapCrsInfo(control.getMap()),
+        );
+      },
     };
   };
   deps.geolibreJpegTablesPatched = true;
+}
+
+let warnedMissingRasterEngineGuard = false;
+
+/**
+ * Prevent switching to the deck.gl GPU raster engine while a custom MapLibre
+ * projection (e.g. EPSG:2056) is active, since `@deck.gl/mapbox` throws
+ * `Unsupported projection` on non-Mercator/Globe projections.
+ */
+function guardCustomProjectionEngineSwitch(control: RasterControl): void {
+  const mutable = control as unknown as {
+    setEngine: (engine: RenderEngine) => void;
+    _geolibreCustomCrsEngineGuarded?: boolean;
+    _layerManager?: {
+      setEngine?: (engine: RenderEngine) => void;
+      _geolibreCustomCrsEngineGuarded?: boolean;
+    };
+  };
+
+  const guard = (
+    target: {
+      setEngine?: (engine: RenderEngine) => void;
+      _geolibreCustomCrsEngineGuarded?: boolean;
+    },
+    bindTarget: unknown,
+    label: string,
+  ) => {
+    if (target._geolibreCustomCrsEngineGuarded) return;
+    if (!target.setEngine) {
+      if (!warnedMissingRasterEngineGuard) {
+        warnedMissingRasterEngineGuard = true;
+        console.warn(
+          `[GeoLibre] RasterControl.${label}.setEngine is unavailable; custom-CRS engine guard could not attach.`,
+        );
+      }
+      return;
+    }
+    const originalSetEngine = target.setEngine.bind(bindTarget);
+    target.setEngine = (engine: RenderEngine) => {
+      if (engine === "maplibre-gl-raster" && isCustomMapLibreProjection(control.getMap())) {
+        console.warn(
+          "[GeoLibre] Deck.gl GPU raster rendering is not supported on a custom MapLibre CRS; keeping cog-tiler-wasm.",
+        );
+        if (control.getEngine() !== "cog-tiler-wasm") {
+          originalSetEngine("cog-tiler-wasm");
+        }
+        return;
+      }
+      originalSetEngine(engine);
+    };
+    target._geolibreCustomCrsEngineGuarded = true;
+  };
+
+  guard(mutable, control, "control");
+  // The RasterControl panel invokes `_layerManager.setEngine` directly.
+  if (mutable._layerManager) {
+    guard(mutable._layerManager, mutable._layerManager, "_layerManager");
+  } else if (!warnedMissingRasterEngineGuard) {
+    warnedMissingRasterEngineGuard = true;
+    console.warn(
+      "[GeoLibre] RasterControl._layerManager is unavailable; custom-CRS engine guard could not attach.",
+    );
+  }
+  // If the user switches from Web Mercator to a custom CRS while the GPU engine
+  // is active, drop back to `cog-tiler-wasm` so deck.gl does not throw. Store a
+  // disposer on the control so `patchRasterControlOnRemove` unregisters it on
+  // teardown without retaining removed controls.
+  if (typeof window !== "undefined") {
+    const crsGuardTarget = control as unknown as {
+      _geolibreCustomCrsListenerDispose?: () => void;
+    };
+    if (!crsGuardTarget._geolibreCustomCrsListenerDispose) {
+      const onMapCrsChange = () => {
+        const map = control.getMap();
+        if (
+          control.getEngine() === "maplibre-gl-raster" &&
+          (Boolean(getActiveMapCrsInfo(map)) || isCustomMapLibreProjection(map))
+        ) {
+          control.setEngine("cog-tiler-wasm");
+        }
+      };
+      window.addEventListener(MAP_CRS_CHANGE_EVENT, onMapCrsChange);
+      crsGuardTarget._geolibreCustomCrsListenerDispose = () => {
+        window.removeEventListener(MAP_CRS_CHANGE_EVENT, onMapCrsChange);
+        crsGuardTarget._geolibreCustomCrsListenerDispose = undefined;
+      };
+    }
+  }
 }
 
 /**
@@ -1346,10 +1807,22 @@ function createRasterControl(
   // would add header requests to every remote add, with no timeout, and the
   // Tauri build reads remote headers through its own commands.
   control.on("rasteradd", (event) => {
-    if (!event.layerId || !overviewlessRasterHandler) return;
+    if (!event.layerId) return;
+    const addedInfo = control.getRaster(event.layerId);
+    if (
+      addedInfo &&
+      getActiveMapCrsInfo(control.getMap()) &&
+      (Boolean(addedInfo.memberUrls) ||
+        (addedInfo.source.kind === "file" && /\.json$/i.test(addedInfo.source.fileName)))
+    ) {
+      console.warn(
+        `[GeoLibre] Multi-COG mosaic "${addedInfo.name}" requires the default Web Mercator projection and cannot be reprojected onto a custom map CRS.`,
+      );
+    }
+    if (!overviewlessRasterHandler) return;
     if (control.getEngine() !== "cog-tiler-wasm") return;
     const layerId = event.layerId;
-    const info = control.getRaster(layerId);
+    const info = addedInfo;
     if (!info || info.memberUrls || info.source.kind !== "file") return;
     // A mosaic's file is a tile list, not a GeoTIFF with overviews to check.
     if (/\.json$/i.test(info.source.fileName)) return;
@@ -1456,6 +1929,8 @@ function createRasterControl(
   };
   control.on("expand", panelStateSyncHandler);
   control.on("collapse", panelStateSyncHandler);
+  // Emitted for an engine or TiTiler server change, among others.
+  control.on("rasterchange", updatePaneEngines);
   wireRasterStoreSync(control);
   patchRasterControlOnRemove(control, panelStateSyncHandler);
 
@@ -1522,6 +1997,10 @@ async function patchTauriRasterOverlayFactory(control: RasterControl): Promise<v
  */
 async function warmTauriWasmEngine(control: RasterControl): Promise<void> {
   if (!isTauriRuntime() || control.getEngine() !== "cog-tiler-wasm") return;
+  // `@deck.gl/mapbox` throws `Unsupported projection` on custom MapLibre
+  // projections (e.g. EPSG:2056); skip the GPU engine warmup there so
+  // `ensureRasterControl` and `restoreRasterLayers` never fail.
+  if (isCustomMapLibreProjection(control.getMap())) return;
 
   const manager = (control as unknown as RasterControlInternals)._layerManager;
   if (!manager) return;
@@ -1532,6 +2011,8 @@ async function warmTauriWasmEngine(control: RasterControl): Promise<void> {
     while (!manager._device && performance.now() < deadline) {
       await new Promise<void>((resolve) => window.setTimeout(resolve, 16));
     }
+  } catch (error) {
+    console.warn("[GeoLibre] Skipping Tauri raster GPU warmup:", error);
   } finally {
     control.setEngine("cog-tiler-wasm");
   }
@@ -1655,7 +2136,18 @@ function patchRasterControlOnRemove(
 ): void {
   const originalOnRemove = control.onRemove.bind(control);
   control.onRemove = () => {
+    const fileUrls = new Map(
+      control
+        .getRasters()
+        .flatMap(({ id, source }) =>
+          source.kind === "file" ? [[id, source.objectUrl] as const] : [],
+        ),
+    );
     originalOnRemove();
+    const crsGuardTarget = control as unknown as {
+      _geolibreCustomCrsListenerDispose?: () => void;
+    };
+    crsGuardTarget._geolibreCustomCrsListenerDispose?.();
     if (rasterControl !== control) return;
     // Symmetric with unwireRasterStoreSync below: a removed control must
     // not keep syncing panel state if a stale reference toggles it.
@@ -1666,6 +2158,25 @@ function patchRasterControlOnRemove(
       restorePanelExpandTimeout = null;
     }
     unwireRasterStoreSync();
+    // The control revokes these URLs on removal. An embedded raster can be
+    // replayed by the next renderer from its attachment.
+    useAppStore.setState((state) => {
+      let changed = false;
+      const layers = state.layers.map((layer) => {
+        const url = fileUrls.get(layer.id);
+        if (
+          !url ||
+          layer.metadata.localBytesUrl !== url ||
+          typeof layer.metadata[EMBEDDED_RASTER_KEY] !== "string"
+        ) {
+          return layer;
+        }
+        const { localBytesUrl: _revoked, ...metadata } = layer.metadata;
+        changed = true;
+        return { ...layer, metadata };
+      });
+      return changed ? { layers } : state;
+    });
     disposeAllRasterClassification();
     disposeAllPaletteLegends();
     // A control torn down mid-restore must not leave its successor
@@ -1677,6 +2188,7 @@ function patchRasterControlOnRemove(
     rasterControl = null;
     rasterControlMounted = false;
     rasterHostApp = null;
+    updatePaneEngines();
   };
 }
 

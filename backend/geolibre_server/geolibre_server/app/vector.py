@@ -37,7 +37,7 @@ from pydantic import BaseModel
 from geolibre_server import vector_ops
 from geolibre_server.vector_ops import VectorInputTooLarge
 
-from .conversion import _is_within_roots
+from .fs_sandbox import validate_write_path
 
 router = APIRouter(prefix="/vector", tags=["vector"])
 logger = logging.getLogger(__name__)
@@ -133,45 +133,8 @@ def vector_run(request: VectorToolRequest):
 
 
 def _validate_write_path(path: str) -> Path:
-    """Validate and normalize a write-back target path.
-
-    Write-back overwrites an existing local source file, so the path must already
-    exist, be writable, carry a supported extension, and — when the conversion
-    allowlist is configured — live under an allowed root.
-
-    Args:
-        path: The absolute local file path persisted on the layer's ``sourcePath``.
-
-    Returns:
-        The resolved, canonical target path.
-
-    Raises:
-        HTTPException: The path is empty, an unsupported format, missing, not
-            writable, or outside the allowlisted roots.
-    """
-    if not path or not path.strip():
-        raise HTTPException(status_code=400, detail="path is required")
-    target = Path(path).expanduser()
-    resolved = target.resolve()
-    # Confine writes (and the temp files beside the target) to the allowlisted
-    # roots BEFORE checking existence so callers cannot probe files outside
-    # GEOLIBRE_CONVERSION_ROOTS, and validate the extension on the resolved path
-    # so a symlink cannot bypass the format check.
-    if not _is_within_roots(resolved):
-        raise HTTPException(
-            status_code=403,
-            detail="Path is outside the allowed directories",
-        )
-    if resolved.suffix.lower() not in _WRITABLE_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Write-back is not supported for '{resolved.suffix}' files yet.",
-        )
-    if not resolved.is_file():
-        raise HTTPException(status_code=400, detail=f"Source file not found: {path}")
-    if not os.access(resolved, os.W_OK):
-        raise HTTPException(status_code=403, detail=f"Source file is not writable: {path}")
-    return resolved
+    """Validate and normalize a write-back target path."""
+    return validate_write_path(path, allowed_extensions=_WRITABLE_EXTENSIONS)
 
 
 def _build_wgs84_gdf(geojson: dict) -> Any:
@@ -378,92 +341,97 @@ def _write_shapefile(target: Path, geojson: dict) -> int:
                     lock_path = _shapefile_flock_path(resolved_target)
                     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
                     fd = os.open(lock_path, flags, 0o600)
-                    lock_file = os.fdopen(fd, "a+b")
+                    try:
+                        lock_file = os.fdopen(fd, "a+b")
+                    except BaseException:
+                        os.close(fd)
+                        raise
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             except OSError:
                 if lock_file is not None:
                     lock_file.close()
                     lock_file = None
 
-            # Discover existing sibling components case-insensitively so datasets
-            # with mixed-case stems or extensions (e.g. `foo.shp` + `Foo.DBF`) are
-            # backed up and replaced in place on case-sensitive filesystems. First
-            # reject ambiguous families where multiple distinct `.shp` primaries
-            # share the same lowercase stem (e.g. `roads.shp` and `Roads.shp`) so
-            # we can never overwrite or delete another dataset's components.
-            all_exts = {*_SHAPEFILE_SIDECARS, *_SHAPEFILE_STALE_INDEXES}
-            target_stem_lower = target.stem.lower()
-            existing_by_ext: dict[str, list[Path]] = {}
-            for child in target.parent.iterdir():
-                if (
-                    child.stem.lower() == target_stem_lower
-                    and child.suffix.lower() in all_exts
-                    and child.is_file()
-                ):
-                    existing_by_ext.setdefault(child.suffix.lower(), []).append(child)
-            primary_shps = existing_by_ext.get(".shp", [])
-            if len(primary_shps) > 1:
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        f"Refusing to overwrite ambiguous shapefile '{target.name}': "
-                        "multiple case-variant .shp files share the same stem in this folder."
-                    ),
-                )
-
-            use_upper = target.suffix == ".SHP"
-            backups: list[tuple[Path, Path]] = []
-            created_new: list[Path] = []
             try:
-                for paths in existing_by_ext.values():
-                    for dst in paths:
-                        backup = Path(backup_dir) / dst.name
-                        shutil.copy2(dst, backup)
-                        backups.append((backup, dst))
+                # Discover existing sibling components case-insensitively so datasets
+                # with mixed-case stems or extensions (e.g. `foo.shp` + `Foo.DBF`) are
+                # backed up and replaced in place on case-sensitive filesystems. First
+                # reject ambiguous families where multiple distinct `.shp` primaries
+                # share the same lowercase stem (e.g. `roads.shp` and `Roads.shp`) so
+                # we can never overwrite or delete another dataset's components.
+                all_exts = {*_SHAPEFILE_SIDECARS, *_SHAPEFILE_STALE_INDEXES}
+                target_stem_lower = target.stem.lower()
+                existing_by_ext: dict[str, list[Path]] = {}
+                for child in target.parent.iterdir():
+                    if (
+                        child.stem.lower() == target_stem_lower
+                        and child.suffix.lower() in all_exts
+                        and child.is_file()
+                    ):
+                        existing_by_ext.setdefault(child.suffix.lower(), []).append(child)
+                primary_shps = existing_by_ext.get(".shp", [])
+                if len(primary_shps) > 1:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"Refusing to overwrite ambiguous shapefile '{target.name}': "
+                            "multiple case-variant .shp files share the same stem in this folder."
+                        ),
+                    )
 
-                for ext in _SHAPEFILE_SIDECARS:
-                    src_sidecar = tmp_shp.with_suffix(ext)
-                    if not src_sidecar.exists():
-                        continue
-                    existing_matches = existing_by_ext.get(ext, [])
-                    if ext == ".shp":
-                        dst_sidecar = target
-                    elif existing_matches:
-                        dst_sidecar = existing_matches[0]
-                    else:
-                        dst_ext = ext.upper() if use_upper else ext
-                        dst_sidecar = target.with_suffix(dst_ext)
-                    existed = dst_sidecar.exists()
-                    if existed:
-                        shutil.copymode(dst_sidecar, src_sidecar)
-                    elif target.exists():
-                        shutil.copymode(target, src_sidecar)
-                    os.replace(src_sidecar, dst_sidecar)
-                    if not existed:
-                        created_new.append(dst_sidecar)
-                    # Remove any differently-cased duplicate of the same sidecar.
-                    for dup in existing_matches:
-                        if dup != dst_sidecar and dup.exists():
-                            dup.unlink()
+                use_upper = target.suffix == ".SHP"
+                backups: list[tuple[Path, Path]] = []
+                created_new: list[Path] = []
+                try:
+                    for paths in existing_by_ext.values():
+                        for dst in paths:
+                            backup = Path(backup_dir) / dst.name
+                            shutil.copy2(dst, backup)
+                            backups.append((backup, dst))
 
-                # Invalidate obsolete spatial indexes (any casing) so GDAL does not
-                # read stale bounding trees against the newly written geometries.
-                for idx_ext in _SHAPEFILE_STALE_INDEXES:
-                    for idx_path in existing_by_ext.get(idx_ext, []):
-                        if idx_path.exists():
-                            idx_path.unlink()
-            except BaseException:
-                for backup, dst in backups:
-                    try:
-                        os.replace(backup, dst)
-                    except OSError:
-                        pass
-                for created in created_new:
-                    try:
-                        created.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                raise
+                    for ext in _SHAPEFILE_SIDECARS:
+                        src_sidecar = tmp_shp.with_suffix(ext)
+                        if not src_sidecar.exists():
+                            continue
+                        existing_matches = existing_by_ext.get(ext, [])
+                        if ext == ".shp":
+                            dst_sidecar = target
+                        elif existing_matches:
+                            dst_sidecar = existing_matches[0]
+                        else:
+                            dst_ext = ext.upper() if use_upper else ext
+                            dst_sidecar = target.with_suffix(dst_ext)
+                        existed = dst_sidecar.exists()
+                        if existed:
+                            shutil.copymode(dst_sidecar, src_sidecar)
+                        elif target.exists():
+                            shutil.copymode(target, src_sidecar)
+                        os.replace(src_sidecar, dst_sidecar)
+                        if not existed:
+                            created_new.append(dst_sidecar)
+                        # Remove any differently-cased duplicate of the same sidecar.
+                        for dup in existing_matches:
+                            if dup != dst_sidecar and dup.exists():
+                                dup.unlink()
+
+                    # Invalidate obsolete spatial indexes (any casing) so GDAL does not
+                    # read stale bounding trees against the newly written geometries.
+                    for idx_ext in _SHAPEFILE_STALE_INDEXES:
+                        for idx_path in existing_by_ext.get(idx_ext, []):
+                            if idx_path.exists():
+                                idx_path.unlink()
+                except BaseException:
+                    for backup, dst in backups:
+                        try:
+                            os.replace(backup, dst)
+                        except OSError:
+                            pass
+                    for created in created_new:
+                        try:
+                            created.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    raise
             finally:
                 if lock_file is not None:
                     try:

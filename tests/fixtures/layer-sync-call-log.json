@@ -90,6 +90,7 @@
           }
         ],
         ["getSource", "source-poly"],
+        ["on", "remove", "[function]"],
         ["setMissingStyleImageResolver", "[function]"],
         ["getLayer", "layer-poly-extrusion"],
         ["getLayer", "layer-poly-inverted-fill"],
@@ -160,6 +161,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     },
@@ -322,6 +324,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     },
@@ -484,6 +487,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     },
@@ -623,6 +627,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     },
@@ -854,6 +859,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     },
@@ -1062,6 +1068,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     },
@@ -1241,6 +1248,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     },
@@ -1376,6 +1384,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     },
@@ -1604,6 +1613,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     },
@@ -1829,6 +1839,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     },
@@ -2033,6 +2044,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     },
@@ -2215,6 +2227,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     },
@@ -2399,6 +2412,7 @@
         ["getSource", "source-poly-generator"],
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getLayer", "layer-poly-generator-circle"],
         ["getLayer", "anchor-layer"],
         [
@@ -2677,6 +2691,7 @@
           },
           "anchor-layer"
         ],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getLayer", "layer-poly-generator-circle"],
         ["removeLayer", "layer-poly-generator-circle"]
       ]
@@ -2812,6 +2827,7 @@
         ["getLayer", "layer-poly-generator-line"],
         ["removeLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"],
         ["removeSource", "source-poly-generator"]
       ]
@@ -2961,6 +2977,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     },
@@ -3111,6 +3128,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     },
@@ -3251,6 +3269,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     },
@@ -3411,6 +3430,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     },
@@ -3561,6 +3581,7 @@
         ["getLayer", "layer-poly-generator-fill"],
         ["getLayer", "layer-poly-generator-line"],
         ["getLayer", "layer-poly-generator-circle"],
+        ["getLayer", "layer-poly-generator-arrow"],
         ["getSource", "source-poly-generator"]
       ]
     }
@@ -3614,6 +3635,7 @@
           }
         ],
         ["getSource", "source-line"],
+        ["on", "remove", "[function]"],
         ["setMissingStyleImageResolver", "[function]"],
         ["getLayer", "layer-line-fill"],
         ["getLayer", "layer-line-extrusion"],
@@ -3660,6 +3682,7 @@
         ["getLayer", "layer-line-generator-fill"],
         ["getLayer", "layer-line-generator-line"],
         ["getLayer", "layer-line-generator-circle"],
+        ["getLayer", "layer-line-generator-arrow"],
         ["getSource", "source-line-generator"]
       ]
     },
@@ -3748,6 +3771,7 @@
         ["getLayer", "layer-line-generator-fill"],
         ["getLayer", "layer-line-generator-line"],
         ["getLayer", "layer-line-generator-circle"],
+        ["getLayer", "layer-line-generator-arrow"],
         ["getSource", "source-line-generator"]
       ]
     },
@@ -3905,6 +3929,7 @@
         ["getLayer", "layer-line-generator-fill"],
         ["getLayer", "layer-line-generator-line"],
         ["getLayer", "layer-line-generator-circle"],
+        ["getLayer", "layer-line-generator-arrow"],
         ["getSource", "source-line-generator"]
       ]
     },
@@ -4153,6 +4178,7 @@
           },
           "anchor-layer"
         ],
+        ["getLayer", "layer-line-generator-arrow"],
         ["getLayer", "layer-line-generator-circle"]
       ]
     },
@@ -4233,6 +4259,7 @@
         ["getLayer", "layer-line-generator-line"],
         ["removeLayer", "layer-line-generator-line"],
         ["getLayer", "layer-line-generator-circle"],
+        ["getLayer", "layer-line-generator-arrow"],
         ["getSource", "source-line-generator"],
         ["removeSource", "source-line-generator"]
       ]
@@ -4306,6 +4333,7 @@
           }
         ],
         ["getSource", "source-pts"],
+        ["on", "remove", "[function]"],
         ["setMissingStyleImageResolver", "[function]"],
         ["getLayer", "layer-pts-fill"],
         ["getLayer", "layer-pts-extrusion"],
@@ -4396,6 +4424,7 @@
         ["getLayer", "layer-pts-generator-fill"],
         ["getLayer", "layer-pts-generator-line"],
         ["getLayer", "layer-pts-generator-circle"],
+        ["getLayer", "layer-pts-generator-arrow"],
         ["getSource", "source-pts-generator"]
       ]
     },
@@ -4515,6 +4544,7 @@
         ["getLayer", "layer-pts-generator-fill"],
         ["getLayer", "layer-pts-generator-line"],
         ["getLayer", "layer-pts-generator-circle"],
+        ["getLayer", "layer-pts-generator-arrow"],
         ["getSource", "source-pts-generator"]
       ]
     },
@@ -4651,6 +4681,7 @@
         ["getLayer", "layer-pts-generator-fill"],
         ["getLayer", "layer-pts-generator-line"],
         ["getLayer", "layer-pts-generator-circle"],
+        ["getLayer", "layer-pts-generator-arrow"],
         ["getSource", "source-pts-generator"]
       ]
     },
@@ -4804,6 +4835,7 @@
         ["getLayer", "layer-pts-generator-fill"],
         ["getLayer", "layer-pts-generator-line"],
         ["getLayer", "layer-pts-generator-circle"],
+        ["getLayer", "layer-pts-generator-arrow"],
         ["getSource", "source-pts-generator"]
       ]
     },
@@ -5032,6 +5064,7 @@
         ["getLayer", "layer-pts-generator-fill"],
         ["getLayer", "layer-pts-generator-line"],
         ["getLayer", "layer-pts-generator-circle"],
+        ["getLayer", "layer-pts-generator-arrow"],
         ["getSource", "source-pts-generator"]
       ]
     },
@@ -5271,6 +5304,7 @@
         ["getLayer", "layer-pts-generator-fill"],
         ["getLayer", "layer-pts-generator-line"],
         ["getLayer", "layer-pts-generator-circle"],
+        ["getLayer", "layer-pts-generator-arrow"],
         ["getSource", "source-pts-generator"]
       ]
     },
@@ -5439,6 +5473,7 @@
         ["getLayer", "layer-pts-generator-fill"],
         ["getLayer", "layer-pts-generator-line"],
         ["getLayer", "layer-pts-generator-circle"],
+        ["getLayer", "layer-pts-generator-arrow"],
         ["getSource", "source-pts-generator"]
       ]
     },
@@ -5596,6 +5631,7 @@
         ["getLayer", "layer-pts-generator-fill"],
         ["getLayer", "layer-pts-generator-line"],
         ["getLayer", "layer-pts-generator-circle"],
+        ["getLayer", "layer-pts-generator-arrow"],
         ["getSource", "source-pts-generator"]
       ]
     },
@@ -6090,6 +6126,7 @@
           },
           "anchor-layer"
         ],
+        ["getLayer", "layer-pts-generator-arrow"],
         ["getLayer", "layer-pts-generator-circle"]
       ]
     },
@@ -6205,6 +6242,7 @@
         ["getLayer", "layer-pts-generator-line"],
         ["removeLayer", "layer-pts-generator-line"],
         ["getLayer", "layer-pts-generator-circle"],
+        ["getLayer", "layer-pts-generator-arrow"],
         ["getSource", "source-pts-generator"],
         ["removeSource", "source-pts-generator"]
       ]
@@ -6251,6 +6289,7 @@
           }
         ],
         ["getSource", "source-kml"],
+        ["on", "remove", "[function]"],
         ["setMissingStyleImageResolver", "[function]"],
         ["hasImage", "geolibre-kml-icon-02cb55dd7ef4a14c"],
         ["getLayer", "layer-kml-fill"],
@@ -6327,6 +6366,7 @@
         ["getLayer", "layer-kml-generator-fill"],
         ["getLayer", "layer-kml-generator-line"],
         ["getLayer", "layer-kml-generator-circle"],
+        ["getLayer", "layer-kml-generator-arrow"],
         ["getSource", "source-kml-generator"]
       ]
     },
@@ -6409,6 +6449,7 @@
         ["getLayer", "layer-kml-generator-fill"],
         ["getLayer", "layer-kml-generator-line"],
         ["getLayer", "layer-kml-generator-circle"],
+        ["getLayer", "layer-kml-generator-arrow"],
         ["getSource", "source-kml-generator"]
       ]
     }
@@ -6569,6 +6610,7 @@
           }
         ],
         ["getSource", "source-mix"],
+        ["on", "remove", "[function]"],
         ["setMissingStyleImageResolver", "[function]"],
         ["getLayer", "layer-mix-extrusion"],
         ["getLayer", "layer-mix-inverted-fill"],
@@ -6663,6 +6705,7 @@
         ["getLayer", "layer-mix-generator-fill"],
         ["getLayer", "layer-mix-generator-line"],
         ["getLayer", "layer-mix-generator-circle"],
+        ["getLayer", "layer-mix-generator-arrow"],
         ["getSource", "source-mix-generator"]
       ]
     },
@@ -7069,6 +7112,7 @@
         ["getLayer", "layer-mix-generator-fill"],
         ["getLayer", "layer-mix-generator-line"],
         ["getLayer", "layer-mix-generator-circle"],
+        ["getLayer", "layer-mix-generator-arrow"],
         ["getSource", "source-mix-generator"]
       ]
     },
@@ -7300,6 +7344,7 @@
         ["getLayer", "layer-mix-generator-fill"],
         ["getLayer", "layer-mix-generator-line"],
         ["getLayer", "layer-mix-generator-circle"],
+        ["getLayer", "layer-mix-generator-arrow"],
         ["getSource", "source-mix-generator"]
       ]
     },
@@ -7534,6 +7579,7 @@
         ["getLayer", "layer-mix-generator-fill"],
         ["getLayer", "layer-mix-generator-line"],
         ["getLayer", "layer-mix-generator-circle"],
+        ["getLayer", "layer-mix-generator-arrow"],
         ["getSource", "source-mix-generator"]
       ]
     },
@@ -7746,6 +7792,7 @@
         ["getLayer", "layer-mix-generator-fill"],
         ["getLayer", "layer-mix-generator-line"],
         ["getLayer", "layer-mix-generator-circle"],
+        ["getLayer", "layer-mix-generator-arrow"],
         ["getSource", "source-mix-generator"]
       ]
     }
@@ -7766,6 +7813,7 @@
             "maxzoom": 16
           }
         ],
+        ["on", "remove", "[function]"],
         ["setMissingStyleImageResolver", "[function]"],
         ["getLayer", "layer-vt-fill"],
         ["getLayer", "layer-vt-extrusion"],
@@ -7809,6 +7857,7 @@
         ["getLayer", "layer-vt-generator-fill"],
         ["getLayer", "layer-vt-generator-line"],
         ["getLayer", "layer-vt-generator-circle"],
+        ["getLayer", "layer-vt-generator-arrow"],
         ["getSource", "source-vt-generator"]
       ]
     },
@@ -7890,6 +7939,7 @@
         ["getLayer", "layer-vt-generator-fill"],
         ["getLayer", "layer-vt-generator-line"],
         ["getLayer", "layer-vt-generator-circle"],
+        ["getLayer", "layer-vt-generator-arrow"],
         ["getSource", "source-vt-generator"]
       ]
     },
@@ -8016,6 +8066,7 @@
         ["getLayer", "layer-vt-generator-fill"],
         ["getLayer", "layer-vt-generator-line"],
         ["getLayer", "layer-vt-generator-circle"],
+        ["getLayer", "layer-vt-generator-arrow"],
         ["getSource", "source-vt-generator"]
       ]
     }

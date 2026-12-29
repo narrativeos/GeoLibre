@@ -35,12 +35,14 @@ import type { AppState } from "./store/types";
 import { bindHistoryStore, createHistoryOptions } from "./store/undo-history";
 
 export type { AppState } from "./store/types";
+export type { DeploymentLayerLibraryStatus } from "./store/libraries-slice";
 export type {
   AttributeTableDrafts,
   AttributeTableDraftTarget,
   ConversionToolKind,
   NetworkToolKind,
   RasterToolKind,
+  SimilarFeaturesReference,
   StatisticsToolKind,
   VectorToolKind,
 } from "./store/ui-slice";
@@ -58,12 +60,15 @@ export {
   canRedoProjectRestore,
   canUndoProjectRestore,
   clearHistory,
+  runQuietly,
   withoutHistory,
+  type WithoutHistoryOptions,
   notifyHistoryDelegateChanged,
   redo,
   setHistoryDelegate,
   type HistoryDelegate,
   registerProjectRestoreHistory,
+  subscribeHistoryStep,
   subscribeProjectRestoreHistory,
   undo,
 } from "./store/undo-history";

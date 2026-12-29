@@ -74,7 +74,7 @@ mod live_relay {
         const UNAVAILABLE: &str = "Live MCP is only available in GeoLibre Desktop.";
 
         #[tauri::command]
-        pub(crate) fn live_relay_set_access(enabled: bool) -> Result<(), String> {
+        pub(crate) async fn live_relay_set_access(enabled: bool) -> Result<(), String> {
             // Turning it off is a no-op here; the app syncs the (default off)
             // setting at every launch and must not see an error for that.
             if enabled {
@@ -205,6 +205,16 @@ mod native_duckdb;
 #[cfg(not(feature = "native-duckdb"))]
 mod native_duckdb {
     #[tauri::command]
+    pub async fn inspect_native_vector_file_crs(
+        _path: String,
+        _layer: Option<String>,
+        _override_source_crs: Option<String>,
+        _bbox: Option<[f64; 4]>,
+    ) -> Result<Option<String>, String> {
+        Err("Native DuckDB is not enabled in this build.".to_string())
+    }
+
+    #[tauri::command]
     pub async fn count_native_vector_file_features(
         _path: String,
         _layer: Option<String>,
@@ -219,7 +229,20 @@ mod native_duckdb {
         _path: String,
         _layer: Option<String>,
         _override_source_crs: Option<String>,
+        _expected_source_crs: Option<String>,
         _bbox: Option<[f64; 4]>,
+    ) -> Result<serde_json::Value, String> {
+        Err("Native DuckDB is not enabled in this build.".to_string())
+    }
+
+    #[tauri::command]
+    pub async fn export_native_vector_file_stream(
+        _app: tauri::AppHandle,
+        _path: String,
+        _layer: Option<String>,
+        _override_source_crs: Option<String>,
+        _bbox: Option<[f64; 4]>,
+        _format: Option<String>,
     ) -> Result<serde_json::Value, String> {
         Err("Native DuckDB is not enabled in this build.".to_string())
     }
@@ -253,6 +276,7 @@ mod postgis_tiles;
 // Android (issue #1667, #3570).
 mod secure_store;
 mod sidecar;
+mod sigv4;
 
 #[cfg(not(any(feature = "mas", target_os = "ios")))]
 use earth_engine_oauth::EarthEngineOAuthState;
@@ -285,20 +309,22 @@ pub fn run() {
     let builder = tauri::Builder::default();
 
     // Windows and Linux deliver a file-association launch by starting another
-    // process with the document path in argv. Keep one workspace and forward
-    // that path to it. Register this first, as required by the plugin.
+    // process with the document path in argv. Open each delivered project in a
+    // workspace window (or focus the window that already holds it). Register
+    // this first, as required by the plugin.
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
         let paths = project_launch::project_paths_from_args(
             args.into_iter().skip(1).map(std::ffi::OsString::from),
             Path::new(&cwd),
         );
-        project_launch::enqueue_project_paths(app, paths);
-        project_launch::focus_main_window(app);
+        project_launch::handle_external_project_paths(app, paths);
     }));
 
     let builder = builder
         .manage(pending_project_paths)
+        .manage(project_launch::WindowLaunchIntents::default())
+        .manage(project_launch::OpenProjectWindows::default())
         .manage(image_scope::SelectedImagePaths::default())
         .manage(arcgis_http::ArcGISRequests::default())
         .manage(plugin_http::PluginHttpRequests::default())
@@ -347,6 +373,13 @@ pub fn run() {
                 responder,
             );
         })
+        .register_asynchronous_uri_scheme_protocol("local-media", |ctx, request, responder| {
+            local_media_protocol::handle_local_media_export_protocol(
+                ctx.app_handle().clone(),
+                request,
+                responder,
+            );
+        })
         .register_asynchronous_uri_scheme_protocol("geolibre-s3", |ctx, request, responder| {
             s3_media_protocol::handle_s3_media_protocol(
                 ctx.app_handle().clone(),
@@ -356,28 +389,6 @@ pub fn run() {
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
-        // Runs before persisted-scope's setup hook so legacy photo grants are
-        // removed before its synchronous restore can delay window creation.
-        .plugin(
-            tauri::plugin::Builder::<tauri::Wry>::new("photo-scope-cleanup")
-                .setup(|app, _api| {
-                    image_scope::prune_persisted_image_scopes(app);
-                    Ok(())
-                })
-                .build(),
-        )
-        // Must init after the fs plugin: it restores previously-granted fs
-        // scope (e.g. Browser-panel pinned folders) so they survive a restart.
-        //
-        // SECURITY / SCOPE NOTE (deliberate, maintainer-approved): this persists
-        // *every* dialog-granted fs scope for the life of the install, not just
-        // Browser-panel folder pins — "Open Vector File", "Open Raster", "Save
-        // Project As", etc. also extend fs scope to the picked path, and all of
-        // those now survive a restart. There is also no per-path "forget", so
-        // unpinning a folder in the Browser panel removes the UI pin but does
-        // not revoke its (persisted) read scope. Accepted for durable pins;
-        // revisit if a narrower per-source scope or a revoke path is wanted.
-        .plugin(tauri_plugin_persisted_scope::init())
         .plugin(tauri_plugin_geolocation::init())
         .plugin(tauri_plugin_gnss_bluetooth::init())
         .plugin(tauri_plugin_http::init())
@@ -471,6 +482,7 @@ pub fn run() {
             offline_package_commands::update_native_offline_package,
             offline_package_commands::delete_native_offline_package,
             close_oauth_popups,
+            native_duckdb::inspect_native_vector_file_crs,
             native_duckdb::count_native_vector_file_features,
             martin::ensure_martin_binary,
             guarded_http::fetch_url_bytes,
@@ -486,31 +498,46 @@ pub fn run() {
             remote_download::write_file_to_folder,
             remote_download::take_cached_download,
             aws_credentials::aws_list_profiles,
-            aws_credentials::aws_resolve_credentials,
+            aws_credentials::aws_test_credentials,
             aws_credentials::aws_sso_login_start,
             aws_credentials::aws_sso_login_poll,
             s3_media_protocol::register_s3_media_object,
             s3_media_protocol::revoke_s3_media_object,
             s3_media_protocol::clear_s3_media_objects,
+            s3_media_protocol::s3_signed_xml_request,
+            s3_media_protocol::s3_set_ambient_custom_endpoint_allowed,
+            s3_media_protocol::s3_list_ambient_custom_endpoints,
+            plugins_io::read_external_plugin_archive_manifest,
             plugins_io::install_external_plugin_archive,
             plugins_io::list_installed_plugin_archives,
             plugins_io::uninstall_external_plugin_archive,
             native_duckdb::load_native_vector_file,
             native_duckdb::load_native_vector_file_binary,
+            native_duckdb::export_native_vector_file_stream,
+            local_media_protocol::release_local_media_export,
+            local_vector_tiles::cancel_local_vector_tiles,
             desktop_updater::check_desktop_update,
             desktop_updater::install_desktop_update,
             plugins_io::load_external_plugin_bundles,
+            plugins_io::authorize_external_plugin_directory,
             plugins_io::read_external_plugin_asset,
             image_scope::pick_image_paths,
             image_scope::read_selected_image,
+            image_scope::revoke_persisted_scope_path,
+            image_scope::unrevoke_persisted_scope_path,
+            image_scope::pick_and_authorize_folder,
             deployment::read_admin_profile,
             deployment::read_deployment_policy,
             deployment::is_machine_deployment_policy,
             deployment::read_allowed_file,
             read_env_vars,
             project_launch::take_pending_project_paths,
+            project_launch::open_project_window,
+            project_launch::take_window_launch_intent,
+            project_launch::register_window_project_path,
             native_document_copies::initialize_native_document_copies,
             local_files::allow_raster_asset,
+            local_files::check_local_paths_authorized,
             local_files::sandbox_hidden_drop_paths,
             local_files::read_local_file,
             local_files::write_local_geojson_file,
@@ -566,16 +593,41 @@ pub fn run() {
             }
         })
         .on_window_event(|window, event| {
-            #[cfg(desktop)]
             if let tauri::WindowEvent::Destroyed = event {
+                secure_store::reset_read_gate(window.label());
+                project_launch::cleanup_window_state(window.app_handle(), window.label());
+                #[cfg(desktop)]
                 if let Some(relay) = window.try_state::<live_relay::commands::LiveRelayState>() {
                     relay.0.unsubscribe(window.label());
                 }
             }
-            #[cfg(mobile)]
-            let _ = (window, event);
         })
         .setup(|app| {
+            // Persisted dialog/folder grants: `tauri_plugin_persisted_scope`
+            // restores previously granted fs and asset scopes (such as pinned
+            // Browser folders) across restarts. Accepted risk: grants made via
+            // native dialogs persist until revoked. Unpinning a folder records
+            // it in `<app_data_dir>/revoked-scopes.json` and strips it from
+            // `.persisted-scope*`; `prune_persisted_image_scopes` also strips
+            // legacy photo grants and any revoked paths here BEFORE replaying
+            // scopes and BEFORE `create_main_window` creates the webview.
+            //
+            // Registered here inside `Builder::setup` (outside `PluginStore::initialize_all`,
+            // which holds `manager.plugins`) so calling `app.handle().plugin(...)`
+            // never deadlocks on Tauri's plugin mutex. If `revoked-scopes.json`
+            // hit a transient I/O error, skip registering persisted-scope for
+            // this launch so snapshots remain intact on disk without replaying
+            // unverified grants, and expose session-only status to UI commands.
+            let replay_outcome = image_scope::prune_persisted_image_scopes(app.handle());
+            app.manage(image_scope::PersistedScopeSessionState::new(replay_outcome));
+            match replay_outcome {
+                image_scope::ScopePruneOutcome::AllowReplay => {
+                    app.handle().plugin(tauri_plugin_persisted_scope::init())?;
+                }
+                image_scope::ScopePruneOutcome::SuppressReplay => {
+                    image_scope::forbid_persisted_scope_state_files(app.handle());
+                }
+            }
             #[cfg(desktop)]
             app.manage(live_relay::commands::state(app.handle()));
             create_main_window(app)?;
@@ -650,7 +702,8 @@ pub fn run() {
             take_and_drop(&jupyter.process);
         }
         // macOS delivers associated files as native open events instead
-        // of argv. Queue them through the same path as a second desktop launch.
+        // of argv. Open each delivered project in a workspace window (or focus
+        // the window that already holds it).
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Opened { urls } = event {
             let paths = project_launch::project_paths_from_args(
@@ -659,8 +712,7 @@ pub fn run() {
                     .map(std::ffi::OsString::from),
                 Path::new("/"),
             );
-            project_launch::enqueue_project_paths(app, paths);
-            project_launch::focus_main_window(app);
+            project_launch::handle_external_project_paths(app, paths);
         }
     });
 }
@@ -775,7 +827,7 @@ fn create_main_window(app: &mut tauri::App) -> tauri::Result<()> {
 }
 
 #[cfg(desktop)]
-fn create_oauth_popup_window(
+pub(crate) fn create_oauth_popup_window(
     app_handle: tauri::AppHandle,
     url: tauri::Url,
     features: tauri::webview::NewWindowFeatures,

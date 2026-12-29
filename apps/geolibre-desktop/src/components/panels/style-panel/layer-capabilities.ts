@@ -1,4 +1,4 @@
-import type { GeoLibreLayer, LayerType } from "@geolibre/core";
+import { isCesiumKmlLayer, isCzmlLayer, type GeoLibreLayer, type LayerType } from "@geolibre/core";
 
 export function isRasterPaintLayer(type: LayerType): boolean {
   return type === "raster" || type === "wms" || type === "wmts" || type === "xyz";
@@ -28,6 +28,41 @@ export function hasExternalDeckLayer(layer: { metadata: Record<string, unknown> 
   return layer.metadata.externalDeckLayer === true;
 }
 
+/**
+ * Whether quick filters reach the layer. They compile to the per-feature
+ * MapLibre filter layer sync already applies, so they are offered exactly where
+ * that filter reaches: the layer types `withFeatureFilters` covers, plus any
+ * layer whose control registered native MapLibre layers for
+ * `applyExternalNativeFeatureFilters` to narrow (Add Vector Layer, vector
+ * PMTiles, and the plugin-painted vectors, since filtering is independent of who
+ * owns the paint).
+ *
+ * Deliberately *not* the set of layers with vector paint controls: that set
+ * excludes plugin-painted layers, which do accept a filter, and includes deck.gl
+ * layers, which are MapLibre custom layers and accept none, so a control there
+ * would quietly do nothing.
+ *
+ * @param layer - The store layer.
+ * @returns True when a quick filter narrows what the layer draws.
+ */
+export function supportsQuickFilters(layer: GeoLibreLayer): boolean {
+  return (
+    // The deck.gl guard is outermost: a deck-rendered layer keeps its original
+    // `type` (a deck GeoJSON layer is still `"geojson"`), so testing the type
+    // first would let it through even though a custom layer accepts no filter.
+    !hasExternalDeckLayer(layer) &&
+    // The globe only toggles a native CZML or KML scene's visibility: no feature
+    // filter reaches its entities (#2290).
+    !isCzmlLayer(layer) &&
+    !isCesiumKmlLayer(layer) &&
+    (layer.type === "geojson" ||
+      layer.type === "streaming" ||
+      layer.type === "vector-tiles" ||
+      layer.type === "mbtiles" ||
+      hasExternalNativeLayers(layer))
+  );
+}
+
 export function hasTextMarkerFeatures(layer: {
   geojson?: {
     features?: Array<{
@@ -51,7 +86,12 @@ export function supportsExtrusionControls(layer: {
   source: Record<string, unknown>;
   metadata: Record<string, unknown>;
 }): boolean {
-  if (layer.type === "geojson" || layer.type === "vector-tiles" || layer.type === "mbtiles") {
+  if (
+    layer.type === "geojson" ||
+    layer.type === "streaming" ||
+    layer.type === "vector-tiles" ||
+    layer.type === "mbtiles"
+  ) {
     return true;
   }
 
@@ -94,7 +134,7 @@ export function isPointOnlyGeoJsonLayer(layer: {
   type: LayerType;
   geojson?: { features?: Array<{ geometry?: { type?: string } | null }> };
 }): boolean {
-  if (layer.type !== "geojson") return false;
+  if (layer.type !== "geojson" && layer.type !== "streaming") return false;
   const features = layer.geojson?.features ?? [];
   if (features.length === 0) return false;
   return features.every((feature) => {
@@ -116,7 +156,7 @@ export function supportsPointRendererFor(layer: GeoLibreLayer, pointOnly: boolea
   if (hasExternalDeckLayer(layer)) return false;
   if (!hasExternalNativeLayers(layer)) return pointOnly;
   return (
-    layer.type === "geojson" &&
+    (layer.type === "geojson" || layer.type === "streaming") &&
     layer.metadata.sourceKind === "maplibre-gl-vector" &&
     layer.metadata.geometryType === "point"
   );

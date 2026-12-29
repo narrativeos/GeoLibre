@@ -113,7 +113,7 @@ method after a bump.
 
 ### `maplibre-gl`
 
-MapLibre is pinned to an exact version (6.21.0, style spec 27.1.0, both also
+MapLibre is pinned to an exact version (6.23.0, style spec 27.6.0, both also
 in the root `overrides`). Dependabot does not move the overrides, so a bump PR
 that leaves them behind nests a second `maplibre-gl` and fails the build with
 `... is not assignable to parameter of type 'IControl'`; move all of them
@@ -147,12 +147,28 @@ together.
   it fails once extrusions can composite and the caveat can be lifted.
 - **Print-capture pole visibility** uses public projection/unprojection in
   production. `tests/print-visible-poles.test.ts` also exercises the installed
-  package's private camera modules (`src/camera/*`: a globe camera view state,
-  `projectCamera`, `getCameraMath`) with a pitched southern camera that sees
+  package's private camera modules (a globe camera view state from
+  `src/store/camera_view_state.ts`, `projectCamera` and `getCameraMath` from
+  `src/camera/*`) with a pitched southern camera that sees
   only the North Pole. Keep this test aligned with the installed engine on
   upgrades. A pole projected inside the viewport can still be occluded;
   capture metadata requires an unprojection round trip and records image pixels
   so layout crops can exclude the pole correctly.
+- **Moving wind lines** (`packages/plugins/src/plugins/dynamical-line-layers.ts`)
+  work out where each line is on screen from the matrices and the clipping plane
+  that MapLibre gives a custom layer, the way its shaders do; asking
+  `map.project` for every line in every frame takes many times longer.
+  `tests/dynamical-line-layers.test.ts` compares the outcome with the installed
+  engine's own cameras (private modules in `src/camera/*`), on a flat map and a
+  globe that are turned and tilted. If a bump moves those files, the test fails
+  at its imports.
+- **`{quadkey}` tile templates** (`apps/geolibre-desktop/src/lib/xyz-url.ts`)
+  keep the placeholder for each engine to fill in. `tests/xyz-quadkey.test.ts`
+  checks MapLibre's part against the installed package's private
+  `src/tile/tile_id.ts`, which the published package ships: it builds a tile
+  URL with `CanonicalTileID.url`, which MapLibre doesn't export. If a bump moves
+  that file, the test fails at its import. Point the import at the new path, and
+  check that the raster source still builds its tile URLs with that method.
 
 - **`GLOBE_CONTROL_TOGGLE_SELECTOR`** (`packages/map/src/globe-control-toggle.ts`)
   mirrors the class names MapLibre's own `GlobeControl` puts on its toggle button
@@ -192,6 +208,16 @@ together.
   `tests/upstream-contracts.test.ts` reads the default offset out of the
   published bundle and fails if it moves; still play a story on a non-MapLibre
   renderer if the pin's anchor changed.
+- **Terrain DEM state** (`sampleMapTerrain` in `packages/core/src/elevation.ts`)
+  reads the internal `map.terrain` object's `getElevationAndDEMStateForLngLat`
+  (to tell an unloaded DEM tile's 0 from a real 0 m) and
+  `getDrawnElevationForLngLat` (the Route Animation flight plan samples only
+  terrain that is drawn). Both are new in 6.22 and return heights with the
+  exaggeration applied. Without them the sampler falls back silently: a loading
+  tile reads 0 m again and flight plans take MapLibre's coarse parent-tile
+  heights. `tests/upstream-contracts.test.ts` checks that the bundle still
+  defines both methods; after a bump also check the signatures in
+  `maplibre-gl.d.ts` and plan a flight over terrain.
 - **Map CRS** (`packages/map/src/map-crs.ts`, issue #1128) uses
   `addProjection`, `importScriptInWorkers` and the workers'
   `setProjectionHandler`, all `@experimental` upstream, so a minor release may
@@ -218,8 +244,8 @@ together.
 
 ### `mapbox-gl`
 
-Mapbox is pinned to an exact version (3.36.1, checked against Mapbox Standard
-with a valid access token). Keep the npm version, CDN version, and integrity
+Mapbox is pinned to an exact version (3.37.1; the last version checked against
+Mapbox Standard with a valid access token was 3.36.1). Keep the npm version, CDN version, and integrity
 hashes together, and repeat the `e2e/mapbox-*.spec.ts` run with `MAPBOX_TOKEN`
 set before taking the next upgrade.
 
@@ -250,6 +276,14 @@ or blur resets only GeoLibre's own value. Without `getOwnLayer` nothing is
 owned and dashes on plugin layers stop resetting to solid, silently;
 `tests/upstream-contracts.test.ts` checks both halves in the bundle.
 
+`MapboxEngine.readTerrainElevation` (`packages/map/src/mapbox-engine.ts`) falls
+back to the private `map.transform._centerAltitude` field when querying the
+current camera center with terrain enabled and `queryTerrainElevation` returns
+`null` (no DEM tile loaded yet). If a Mapbox bump renames or removes
+`_centerAltitude`, the guard falls through cleanly to `null` (which the status
+readout editor surfaces as temporarily unavailable terrain elevation) and
+`tests/mapbox-engine.test.ts` covers both paths.
+
 ### `@deck.gl/mapbox` and `@deck.gl/maplibre`
 
 `bridgeArcgisDeckControl` (`packages/plugins/src/plugins/arcgis-deck/control-adapter.ts`)
@@ -258,6 +292,59 @@ layers into a native `ArcgisDeckOverlay` without mounting the MapLibre control.
 The cast hides upstream changes from TypeScript. After either deck.gl package is
 bumped, run `tests/arcgis-control-adapters.test.ts` and confirm the overlay still
 exposes `_props` with the initial `DeckProps` object.
+
+`followMapProjection` (`packages/plugins/src/plugins/shared-deck-overlay.ts`)
+calls `MapboxOverlay.setProps({})` when the map switches between the globe and
+the flat map, so that deck.gl picks its view again: MapLibre's `setProjection`
+fires no `styledata`, the only map event on which an interleaved overlay looks up
+the projection. `tests/shared-deck-overlay-projection.test.ts` runs the real
+overlay and fails if empty props stop doing that. Once a deck.gl release follows
+`projectiontransition` itself (visgl/deck.gl#11549), the helper can go.
+
+### `@deck.gl/core` and `@deck.gl/layers` — small city models drawn in meters
+
+`packages/plugins/src/plugins/deckgl-viz/local-frame.ts` inverts how deck.gl
+places `meter-offsets` positions (`unitsPerMeter` and the second-order
+`unitsPerMeter2` of `getDistanceScales`), and `elevation.ts` gives the layer a
+second id because `SolidPolygonLayer` chooses its preprojection only when it is
+created. After bumping deck.gl, run `tests/city-local-frame.test.ts`: it places
+offsets with `addMetersToLngLat` and imports the unexported
+`@deck.gl/layers/dist/solid-polygon-layer/polygon.js`, so a moved file fails it
+at the import.
+
+### `@deck.gl/core` and `@deck.gl/layers` — large layers on the globe
+
+`getGlobeSurfaceExtension` (`packages/plugins/src/plugins/shared-deck-overlay.ts`)
+adds GLSL to the deck.gl layers that draw files of more than 50,000 features.
+MapLibre writes the globe's surface into the depth buffer, and deck.gl features
+on the ground tie with it, so many of them went missing below zoom 12. The GLSL
+reads names from deck.gl's `project` shader module and the position each layer
+passes to `DECKGL_FILTER_GL_POSITION`. If one is renamed, the shader no longer
+compiles and these layers draw nothing.
+
+The layers take the front half of the depth range, so on the globe below zoom 12
+nothing written at its true depth can hide them. They write no depth there, or
+they would hide the 3D blocks and deck.gl models drawn above them. The extension
+turns that off in its `draw` hook, so deck.gl has to call the hook after it sets
+the parameters of a layer's models, and before it draws them.
+
+After bumping deck.gl, run `tests/upstream-contracts.test.ts`, which looks for
+those names, `tests/geoarrow-deck-layer.test.ts`, which has deck.gl call the
+hook, and `e2e/large-layer-globe.spec.ts`, which draws such layers. CI runs the
+last one every night, and on a pull request only with the `full-e2e` label. To
+see whether upstream has fixed this, drop the extension and compare zoom 7 to 12
+on the globe on a real graphics card: the software renderer the browser tests
+use only lost features above zoom 11.
+
+### `@deck.gl/mesh-layers` and `@luma.gl/webgl` — aircraft model hand-over
+
+`maplibre-route-animation.ts` keeps a simple mesh on the map until deck.gl can
+draw the detailed aircraft. It learns that from three things: `ScenegraphLayer`
+calls its `onFirstDraw` prop on the first draw after a model has loaded,
+`getModels()` returns the layer's `state.models`, which is emptied when the layer
+is dropped, and each model's `pipeline.linkStatus` ends at `success`. If one of
+them changes, the mesh stays drawn over the detailed model.
+`tests/upstream-contracts.test.ts` looks for them in the published packages.
 
 ### `@loaders.gl/tiles` (via `@deck.gl/geo-layers`) — tile cache cap
 
@@ -270,6 +357,21 @@ down once that cache fills. After bumping deck.gl or loaders.gl, run
 `tests/arcgis-i3s-tiles.test.ts`: its real-`Tileset3D` case fails if the field
 is renamed or no longer starts at 32 MB. If upstream starts honouring the
 option, the helper can go.
+
+### `@loaders.gl/i3s` — token sent unencoded
+
+The I3S loader appends `?token=` and the token as they are to the requests it
+builds (node pages, a legacy layer's root node, textures), while `Tileset3D`
+encodes the token it adds to the rest, so a token with a `+`, `&`, `#` or `%`
+reached the server changed. `i3sResourceFetch`
+(`packages/plugins/src/plugins/arcgis-i3s-tiles.ts`) encodes it where the loader
+appends it, at the URL's end only, since `Tileset3D`'s encoded token can start
+with the raw one. After bumping deck.gl or loaders.gl, run
+`tests/arcgis-i3s-tiles.test.ts`: its scene drift guards have the real loader
+request node pages, a legacy layer's root node and a tile's texture, and fail
+if it puts the token anywhere else on those requests or stops appending it. If
+upstream starts encoding the token, the rewrite has nothing left to change and
+can go.
 
 ### `@deck.gl/geo-layers` — I3S mesh layer replaced
 
@@ -479,10 +581,12 @@ enumerating placeholder names.
 catalog's transparent overlays by category (`Labels`, `Traffic`, `Transport`) and
 by provider (`waymarkedtrails`), because the catalog has no opacity flag. A
 raster it misses counts as an opaque cover at full opacity: the MapLibre map
-hides the style's 3D buildings beneath it (`computeBasemapExtrusionOcclusion`,
-#3874), and the Maptoolkit logo hides over a Maptoolkit style that still shows.
-A full basemap it matches by mistake brings #3874 back under that basemap: the
-hidden buildings stay in the depth buffer and clip later 3D layers.
+hides the style's 3D buildings, labels, circles and heatmaps beneath it
+(`computeBasemapOcclusion`, #3874, #781), and the Maptoolkit logo hides over a
+Maptoolkit style that still shows. A full basemap it matches by mistake brings
+#3874 and #781 back under that basemap: the hidden buildings stay in the depth
+buffer and clip later 3D layers, and with terrain on the labels show through the
+raster at high zoom.
 
 `tests/basemap-overlays.test.ts` checks the list against the installed catalog
 in both directions:
@@ -529,7 +633,37 @@ stays with the control, so a rename upstream would adopt KML layers and drop
 their icons. Re-check all three on a bump (the contract test compares
 `KML_ICON_PROPERTY` with the export).
 
+### `maplibre-gl-vector` and `maplibre-gl-raster` — drop-zone hover colors
+
+On hover and drag-over, both packages color the drop zone's label with the
+accent over a 12% tint of that same accent, which misses WCAG AA's 4.5:1 in 8
+of GeoLibre's 10 theme and mode pairs (axe measures 4.36:1 for the default
+blue in light mode; violet in dark mode is about 2.1:1). Two scoped rules in
+`apps/geolibre-desktop/src/index.css` keep the label in the panel's text color
+(`--vc-text`, `--mlr-text`) instead, and the accent border and tint still show
+the state. They select the panel
+(`.vector-control-panel`, `.mlr-control-panel`, which GeoLibre also tags with
+`geolibre-vector-panel` and `geolibre-raster-panel`), the drop zone
+(`.vector-control-dropzone`, `.mlr-drop-zone`) and the `dragover` class each
+package adds to the drop zone during a drag. They also rely on the label taking
+its color from the drop zone itself: the raster label is the drop zone's own
+text, and the vector label a plain `span` that inherits it. At runtime a rename
+fails nothing; the label just goes back to accent on tint.
+`tests/upstream-contracts.test.ts` checks the published scripts for the class
+names and the `dragover` toggle. The nightly "Add Data drop zones on hover and
+drag-over" test in `e2e/a11y-screens.spec.ts` hovers and drags over both drop
+zones and runs axe, which also catches a label colored on a child element. Run
+it after a bump with
+`npm run test:e2e:features -- e2e/a11y-screens.spec.ts -g "drop zones"`.
+
 ### `maplibre-gl-lidar` (`packages/plugins/package.json`) — half checked by the compiler
+
+`watchLidarTileOpens` (`packages/plugins/src/plugins/lidar-tiles.ts`) wraps the
+control's private `_openTile(setId, tileId, tile, pointBudget)` to report tiles
+of a tile set that fail to open, because the `loaderror` event names neither the
+set nor the tile. A rename or a new argument order costs the warning, silently.
+`tests/upstream-contracts.test.ts` checks the method still exists; check its
+arguments on a bump.
 
 The space-effects engine raises the MapLibre canvas to `z-index: 4` so its
 starfield canvases can sit underneath. That package renders point clouds into an
@@ -544,16 +678,17 @@ wrapper goes back to covering the Measure/Colorbar/Legend/HTML/Bookmark panels
 
 `lidar-measure-mirror.ts` draws the Measure tool's line/polygon into that same
 overlay (`LidarControl.getDeckOverlay()`) with `depthTest: false`, the trick the
-plugin's own cross-section line uses to sit above the points. It is added with
-`addLayer(id, layer, { overlay: true })` (0.21+), which draws it after every
-point cloud chunk, including chunks that stream in later; the point cloud
-annotator's highlight, box and vector layers use the same flag. One thing is not
-compiler checked: the geometry is read from the MapLibre/Mapbox `geojson`
-source's `_data` field, since neither library exposes a public reader. Losing it
-costs only the mirror — the measured line goes back to being hidden inside the
-cloud, which is what #2533 was. `tests/upstream-contracts.test.ts` checks both
-shapes against the real libraries (a real MapLibre `GeoJSONSource`, and the
-mapbox-gl bundle's `setData`).
+plugin's own cross-section line uses to sit above the points. The Measure and
+LiDAR modules are in the first view, so deck.gl loads only once both panels are
+open. The line is added with `addLayer(id, layer, { overlay: true })` (0.21+),
+which draws it after every point cloud chunk, including chunks that stream in
+later; the point cloud annotator's highlight, box and vector layers use the same
+flag. One thing is not compiler checked: the geometry is read from the
+MapLibre/Mapbox `geojson` source's `_data` field, since neither library exposes a
+public reader. Losing it costs only the mirror — the measured line goes back to
+being hidden inside the cloud, which is what #2533 was.
+`tests/upstream-contracts.test.ts` checks both shapes against the real libraries
+(a real MapLibre `GeoJSONSource`, and the mapbox-gl bundle's `setData`).
 
 The **class** is a hand-kept copy of the package's `DECK_CANVAS_CLASS`, not an
 import: `maplibre-gl-lidar` builds into its own lazy chunk, and importing even
@@ -589,8 +724,8 @@ maplibre-gl-lidar's `nodeRanges` index points within a node.
 The `?data=` LiDAR deep link leans on two more things the compiler cannot see.
 `isStreamedLidarUrl` (`apps/geolibre-desktop/src/lib/data-url.ts`) copies the
 package's exported `isStreamedPointCloudUrl` (0.22.0 and later), which
-`LidarControl.loadPointCloud` routes through (an `/ept.json` suffix or a
-`.copc.` in an http(s) URL streams; anything else downloads whole), so that only
+`LidarControl.loadPointCloud` routes through (an `/ept.json` suffix, a
+`.vpc` file or a `.copc.` in an http(s) URL streams; anything else downloads whole), so that only
 whole downloads get the size check. It stays a copy to keep the lidar chunk off
 the startup path. If upstream changes that routing, update the copy, or a
 streamed file gets a needless size check and a downloaded one skips it. Note
@@ -629,6 +764,11 @@ back after a reorder the store refused, and `isCollapsed` so a rebuild remounts
 an open control open. The compiler checks all of it. Rebuild semantics are not
 visible to it, so still drive the control in the app on a bump: toggle a
 grouped layer, reorder inside a group, and hide a group.
+
+`index.css` also hides the control's own toggle icon and paints Lucide's
+`layers` glyph on its `.layer-control-icon` span, as it does for MapLibre's and
+Mapbox's built-in control icons (`tests/map-control-icons.test.ts` checks the
+span and the upstream class names).
 
 ### `maplibre-gl-splat` (`packages/plugins/package.json`)
 
@@ -677,6 +817,25 @@ prevents the key unconditionally again, app undo stops working whenever
 the editor is open. `tests/upstream-contracts.test.ts` checks both in the
 published bundle. On a bump, still delete a selected sketch, press Ctrl+Z,
 and confirm it comes back and the app history is untouched.
+
+### `maplibre-gl-geo-editor` — tool shortcut keys
+
+Since 0.13.0 the editor binds a bare key to each tool while its toolbar is
+open, and its `document` keydown handler calls `preventDefault()` on a match.
+`useGlobalShortcuts` skips an event that is already `defaultPrevented`, so a
+tool key equal to an app bare-letter command shortcut (plain R and U reset the
+camera, as does N; see `toolbar-commands.ts`) silently stops that command
+while the editor is open. `GEO_EDITOR_TOOL_SHORTCUTS` in
+`packages/plugins/src/plugins/maplibre-geo-editor.ts` moves Rectangle and
+Union to Shift+R and Shift+U, and its `onShortcutsChange` handler puts them
+back after the help panel's "Reset defaults", which reloads upstream defaults
+without the `toolShortcuts` option. `tests/upstream-contracts.test.ts` reads
+each mode's `defaultShortcut` from the published bundle, applies those
+overrides, fails if an enabled tool lands on an app shortcut or is missing
+from the parsed catalog, and checks that a reset is undone. If it fails,
+add an override for that tool. If it cannot find the `mode` /
+`defaultShortcut` pairs, find where the bump moved the defaults and update
+the test's pattern.
 
 ### `@geoman-io/maplibre-geoman-free` (`packages/plugins/package.json`) — change-mode and shape-marker internals
 
@@ -727,6 +886,41 @@ it the write silently stops, and only that first fetch loses its gate (the panel
 also jumps the map to the minimum zoom before adding, which covers the common
 case). `tests/upstream-contracts.test.ts` checks the field and its use; on a
 bump, check whether the Zarr control now forwards `minzoom` so the write can go.
+
+### `@carbonplan/zarr-layer`: private lifecycle fields
+
+A basemap change drops the Zarr custom layer from MapLibre's style without
+calling its `onRemove`, so `reattachZarrLayer` in
+`packages/plugins/src/plugins/components/zarr.ts` adds the live `ZarrLayer` back
+and suppresses `onAdd` for that one call. It reads the layer's private `map`,
+`initPromise` and `isRemoved` fields and calls its private `invalidate()`. If
+upstream renames `map` or `initPromise`, `onAdd` runs a second time and leaks
+WebGL resources and map listeners. `tests/upstream-contracts.test.ts` checks the
+fields; on a bump, also change the basemap with a Zarr layer on the map and
+check that it stays drawn.
+
+### `@carbonplan/zarr-layer`: private coordinate cache and 0.13 selector semantics
+
+The Zarr Time Slider binding and bare-number selector resolution need the
+store's non-spatial coordinate values. From 0.13, zarr-layer keeps cached
+coordinates on its private `regionRenderer.dimensionValues` (and fills it only
+for dimensions queried by value) and exposes the opened zarrita store on
+`zarrStore.store` and the dimension table on `regionRenderer.dimIndices`
+(#4100, #4108). `readZarrDimensionValues` in
+`packages/plugins/src/plugins/components/zarr.ts` reads the renderer cache when
+every non-spatial dimension is present and otherwise reads the missing
+coordinates from `zarrStore.store` via `readNativeZarrDimensions`.
+`tests/zarr-time-axis.test.ts` checks that `ZarrLayer` still keeps
+`regionRenderer` and `zarrStore` and that the published bundle still defines
+`dimensionValues`, `dimIndices`, and `this.store =`.
+
+Because 0.13 reads a bare number in a selector as a coordinate value and throws
+`SelectorResolutionError` when nothing matches, GeoLibre writes
+`{ selected: n, type: "index" }` (`zarrIndexSelector` in `@geolibre/core`)
+wherever it means an index, and `resolveZarrSelector` resolves bare numbers from
+older saved projects, programmatic callers, and the Zarr panel's Selector (JSON)
+box (matching a coordinate value first, otherwise rewriting an in-range integer
+to explicit index form).
 
 ### `zarr-cesium` (`packages/map/package.json`) — private internals
 
@@ -813,6 +1007,21 @@ in `raster-symbology.ts` stays a hand-kept copy.
 pipeline, a changed curve or a retuned log strength fails
 `npm run test:frontend`. Run `tests/raster-symbology.test.ts` too.
 
+### `maplibre-gl-raster`: split-view pane engine switches
+
+`mountPaneRasterControl` (`packages/plugins/src/plugins/maplibre-raster.ts`)
+uses private fields of the control's `_layerManager`. Each is an optional call,
+so a rename fails silently. On a bump, check that these still exist:
+
+- `_cogEngine.sync([])` and `_titilerEngine.sync([])` empty the layer list of the
+  engine a pane leaves. Upstream's `setEngine` calls their `clear()`, which keeps
+  that list, so the next style change would draw the old raster again. Drop the
+  calls once `clear()` empties it.
+- `_rebuild()` sets the deck.gl layers again when the pane's projection changes.
+
+To check by hand, classify a raster in a split view, switch the map CRS to
+EPSG:4326 and back, and confirm the second map shows the classes again.
+
 ### `maplibre-gl-raster`: pixel inspector click filter
 
 `packages/plugins/src/plugins/maplibre-raster.ts` passes
@@ -871,6 +1080,32 @@ conversion). If upstream raises or lowers the ceiling, the notice fires for the
 wrong rasters; nothing errors. `tests/upstream-contracts.test.ts` checks the
 installed `cog-tiler.js` for the constant. When it fails, update the copy and
 re-check that a raster just over the new ceiling still stays blank zoomed out.
+
+### `@fontsource-variable/vazirmatn` (`apps/geolibre-desktop/package.json`)
+
+The Persian `@font-face` in `apps/geolibre-desktop/src/index.css` names the
+package's arabic font file and copies its `unicode-range`, because the package
+has no CSS entry point for a single subset. If the range moves and the copy does
+not, the browser asks the font for characters it lacks, or skips it for ones it
+has. After a bump, copy the arabic range from the package's `wght.css` again.
+`tests/upstream-contracts.test.ts` compares the two and checks that the file is
+still published.
+
+### EPSG axis order (`packages/map/src/epsg-north-first.ts`)
+
+`resolveEpsgProjection` reports `northFirst` (a northing or a latitude first)
+for WMS 1.3.0 bounding boxes and GML URN positions. `geotiff-geokeys-to-proj4`
+carried that as `+axis=ne` until 2026.12.12 dropped it (#4099), so the order now
+comes from a generated list of north-first EPSG codes.
+`scripts/gen-epsg-north-first.mjs` builds it from PROJ's database through the
+pinned `terrio-crs` package. It reads each CRS's WKT, which keeps EPSG's axis
+order, and takes the first axis of the CRS itself (a compound CRS's horizontal
+part), by name: UPS North's northing comes first but points south. PROJJSON is
+not used, because it writes some polar grids east first and has nothing for
+dynamic CRSs. The script prints any code whose WKT has no axes. Regenerate the
+list when you bump `terrio-crs`; `tests/epsg-north-first.test.ts` runs
+`--check`, so a stale list fails there. A `+axis=ne` in the tables still counts,
+if upstream restores it.
 
 ### Datum shifts (`geotiff-geokeys-to-proj4`, `cog-tiler-wasm`, `maplibre-gl-raster`)
 
@@ -1257,17 +1492,13 @@ and the document records that version. `--source <file>` reads another
 `crs.json`.
 
 - **Refresh it** by bumping `terrio-crs` in the root `package.json`, running
-  `npm install` and `node scripts/gen-crs-registry.mjs`, then committing the
+  `npm install`, `node scripts/gen-crs-registry.mjs` and
+  `node scripts/gen-epsg-north-first.mjs`, then committing the
   JSON. `--check` exits 1 when the committed JSON differs from a fresh build.
 - **What it keeps:** active (not deprecated) geographic 2D and projected
   systems of EPSG and ESRI. A system the package does not list is not in the
   explorer (for example ESRI:54099, Spilhaus, is absent from `terrio-crs`
-  0.3.2).
-- **Known data error:** `terrio-crs` 0.3.2 gives ESRI:102404 (UTM zone 4N, CORS96)
-  the area of use of zone 3N, so the "covers this point" filter misses it in
-  162°W-156°W ([opengeos/terrio#1593](https://github.com/opengeos/terrio/issues/1593)).
-  The file is not patched by hand: bump the package when that is fixed and
-  remove this note.
+  0.3.3).
 - **`tests/crs-registry.test.ts`** pins a few well-known systems and the
   invariants the explorer relies on (unique ids, sane boxes, a method for every
   projected EPSG system), so a refresh that breaks one fails there.
@@ -1429,16 +1660,25 @@ worse. The [untested module ratchet](#untested-module-ratchet) below
 keeps the large modules that no test loads from staying out of sight.
 
 `test:frontend:coverage` runs through `scripts/coverage-check.mjs` rather than
-calling `node --test` directly. Node still enforces all three floors; the wrapper
-only re-measures once when **line** coverage alone comes up short with every test
-passing. Line coverage is nondeterministic on CI (GeoLibre#1889: two runs over
-byte-identical sources reported 81.82% and 76.47%, 114 of 444 files differing on
-lines and _none_ on branches or functions), and it is not reproducible locally on
-either Node 22 or 26. Branch and function shortfalls, and any test failure, fail on
-the spot with no retry, so a real regression still fails fast. `classify()` is
-exported and covered by `tests/coverage-check.test.ts` — change the retry policy
-there, not by loosening a floor. If the retry starts firing regularly, fix the
-measurement instead of widening the mitigation.
+calling `node --test` directly. Node still writes the report and enforces all
+three floors, but `scripts/coverage-merge.mjs` first merges the coverage of the
+test processes (one per test file) into one result per source file. Node can
+merge it too, but its line coverage then depends on the order it reads the
+processes' results in. Some source files are compiled in two ways, such as those
+a component test loads through `tests/helpers/vite-hooks.ts`. Node cannot match
+up the two versions, and the lines of the one it reads later replace the other's,
+whichever tests ran them. That is how two runs over byte-identical sources once
+reported 81.82% and 76.47% of lines, with no difference in branches or functions
+(GeoLibre#1889). The script keeps one version of each file, the one in which the
+most functions were called, whatever order it reads them in, so a shortfall is
+not retried. Lines that only the other version ran count as missed: about 850 of
+them, or 0.1 points, when this was written.
+
+Merging is also what lets CI split the tests. Each "Frontend tests" job runs
+`npm run test:frontend:coverage -- --shard=1/3` (and so on), which saves the
+merged coverage of its share of the test files, and the "Frontend coverage" job
+runs it with `--merge` to report on all of them together. Without either flag, it
+does the whole suite in one go.
 
 The backend coverage runs (and `npm run ci`, which calls the `:coverage` variants)
 need `pytest-cov`, from the sidecar's `dev` extra and the identity server's
@@ -1457,9 +1697,9 @@ every file the suite loaded directly or transitively, and compares it with every
 source file under `apps/*/src` and `packages/*/src`. Declaration files, `index.*`
 barrels, locale catalogs, and generated files (an `AUTO-GENERATED`,
 `@generated`, or `DO NOT EDIT` header, plus the Whitebox menu catalog) do not
-count. It runs right after the coverage step in `ci:frontend`, so in CI's "Build
-and test" job and in `npm run ci`; `ci:web` skips it because it does not measure
-coverage. Run it locally after `npm run test:frontend:coverage`.
+count. It runs right after the coverage step in `ci:frontend`, so in CI's
+"Frontend coverage" job and in `npm run ci`; `ci:web` skips it because it does
+not measure coverage. Run it locally after `npm run test:frontend:coverage`.
 
 Every untested source file over 500 lines must be listed in
 `scripts/untested-modules-baseline.json` with its line count, and the check
@@ -1488,9 +1728,10 @@ not a count of untested code.
 ## Lint warning ratchet
 
 `npm run lint` runs two sequential passes, each with its own warning ratchet
-in the root `package.json`: `lint:syntax` allows 79 ESLint warnings and
-`lint:typed` allows 35 floating-promise warnings. Their combined budget remains
-114; fixing one kind cannot make room for a new warning of the other kind.
+in the root `package.json`: both `lint:syntax` (ESLint) and `lint:typed`
+(floating-promise checks) are held at 0 warnings, so any new warning fails lint.
+The budgets are kept apart; fixing one kind cannot make room for a new
+warning of the other kind.
 The warnings come from `react-hooks/exhaustive-deps`,
 `@typescript-eslint/no-explicit-any`, the type-aware
 `typescript/no-floating-promises` (desktop app, package and worker `src/`
@@ -1505,8 +1746,9 @@ The semantic pass uses pinned Oxlint and `oxlint-tsgolint` versions through
 `scripts/lint-typed.mjs` and `.oxlintrc.json`. It does not load every workspace's
 TypeScript program into ESLint's process. Native compiler/configuration errors
 fail the command. Source roots deliberately exclude vendored Tauri projects;
-the MCP App is outside the existing typed-rule scope. Full type checking still
-runs separately in CI.
+the MCP App is outside the existing typed-rule scope, while CI type-checks it
+with `npx tsc -p apps/geolibre-mcp-app --noEmit` in the lint job and builds it
+with `npm run build:mcp-app` in the "Build and worker tests" job.
 
 A local comparison on 2026-11-24 used the original ESLint configuration and
 the new complete command sequentially on the same source snapshot (Linux,
@@ -1601,14 +1843,28 @@ output.
 ## Boot bundle budget
 
 `npm run build` fails when the JS the app entry imports statically (what
-`index.html` modulepreloads before the shell mounts) grows past either budget
-in `apps/geolibre-desktop/boot-budget.json`, or when it contains Cesium. The
-check is `bootBundleBudgetPlugin` in `apps/geolibre-desktop/vite-chunking.ts`.
+`index.html` modulepreloads before the shell mounts) grows past either boot
+budget in `apps/geolibre-desktop/boot-budget.json`, or when it contains Cesium.
+It also fails when the first view grows past its budget. The first view is the
+boot set plus `App`'s static import graph: `main.tsx` imports `App`
+dynamically, so it is not modulepreloaded, but nothing renders until it has
+loaded. The check is `bootBundleBudgetPlugin` in
+`apps/geolibre-desktop/vite-chunking.ts`. The first view does not count CSS or
+the Clerk or Auth0 gate chunk, which `main.tsx` also loads before the first
+render when a deployment configures one.
 
-| Budget      | Limit                     | Measured when set |
-| ----------- | ------------------------- | ----------------- |
-| `rawBytes`  | 3 MiB, minified           | ~2.2 MB           |
-| `gzipBytes` | 900 KiB, gzip level 9     | ~680 kB           |
+| Budget                | Limit                     | Measured when set |
+| --------------------- | ------------------------- | ----------------- |
+| `rawBytes`            | 3 MiB, minified           | ~2.2 MB           |
+| `gzipBytes`           | 900 KiB, gzip level 9     | ~680 kB           |
+| `firstView.rawBytes`  | 7 MiB, minified           | ~6.96 MiB         |
+| `firstView.gzipBytes` | 2.25 MiB, gzip level 9    | ~2.22 MiB         |
+
+The first-view budgets are the measured size rounded up to the next quarter
+MiB, so they act as a tight ratchet: about 0.6% raw and 1.1% gzip headroom on
+the report's figures when set. The Tauri, embed, store and no-CDN builds measured
+the same or smaller before deck.gl left the first view. When a change makes the
+first view smaller, lower them in the same PR.
 
 Gzip is the closer proxy for what a browser downloads; raw is what it parses.
 Most regressions trip both, because they come from a chunk-grouping change
@@ -1620,10 +1876,10 @@ PR.
 
 `npm run bundle:report` (after a build) writes `bundle-report/bundle-report.md`
 and `.json`: every JS/WASM asset in `dist/assets` with raw and gzip sizes, the
-boot set read from the built `index.html` against both budgets, and the size of
-each top-level `dist` entry. CI's build job uploads it as the `bundle-report`
-artifact and appends the Markdown to the job summary, so two runs can be
-compared without rebuilding.
+boot set read from the built `index.html` and the first view against their
+budgets, and the size of each top-level `dist` entry. CI's build job uploads
+it as the `bundle-report` artifact and appends the Markdown to the job summary,
+so two runs can be compared without rebuilding.
 
 ### Workers do not share chunks with the main build
 

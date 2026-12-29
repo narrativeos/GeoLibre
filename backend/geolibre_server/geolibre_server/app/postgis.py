@@ -53,11 +53,13 @@ from .saved_views import (
     CompiledViewPredicate,
     SavedViewDefinition,
     compile_view_predicate,
-    is_caller_authorized_for_view,
+    get_saved_view_detail_payload,
     keyed_row_state_hash,
-    load_saved_view_store,
+    list_saved_views_payload,
+    require_view_query_allowed,
     resolve_effective_capabilities,
     resolve_saved_view,
+    resolve_view_table_info,
     serialize_view_summary,
     validate_features_against_view,
 )
@@ -100,6 +102,23 @@ def _pg_conn_reset(conn: Any) -> None:
     rollback = getattr(conn, "rollback", None)
     if rollback is not None:
         rollback()
+
+
+def _safe_rollback(conn: Any) -> bool:
+    """Roll back without masking the write error that triggered the rollback.
+
+    A broken connection (lost network, query timeout) raises from rollback()
+    too; swallowing that keeps the original, scrubbed error and status intact.
+    """
+    rollback = getattr(conn, "rollback", None)
+    if rollback is None:
+        return False
+    try:
+        rollback()
+        return True
+    except Exception as exc:  # noqa: BLE001 - never mask the original error
+        logger.warning("PostGIS rollback failed: %s", scrub_secrets(str(exc)))
+        return False
 
 
 _POSTGIS_PROBE_IDLE_AFTER_SECS = 30.0
@@ -327,20 +346,6 @@ def _open_validated_connection(
             status_code=503 if unreachable else 400,
             detail=f"Could not connect to PostgreSQL: {scrub_secrets(str(exc))}",
         ) from exc
-
-
-def _connect(connection: str) -> Any:
-    """Open a psycopg connection with a bounded statement timeout.
-
-    Args:
-        connection: A libpq connection string (URI or keyword/value form).
-
-    Returns:
-        An open psycopg connection.
-
-    Raises:
-        HTTPException: The connection string is empty or the connection fails.
-    """
 
 
 def _validate_connection_string(connection: str) -> tuple[str, Optional[tuple[str, int]], Any]:
@@ -593,32 +598,14 @@ def _resolve_view_table_info(
     request_geometry_column: Optional[str],
     view: Optional[SavedViewDefinition],
 ) -> dict[str, Any]:
-    """Resolve table catalog metadata while binding spatial views to one geometry column.
-
-    For spatial saved views that omit ``geometry_column``, the server binds the
-    predicate to the catalog's default geometry column and rejects client
-    overrides targeting a different geometry column on the same table.
-    """
-    if view is not None and view.spatial_filter is not None and view.geometry_column is None:
-        info = _table_info(conn, schema_name, table, None)
-        if (
-            request_geometry_column is not None
-            and request_geometry_column != info["geometry_column"]
-        ):
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    f"Saved view '{view.name}' enforces its spatial filter on geometry column "
-                    f"'{info['geometry_column']}', not '{request_geometry_column}'."
-                ),
-            )
-        return info
-    effective_geometry_column = (
-        view.geometry_column
-        if (view is not None and view.geometry_column is not None)
-        else request_geometry_column
+    """Resolve table catalog metadata while binding spatial views to one geometry column."""
+    return resolve_view_table_info(
+        lambda s, t, geom_col: _table_info(conn, s, t, geom_col),
+        schema_name,
+        table,
+        request_geometry_column,
+        view,
     )
-    return _table_info(conn, schema_name, table, effective_geometry_column)
 
 
 @router.get("/views")
@@ -632,40 +619,17 @@ def postgis_views(
     is authorized to access, so clients can select views and display honest
     filter summaries. Definitions remain read-only and enforced server-side.
     """
-    store = load_saved_view_store()
-    caller = get_current_caller()
-    items = []
-    for view in store.views.values():
-        if schema_name is not None and view.schema_name != schema_name:
-            continue
-        if table is not None and view.table != table:
-            continue
-        if not is_caller_authorized_for_view(view, caller):
-            continue
-        is_exempt = bool(
-            view.own_features_only and caller is not None and caller.has_any_role(view.exempt_roles)
-        )
-        items.append(serialize_view_summary(view, is_exempt=is_exempt))
-    items.sort(key=lambda entry: entry["name"])
-    return {
-        "views": items,
-        "require_view": store.effective_require_view,
-        "require_view_for_tables": sorted(store.require_view_for_tables),
-    }
+    return list_saved_views_payload(
+        schema_name=schema_name,
+        table=table,
+        caller=get_current_caller(),
+    )
 
 
 @router.get("/views/{view_name}")
 def postgis_view_detail(view_name: str) -> dict[str, Any]:
     """Return metadata for a single server-configured saved view."""
-    store = load_saved_view_store()
-    view = store.views.get(view_name.strip())
-    caller = get_current_caller()
-    if view is None or not is_caller_authorized_for_view(view, caller):
-        raise HTTPException(status_code=404, detail=f"Saved view not found: {view_name}")
-    is_exempt = bool(
-        view.own_features_only and caller is not None and caller.has_any_role(view.exempt_roles)
-    )
-    return {"view": serialize_view_summary(view, is_exempt=is_exempt)}
+    return get_saved_view_detail_payload(view_name, caller=get_current_caller())
 
 
 @router.post("/read")
@@ -692,11 +656,7 @@ def postgis_read(request: PostgisReadRequest) -> dict[str, Any]:
         geometry_column=request.geometry_column,
         caller=caller,
     )
-    if view is not None and view.capabilities and view.capabilities.get("query") is False:
-        raise HTTPException(
-            status_code=403,
-            detail=f"Saved view '{view.name}' does not allow querying features.",
-        )
+    require_view_query_allowed(view)
     compiled_view: Optional[CompiledViewPredicate] = None
 
     try:
@@ -1472,10 +1432,10 @@ def postgis_write(request: PostgisWriteRequest) -> dict[str, Any]:
                         deleted = cur.rowcount
             conn.commit()
         except HTTPException:
-            conn.rollback()
+            _safe_rollback(conn)
             raise
         except Exception as exc:  # noqa: BLE001 - surface a stable, scrubbed error
-            conn.rollback()
+            _safe_rollback(conn)
             # No logger.exception here: a traceback could embed the raw DSN
             # (e.g. a connection failure mid-commit), and this module promises
             # credentials never reach the logs. Log the scrubbed message only.

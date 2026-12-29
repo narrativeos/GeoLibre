@@ -3,10 +3,12 @@
 
 import { boundsFillMinZoom, normalizeMapBounds } from "./map-bounds";
 import type { GeoLibreLayer, MapViewState, StoryChapterLocation } from "@geolibre/core";
-import type { FlyToCamera, MapExtent } from "./map-engine";
+import type { FitBoundsOptions, FlyToCamera, MapExtent } from "./map-engine";
+import { mercatorFitZoom } from "./globe-fit-bounds";
 import { scaleToZoom, zoomToScale } from "./arcgis-layers";
 import type { ArcgisSceneView, ArcgisView } from "./arcgis-sdk";
 import { getLayerBounds } from "./geojson-loader";
+import { ORIENTATION_RESET_MS, type OrientationTarget } from "./orientation-reset";
 import { safeProject, normalizeBearing } from "./arcgis-engine-base";
 import { ArcgisEngineTerrain } from "./arcgis-engine-terrain";
 
@@ -55,6 +57,13 @@ export abstract class ArcgisEngineCamera extends ArcgisEngineTerrain {
    * domain, and the shared camera must not jump to [0, 0] when it does.
    */
   private lastCenter: [number, number] = [0, 0];
+
+  /**
+   * The orientation reset still animating, and the view it runs on. A new
+   * `goTo` holds every angle it is not given where the interrupted one left it,
+   * so a reset pressed during another finishes both (#4137).
+   */
+  private runningReset: { view: ArcgisView; target: OrientationTarget } | null = null;
 
   /** Whether the camera move in progress is a story chapter's or preview's. */
   protected storyMove = false;
@@ -252,40 +261,88 @@ export abstract class ArcgisEngineCamera extends ArcgisEngineTerrain {
   }
 
   resetNorth(): void {
-    void this.view
-      ?.goTo(this.orientation(0, undefined), { duration: 1000 })
-      .catch(reportGoToFailure);
+    this.resetOrientation({ bearing: 0 });
   }
 
   resetNorthPitch(): void {
-    void this.view?.goTo(this.orientation(0, 0), { duration: 1000 }).catch(reportGoToFailure);
+    this.resetOrientation({ bearing: 0, pitch: 0 });
   }
 
   resetPitch(): void {
-    if (this.view?.type === "3d")
-      void this.view.goTo({ tilt: 0 }, { duration: 1000 }).catch(reportGoToFailure);
+    if (this.view?.type === "3d") this.resetOrientation({ pitch: 0 });
   }
 
-  fitBounds(bounds: MapExtent): void {
+  private resetOrientation(target: OrientationTarget): void {
+    const view = this.view;
+    if (!view) return;
+    const carried = this.runningReset?.view === view ? this.runningReset.target : undefined;
+    const reset = { view, target: { ...carried, ...target } };
+    this.runningReset = reset;
+    // The promise settles when the move lands or anything interrupts it.
+    void view
+      .goTo(this.orientation(reset.target.bearing, reset.target.pitch), {
+        duration: ORIENTATION_RESET_MS,
+      })
+      .catch(reportGoToFailure)
+      .finally(() => {
+        if (this.runningReset === reset) this.runningReset = null;
+      });
+  }
+
+  fitBounds(bounds: MapExtent, options?: FitBoundsOptions): void {
     const view = this.view;
     if (!view) return;
     if (bounds.some((value) => !Number.isFinite(value))) return;
     const [w, s, e, n] = bounds;
+    const orientation =
+      options?.pitch !== undefined ? this.orientation(undefined, options.pitch) : {};
     // A point-sized extent cannot be fit; fly to the point at zoom 14 or
     // closer, as the MapLibre engine does. Any other extent is framed at
     // whatever zoom fits it.
     if (w === e && s === n) {
+      const pointZoom = Math.max(viewZoom(view), 14);
+      const zoom =
+        options?.maxZoom !== undefined ? Math.min(pointZoom, options.maxZoom) : pointZoom;
+      void view
+        .goTo({ center: [w, s], ...this.zoomTarget(zoom), ...orientation }, { duration: 800 })
+        .catch(reportGoToFailure);
+      return;
+    }
+    const width = view.width || 512;
+    const height = view.height || 512;
+    const padding = options?.padding ?? 40;
+    const fitZoom =
+      options?.maxZoom !== undefined && Number.isFinite(options.maxZoom)
+        ? mercatorFitZoom(bounds, { width, height }, padding)
+        : null;
+    if (fitZoom !== null && options?.maxZoom !== undefined && fitZoom > options.maxZoom) {
+      const rawCenterLon = (w + (e < w ? e + 360 : e)) / 2;
+      const centerLon = rawCenterLon > 180 ? rawCenterLon - 360 : rawCenterLon;
       void view
         .goTo(
-          { center: [w, s], ...this.zoomTarget(Math.max(viewZoom(view), 14)) },
+          {
+            center: [centerLon, (s + n) / 2],
+            ...this.zoomTarget(options.maxZoom),
+            ...orientation,
+          },
           { duration: 800 },
         )
         .catch(reportGoToFailure);
       return;
     }
-    // The 2D map frames with 40 px padding; pad the extent by a tenth instead.
-    const padX = Math.max((e - w) * 0.1, 1e-4);
-    const padY = Math.max((n - s) * 0.1, 1e-4);
+    // The 2D map frames with 40 px padding; pad the extent by a tenth by
+    // default, or scale from the requested viewport padding when supplied.
+    const padFactorX =
+      options?.padding !== undefined && width > 2 * options.padding
+        ? options.padding / (width - 2 * options.padding)
+        : 0.1;
+    const padFactorY =
+      options?.padding !== undefined && height > 2 * options.padding
+        ? options.padding / (height - 2 * options.padding)
+        : 0.1;
+    const spanX = e < w ? e + 360 - w : e - w;
+    const padX = Math.max(spanX * padFactorX, 1e-4);
+    const padY = Math.max((n - s) * padFactorY, 1e-4);
     const extent = new this.sdk.Extent({
       xmin: w - padX,
       ymin: Math.max(-85, s - padY),
@@ -293,7 +350,9 @@ export abstract class ArcgisEngineCamera extends ArcgisEngineTerrain {
       ymax: Math.min(85, n + padY),
       spatialReference: { wkid: 4326 },
     });
-    void view.goTo(extent, { duration: 800 }).catch(reportGoToFailure);
+    const target =
+      Object.keys(orientation).length > 0 ? { target: extent, ...orientation } : extent;
+    void view.goTo(target, { duration: 800 }).catch(reportGoToFailure);
   }
 
   fitLayer(layer: GeoLibreLayer): boolean {

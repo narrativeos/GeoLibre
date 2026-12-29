@@ -28,7 +28,7 @@ import {
   writeMssqlTable,
   writePostgisTable,
   writeVectorToSource,
-} from "@geolibre/processing";
+} from "@geolibre/processing/sidecar-client";
 import type { FeatureCollection } from "geojson";
 import type { TFunction } from "i18next";
 import type { Map as MapLibreMap } from "maplibre-gl";
@@ -61,7 +61,6 @@ import {
   withGeoPackageLocalIds,
 } from "./edit-sync/geopackage-edit-sync";
 import { saveThroughOutbox } from "./edit-sync/outbox-save";
-import { ensureEditSyncBackends } from "./edit-sync/register-backends";
 import {
   buildPostgisChangeSet,
   EDIT_SYNC_BASELINE_KEY,
@@ -349,9 +348,15 @@ export function clearLayerGeometryEditedFlag(
   }));
 }
 
-/** Queue-and-sync with the built-in backends registered (they load lazily elsewhere). */
-const defaultSaveOutbox: typeof saveThroughOutbox = (input, t, outboxDeps) => {
-  ensureEditSyncBackends();
+/** Queue-and-sync with the built-in backends registered (loaded dynamically off the first view). */
+const defaultSaveOutbox: typeof saveThroughOutbox = async (input, t, outboxDeps) => {
+  try {
+    (await import("./edit-sync/register-backends")).ensureEditSyncBackends();
+  } catch (error) {
+    // Edits are still queued in the outbox so nothing is lost; if the backend
+    // chunk failed to load in this session, they wait for the next app start.
+    console.warn("[GeoLibre] could not load the edit sync backends", error);
+  }
   return saveThroughOutbox(input, t, outboxDeps);
 };
 

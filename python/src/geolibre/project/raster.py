@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import datetime as _dt
 import math
 import re
 from typing import Any
@@ -18,7 +20,14 @@ PLANETARY_COMPUTER_SOURCE_KIND = "planetary-computer-raster"
 _ASSET_BAND_REFERENCE = re.compile(r"_b\d+\b")
 
 
-_DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
+_DATE_ONLY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_RFC3339_DATETIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+_DATETIME_BOUND_ERROR = (
+    "datetime bound {!r} must be a YYYY-MM-DD date, an RFC 3339 datetime, or '..'"
+)
 
 
 def _planetary_computer_datetime(value: str | tuple[str, str] | list[str]) -> str:
@@ -34,7 +43,9 @@ def _planetary_computer_datetime(value: str | tuple[str, str] | list[str]) -> st
         The datetime, or ``start/end`` range, with full timestamps.
 
     Raises:
-        ValueError: If the value is empty or has more than two bounds.
+        ValueError: If the value is empty, has more than two bounds, or has an
+            invalid date or RFC 3339 datetime bound, or if the range start is
+            after its normalized end.
     """
     if isinstance(value, (tuple, list)):
         parts = [str(part) for part in value]
@@ -44,25 +55,61 @@ def _planetary_computer_datetime(value: str | tuple[str, str] | list[str]) -> st
     if not 1 <= len(parts) <= 2 or not all(parts):
         raise ValueError("datetime must be a date, a 'start/end' range, or a (start, end) pair")
 
+    def instant(text: str) -> _dt.datetime:
+        normalized = f"{text[:10]}T{text[11:]}"
+        if normalized.endswith(("Z", "z")):
+            normalized = f"{normalized[:-1]}+00:00"
+        return _dt.datetime.fromisoformat(normalized)
+
+    def submicrosecond_tail(text: str) -> str:
+        match = re.search(r"\.([0-9]+)(?:[Zz]|[+-])", text)
+        return match.group(1)[6:] if match else ""
+
     def bound(text: str, end: bool) -> str:
-        if text == ".." or "T" in text.upper():
+        if text == "..":
+            return text
+        if _DATE_ONLY.fullmatch(text):
+            try:
+                _dt.date.fromisoformat(text)
+            except ValueError:
+                raise ValueError(_DATETIME_BOUND_ERROR.format(text)) from None
+            return f"{text}T23:59:59Z" if end else f"{text}T00:00:00Z"
+        if _RFC3339_DATETIME.fullmatch(text):
+            try:
+                instant(text)
+            except ValueError:
+                raise ValueError(_DATETIME_BOUND_ERROR.format(text)) from None
             return text
         # A partial date ("2024-06") would be widened into a timestamp the STAC
         # search rejects, and only when the app opens the project.
-        if not _DATE_ONLY.fullmatch(text):
-            raise ValueError(
-                f"datetime bound {text!r} must be a YYYY-MM-DD date, an RFC 3339 datetime, or '..'"
-            )
-        return f"{text}T23:59:59Z" if end else f"{text}T00:00:00Z"
+        raise ValueError(_DATETIME_BOUND_ERROR.format(text))
 
     if len(parts) == 1:
         if parts[0] == "..":
             raise ValueError("datetime cannot be an open bound on its own")
         # A date-only value means that whole day.
-        if "T" not in parts[0].upper():
+        if _DATE_ONLY.fullmatch(parts[0]):
             return f"{bound(parts[0], False)}/{bound(parts[0], True)}"
-        return parts[0]
-    return f"{bound(parts[0], False)}/{bound(parts[1], True)}"
+        return bound(parts[0], False)
+    start = bound(parts[0], False)
+    end = bound(parts[1], True)
+    if start != ".." and end != "..":
+        start_instant = instant(start)
+        end_instant = instant(end)
+        start_tail = submicrosecond_tail(start)
+        end_tail = submicrosecond_tail(end)
+        tail_width = max(len(start_tail), len(end_tail))
+        # fromisoformat truncates fractions beyond microseconds, so ties are broken
+        # on the dropped digits, padded with ljust so they compare as fractions.
+        submicrosecond_reversed = start_tail.ljust(tail_width, "0") > end_tail.ljust(
+            tail_width, "0"
+        )
+        reversed_range = start_instant > end_instant or (
+            start_instant == end_instant and submicrosecond_reversed
+        )
+        if reversed_range:
+            raise ValueError(f"datetime range start {parts[0]!r} is after its end {parts[1]!r}")
+    return f"{start}/{end}"
 
 
 def planetary_computer_layer(
@@ -297,6 +344,33 @@ def cog_layer(
     return layer
 
 
+def _is_zarr_selector_value(value: Any) -> bool:
+    """Check one dimension's entry of a Zarr selector.
+
+    Args:
+        value: The entry: a finite number, a string, or the explicit
+            ``{"selected": ..., "type": "index" | "value"}`` form.
+
+    Returns:
+        Whether the app can read the entry.
+    """
+    if isinstance(value, dict):
+        if not set(value) <= {"selected", "type"}:
+            return False
+        selected, kind = value.get("selected"), value.get("type", "value")
+        if kind == "index":
+            return isinstance(selected, int) and not isinstance(selected, bool) and selected >= 0
+        return (
+            kind == "value" and not isinstance(selected, dict) and _is_zarr_selector_value(selected)
+        )
+    # bool is an int subclass, but True names neither a position nor a value.
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, (int, float, str)) and (
+        not isinstance(value, float) or math.isfinite(value)
+    )
+
+
 def _resolve_bounds(bounds: list[float] | None) -> list[float] | None:
     """Validate optional layer bounds and coerce them to floats.
 
@@ -347,7 +421,7 @@ def zarr_layer(
     variable: str,
     *,
     icechunk_branch: str | None = None,
-    selector: dict[str, int | float | str] | None = None,
+    selector: dict[str, int | float | str | dict[str, Any]] | None = None,
     clim: list[float] | None = None,
     colormap: str | None = None,
     bounds: list[float] | None = None,
@@ -372,8 +446,11 @@ def zarr_layer(
         icechunk_branch: Branch of a public HTTP(S) Icechunk repository, e.g.
             ``"main"``. Omit for a plain Zarr store. Encoded ``#icechunk=``
             URLs from saved projects are also accepted.
-        selector: Non-spatial dimension values to slice, e.g.
-            ``{"time": 0}`` or ``{"band": "B04"}``.
+        selector: Slice of each non-spatial dimension: an array position as
+            ``{"time": {"selected": 0, "type": "index"}}``, or a coordinate
+            value such as ``{"band": "B04"}``, which only the MapLibre
+            renderer matches reliably. Renderers read a bare number
+            differently, so prefer the explicit form for numbers.
         clim: ``[min, max]`` color range.
         colormap: Colormap name (e.g. ``"viridis"``).
         bounds: ``[west, south, east, north]`` when the store lacks coordinates.
@@ -429,13 +506,14 @@ def zarr_layer(
     if selector is not None and (
         not isinstance(selector, dict)
         or not all(
-            isinstance(key, str)
-            and isinstance(value, (int, float, str))
-            and (not isinstance(value, float) or math.isfinite(value))
+            isinstance(key, str) and _is_zarr_selector_value(value)
             for key, value in selector.items()
         )
     ):
-        raise ValueError("zarr_layer: selector must map dimension names to numbers or strings")
+        raise ValueError(
+            "zarr_layer: selector must map dimension names to numbers, strings, or "
+            '{"selected": ..., "type": "index" | "value"}'
+        )
     if clim is not None:
         try:
             clim = [float(clim[0]), float(clim[1])] if len(clim) == 2 else None
@@ -456,14 +534,14 @@ def zarr_layer(
         "type": "raster",
         "url": store_url,
         "variable": variable.strip(),
-        "selector": dict(selector or {}),
+        "selector": copy.deepcopy(selector or {}),
     }
     metadata: dict[str, Any] = {
         "externalNativeLayer": True,
         "identifiable": False,
         "nativeLayerIds": [layer["id"]],
         "paintMode": "plugin",
-        "selector": dict(selector or {}),
+        "selector": copy.deepcopy(selector or {}),
         "sourceKind": "zarr-url",
         "tileType": "raster",
         "variable": variable.strip(),

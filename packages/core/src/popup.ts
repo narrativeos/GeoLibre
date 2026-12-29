@@ -28,6 +28,7 @@ import type {
   PopupFieldConfig,
   PopupFieldFormat,
   PopupFieldKind,
+  PopupRankOrder,
 } from "./types";
 
 /** Match an inline base64 raster image (excludes SVG, which can carry scripts). */
@@ -47,6 +48,12 @@ export interface PopupRow {
   kind: PopupFieldKind;
   /** Link text for a `"link"` row; falls back to the value. */
   linkLabel?: string;
+  /**
+   * The order the author ranks this field by, when they asked for one; see
+   * {@link popupRankOrder}. `rankPopupRows` turns it into the value's place
+   * among the layer's features.
+   */
+  rank?: PopupRankOrder;
 }
 
 /**
@@ -192,12 +199,27 @@ function toDate(value: unknown): Date | null {
   return null;
 }
 
-function formatDate(date: Date, dateFormat: PopupDateFormat, locale?: string): string {
+/** True for a plain day such as `2024-02-29`, which names no moment in any zone. */
+function isPlainDay(value: unknown): boolean {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+/**
+ * Format a date in local time, or in UTC for a plain day: `Date` parses one as
+ * midnight UTC, which is the day before west of Greenwich.
+ */
+function formatDate(
+  date: Date,
+  dateFormat: PopupDateFormat,
+  locale?: string,
+  plainDay = false,
+): string {
+  const zone = plainDay ? { timeZone: "UTC" } : undefined;
   switch (dateFormat) {
     case "datetime":
-      return date.toLocaleString(locale);
+      return date.toLocaleString(locale, zone);
     case "time":
-      return date.toLocaleTimeString(locale);
+      return date.toLocaleTimeString(locale, zone);
     case "iso":
       return date.toISOString();
     case "year":
@@ -206,10 +228,10 @@ function formatDate(date: Date, dateFormat: PopupDateFormat, locale?: string): s
       // the year in UTC while the neighbouring formats read local would make
       // "Year" disagree with "Date" for the same timestamp near a year
       // boundary (2026-01-01T02:00:00Z is Dec 31 2025 in UTC-8).
-      return String(date.getFullYear());
+      return String(plainDay ? date.getUTCFullYear() : date.getFullYear());
     case "date":
     default:
-      return date.toLocaleDateString(locale);
+      return date.toLocaleDateString(locale, zone);
   }
 }
 
@@ -218,6 +240,47 @@ export function stringifyPopupValue(value: unknown): string {
   if (value == null) return "";
   if (typeof value === "object") return JSON.stringify(value);
   return String(value);
+}
+
+/**
+ * The number a `"number"` field's value holds, or `null` when it holds none: a
+ * missing or blank value, or text that is not a number. A numeric string
+ * counts, since a column of them is what the author formats as numbers.
+ *
+ * {@link formatPopupValue} and the rank of a field both read a value through
+ * this, so a value is ranked exactly when the popup prints it as a number.
+ */
+export function popupNumericValue(value: unknown): number | null {
+  if (value == null || (typeof value === "string" && value.trim() === "")) return null;
+  const numeric = typeof value === "number" ? value : Number(stringifyPopupValue(value));
+  return Number.isFinite(numeric) ? numeric : null;
+}
+
+/**
+ * The order a field is ranked by, or `undefined` when it is not ranked.
+ *
+ * Only a `"number"` field ranks: any other kind holds text, dates or links,
+ * which have no place in an order of sizes. The value comes from untrusted
+ * JSON, so anything but the two known orders means no rank.
+ */
+export function popupRankOrder(
+  config: Pick<PopupFieldConfig, "kind" | "rank">,
+): PopupRankOrder | undefined {
+  if (config.kind !== "number") return undefined;
+  return config.rank === "highest" || config.rank === "lowest" ? config.rank : undefined;
+}
+
+/**
+ * Whether a popup design ranks any field at all.
+ *
+ * Most popups rank nothing, so a caller with work to do before it can rank
+ * (the grouped Identify popup resolves every result's rows first) asks this
+ * and skips that work for them. The config is untrusted JSON: a missing or
+ * malformed `fields` ranks nothing.
+ */
+export function popupRanksFields(popup: LayerPopupConfig | undefined): boolean {
+  if (!Array.isArray(popup?.fields)) return false;
+  return popup.fields.some((config) => Boolean(config) && popupRankOrder(config) !== undefined);
 }
 
 /**
@@ -242,14 +305,13 @@ export function formatPopupValue(
 
   let body: string;
   if (kind === "number") {
-    const numeric = typeof value === "number" ? value : Number(stringifyPopupValue(value));
-    body = Number.isFinite(numeric)
-      ? formatNumber(numeric, format, options.locale)
-      : stringifyPopupValue(value);
+    const numeric = popupNumericValue(value);
+    body =
+      numeric !== null ? formatNumber(numeric, format, options.locale) : stringifyPopupValue(value);
   } else if (kind === "date") {
     const date = toDate(value);
     body = date
-      ? formatDate(date, format.dateFormat ?? "date", options.locale)
+      ? formatDate(date, format.dateFormat ?? "date", options.locale, isPlainDay(value))
       : stringifyPopupValue(value);
   } else {
     body = stringifyPopupValue(value);
@@ -284,7 +346,16 @@ export function visiblePopupProperties(
 ): Record<string, unknown> {
   const visible: Record<string, unknown> = {};
   for (const key of visiblePopupFields(properties, fieldVisibility)) {
-    visible[key] = properties[key];
+    if (key === "__proto__") {
+      Object.defineProperty(visible, key, {
+        value: properties[key],
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } else {
+      visible[key] = properties[key];
+    }
   }
   return visible;
 }
@@ -355,6 +426,7 @@ export function resolvePopupRows(
     // picture.
     if (hover && rendersAsImage(config.kind ?? "auto", value)) continue;
     seen.add(config.field);
+    const rank = popupRankOrder(config);
     rows.push({
       field: config.field,
       label: popupFieldLabel(config),
@@ -364,6 +436,7 @@ export function resolvePopupRows(
       ...(trimmedString(config.format?.linkLabel)
         ? { linkLabel: trimmedString(config.format?.linkLabel) }
         : {}),
+      ...(rank ? { rank } : {}),
     });
   }
   return rows;

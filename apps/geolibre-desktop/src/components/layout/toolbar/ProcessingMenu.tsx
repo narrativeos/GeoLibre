@@ -1,5 +1,4 @@
 import { type NetworkToolKind, useAppCapability, useAppStore } from "@geolibre/core";
-import { isEarthEngineAvailable } from "@geolibre/plugins/earth-engine-auth";
 import {
   Button,
   DropdownMenu,
@@ -15,6 +14,7 @@ import {
 import { Wrench } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { EARTH_ENGINE_AVAILABLE } from "../../../lib/earth-engine-availability";
 import { isMobile } from "../../../lib/is-mobile";
 import type { ToolbarPanel } from "../../../hooks/useToolbarPanels";
 import type { ParseKeys } from "i18next";
@@ -52,15 +52,7 @@ function subcatKey(label: string): string {
   return `processing.whitebox.menuSubcategory.${whiteboxMenuSubcategorySlug(label)}`;
 }
 
-// Earth Engine sign-in needs the Rust loopback OAuth listener, which the Apple
-// App Store builds (Mac App Store and iOS) compile out so the app claims no
-// `com.apple.security.network.server` entitlement — App Review rejected it
-// otherwise. Module scope, like IS_MAS_BUILD: the build flag and user agent it
-// reads are fixed for the session, so there is nothing to recompute per render.
-// The command palette's gate (useToolbarCommands) reads the same constant.
-export const EARTH_ENGINE_AVAILABLE = isEarthEngineAvailable();
-
-interface ProcessingMenuProps {
+export interface ProcessingMenuProps {
   chrome: ToolbarChrome;
   commands: Command[];
   earthEnginePanel: ToolbarPanel;
@@ -94,6 +86,8 @@ export function ProcessingMenu({
   const setOgcProcessesOpen = useAppStore((s) => s.setOgcProcessesOpen);
   const setModelBuilderOpen = useAppStore((s) => s.setModelBuilderOpen);
   const setRasterToolOpen = useAppStore((s) => s.setRasterToolOpen);
+  const setChangeDetectionOpen = useAppStore((s) => s.setChangeDetectionOpen);
+  const setEmbeddingAnalyticsOpen = useAppStore((s) => s.setEmbeddingAnalyticsOpen);
   const setSegmentationOpen = useAppStore((s) => s.setSegmentationOpen);
   const setObjectDetectionOpen = useAppStore((s) => s.setObjectDetectionOpen);
   const setSegmentEverythingOpen = useAppStore((s) => s.setSegmentEverythingOpen);
@@ -768,6 +762,9 @@ export function ProcessingMenu({
                     <DropdownMenuLabel className="text-xs text-muted-foreground">
                       {t("toolbar.item.subGroupChangeDetection")}
                     </DropdownMenuLabel>
+                    <DropdownMenuItem onSelect={() => setChangeDetectionOpen(true)}>
+                      {t("changeDetection.menuItem")}
+                    </DropdownMenuItem>
                     {RASTER_CHANGE_TOOLS.map(({ kind, titleKey }) => (
                       <DropdownMenuItem key={kind} onSelect={() => setRasterToolOpen(kind)}>
                         {t(titleKey)}
@@ -852,6 +849,9 @@ export function ProcessingMenu({
                   {t("toolbar.command.segmentEverything")}
                 </DropdownMenuItem>
               )}
+              <DropdownMenuItem onSelect={() => setEmbeddingAnalyticsOpen(true)}>
+                {t("embeddingAnalytics.menuItem")}
+              </DropdownMenuItem>
               {!mobile && <CapabilityNotice id={SIDECAR_DENIED_ID} capability={sidecarDeniedCap} />}
             </DropdownMenuSubContent>
           </DropdownMenuSub>

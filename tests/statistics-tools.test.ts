@@ -3,6 +3,7 @@ import { afterEach, describe, it } from "node:test";
 import {
   DEFAULT_LAYER_STYLE,
   geodesicDistance,
+  getActiveMeanRadiusMeters,
   setActiveEllipsoidId,
   type GeoLibreLayer,
 } from "@geolibre/core";
@@ -28,7 +29,7 @@ import {
   spaceTimeCubeSteps,
   timestampResolutionMs,
 } from "../packages/processing/src/statistics-tools";
-import type { Feature, FeatureCollection, Point } from "geojson";
+import type { Feature, FeatureCollection, MultiPolygon, Point, Polygon, Position } from "geojson";
 
 /** Build a point layer from [lon, lat, properties] tuples. */
 function pointLayer(
@@ -74,6 +75,12 @@ function run(
     addResultLayer: (name, geojson, options) => results.push({ name, geojson, options }),
   });
   return { messages, results };
+}
+
+/** The rings of a grid cell, which is in two parts when it lies across ±180°. */
+function cellRings(cell: Feature): Position[][] {
+  const { type, coordinates } = cell.geometry as Polygon | MultiPolygon;
+  return type === "Polygon" ? [coordinates[0]] : coordinates.map(([ring]) => ring);
 }
 
 /** Parse the numeric value off a logged "Label: 1.2345" line. */
@@ -137,11 +144,24 @@ describe("global Moran's I", () => {
     assert.ok(observed < 0, `expected I < 0, got ${observed}`);
   });
 
+  it("does not call a field clustered when every permutation gives the same I", () => {
+    // Every feature neighbors all the others, so the order of the values cannot
+    // change I. Only rounding does, as the sums run in another order.
+    const layer = gradientLine([0.1, 0.7, 1.3, 2.9, 3.1, 4.7, 5.3, 6.1, 7.9, 8.3]);
+    const { messages } = run(globalMoransITool, layer, { k: 9, permutations: 99 });
+    assert.equal(loggedNumber(messages, "p (sim):"), 1);
+    assert.ok(messages.some((m) => m.includes("no significant spatial autocorrelation")));
+  });
+
   it("errors on a constant field and on too few features", () => {
     const constant = run(globalMoransITool, gradientLine([5, 5, 5, 5]), {
       k: 2,
     });
     assert.ok(constant.messages.some((m) => m.includes("constant")));
+
+    // The mean of ten values of 0.1 is not 0.1, so their variance is not 0.
+    const decimals = run(globalMoransITool, gradientLine(new Array(10).fill(0.1)), { k: 2 });
+    assert.ok(decimals.messages.some((m) => m.includes("constant")));
 
     const tooFew = run(globalMoransITool, gradientLine([1, 2]), { k: 1 });
     assert.ok(tooFew.messages.some((m) => m.includes("at least 3")));
@@ -182,6 +202,31 @@ describe("Getis-Ord Gi*", () => {
     const { messages } = run(getisOrdTool, layer, { k: 2 });
     assert.ok(messages.some((m) => m.includes("constant")));
   });
+
+  it("does not treat timestamps one millisecond apart as constant", () => {
+    const values = Array.from({ length: 20 }, (_, i) => 1.6e12 + (i < 10 ? 0 : 1));
+    const { results } = run(getisOrdTool, gradientLine(values), { k: 2 });
+    const z = results[0].geojson.features.map((f) => f.properties?.["v_gi_z"] as number);
+    assert.ok(z[0] < -1 && z[19] > 1, `${z}`);
+  });
+
+  it("does not make hot or cold spots of a constant decimal", () => {
+    for (const v of [0.1, 0.7, -3.3]) {
+      const { messages, results } = run(getisOrdTool, gradientLine(new Array(100).fill(v)), {
+        k: 8,
+      });
+      assert.equal(results.length, 0, `${v}`);
+      assert.ok(messages.some((m) => m.includes("constant")));
+    }
+  });
+
+  it("does not make hot or cold spots of equal values that were rounded differently", () => {
+    // 0.1 + 0.2 is 0.30000000000000004.
+    const values = Array.from({ length: 100 }, (_, i) => (i < 50 ? 0.3 : 0.1 + 0.2));
+    const { messages, results } = run(getisOrdTool, gradientLine(values), { k: 8 });
+    assert.equal(results.length, 0);
+    assert.ok(messages.some((m) => m.includes("constant")));
+  });
 });
 
 describe("local Moran's I (LISA)", () => {
@@ -206,6 +251,62 @@ describe("local Moran's I (LISA)", () => {
       assert.equal(f.properties?.["v_lisa_q"], 1);
       assert.ok((f.properties?.["v_lisa_I"] as number) > 0);
     }
+  });
+
+  it("does not flag the only non-zero count of a layer as an outlier", () => {
+    // Whichever features the permutations draw as neighbors, they are zeros like
+    // the real ones, so nothing about the feature's surroundings is unusual.
+    const layer = gradientLine(Array.from({ length: 30 }, (_, i) => (i === 15 ? 1 : 0)));
+    const { results } = run(localMoransITool, layer, { k: 4, permutations: 99 });
+    const lone = results[0].geojson.features.find((f) => f.properties?.["v"] === 1);
+    assert.equal(lone?.properties?.["v_lisa_p"], 1);
+    assert.equal(lone?.properties?.["v_lisa_cluster"], "Not significant");
+  });
+
+  it("does not flag a value that equals the mean", () => {
+    // Its local I is 0 whatever the neighbors are.
+    const layer = gradientLine([-4, -3, -2, -1, 0, 1, 2, 3, 4]);
+    const { results } = run(localMoransITool, layer, { k: 2, permutations: 99 });
+    const middle = results[0].geojson.features.find((f) => f.properties?.["v"] === 0);
+    assert.equal(middle?.properties?.["v_lisa_p"], 1);
+    assert.equal(middle?.properties?.["v_lisa_cluster"], "Not significant");
+  });
+
+  it("errors when the value field is a constant decimal", () => {
+    const layer = gradientLine(new Array(10).fill(0.1));
+    const { messages, results } = run(localMoransITool, layer, { k: 2, permutations: 99 });
+    assert.equal(results.length, 0);
+    assert.ok(messages.some((m) => m.includes("constant")));
+  });
+
+  it("does not flag a value that differs from the mean only by rounding", () => {
+    // The mean of these is 0.7, but adding them up gives 0.7000000000000001.
+    const values = [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.1];
+    const mean = values.reduce((a, b) => a + b, 0) / values.length;
+    assert.notEqual(mean, 0.7);
+    const { results } = run(localMoransITool, gradientLine(values), { k: 2, permutations: 99 });
+    const middle = results[0].geojson.features.find((f) => f.properties?.["v"] === 0.7);
+    assert.equal(middle?.properties?.["v_lisa_p"], 1);
+  });
+
+  it("counts permutations that differ from the observed I by rounding as ties", () => {
+    // Every feature neighbors all the others, so each permutation adds up the
+    // same values in another order.
+    const layer = gradientLine([0.1, 0.7, 1.3, 2.9, 3.1, 4.7, 5.3, 6.1, 7.9, 8.3]);
+    const { results } = run(localMoransITool, layer, { k: 9, permutations: 99 });
+    for (const f of results[0].geojson.features) assert.equal(f.properties?.["v_lisa_p"], 1);
+  });
+
+  it("still finds a cluster of ones among zeros, and a zero inside it", () => {
+    // 60 features in a row. Of the four neighbors of the 0 in the middle of the
+    // ones, all are ones, which a random draw gives once in about 2,200 times.
+    const ones = new Set([20, 21, 22, 23, 24, 26, 27, 28, 29, 30]);
+    const layer = gradientLine(Array.from({ length: 60 }, (_, i) => (ones.has(i) ? 1 : 0)));
+    const { results } = run(localMoransITool, layer, { k: 4, permutations: 999 });
+    const cluster = results[0].geojson.features.map((f) => f.properties?.["v_lisa_cluster"]);
+    assert.equal(cluster[22], "High-High");
+    assert.equal(cluster[25], "Low-High");
+    assert.equal(cluster[45], "Not significant");
   });
 
   it("finds a polygon's neighbors from its area centroid, not its vertex mean", () => {
@@ -505,10 +606,11 @@ describe("average nearest neighbor", () => {
       ]),
       {},
     ).messages;
-    // Study area 441,233,920,694,280.7 m² (-180..180, -60..60).
+    // Study area 330,925,440,520,710.6 m² (-60..60, and 270° wide: the points are
+    // 90° apart, and the box leaves out one of the gaps).
     assert.equal(loggedNumber(globe, "Observed mean distance:"), 7737790.92);
-    assert.equal(loggedNumber(globe, "Expected mean distance:"), 4696987.97);
-    assert.equal(loggedNumber(globe, "NN ratio:"), 1.6474);
+    assert.equal(loggedNumber(globe, "Expected mean distance:"), 4067710.91);
+    assert.equal(loggedNumber(globe, "NN ratio:"), 1.9022);
 
     const wide = run(
       averageNearestNeighborTool,
@@ -519,10 +621,23 @@ describe("average nearest neighbor", () => {
       ]),
       {},
     ).messages;
-    // Study area 42,550,157,488,306.9 m² (-179..179, 10..20).
+    // Study area 21,512,789,121,183.1 m² (0..181 across ±180°, 10..20).
     assert.equal(loggedNumber(wide, "Observed mean distance:"), 6128459.07);
-    assert.equal(loggedNumber(wide, "Expected mean distance:"), 1883041.81);
-    assert.equal(loggedNumber(wide, "NN ratio:"), 3.2546);
+    assert.equal(loggedNumber(wide, "Expected mean distance:"), 1338929.58);
+    assert.equal(loggedNumber(wide, "NN ratio:"), 4.5771);
+
+    // The widest gap is left out where it is: here around 0°, so the study area
+    // reaches from 100° across ±180° to -100°, as from 10° to 170°.
+    const area = (west: number, east: number) =>
+      run(
+        averageNearestNeighborTool,
+        pointLayer([
+          [west, 10, {}],
+          [east, 20, {}],
+        ]),
+        {},
+      ).messages;
+    assert.deepEqual(area(100, -100), area(10, 170));
   });
 
   it("skips a point whose latitude is beyond the pole", () => {
@@ -684,6 +799,25 @@ describe("kernel density", () => {
     );
   });
 
+  it("keeps the shape of the surface when the bandwidth is large", () => {
+    // One point: the density per km² at its centre is 3 / (π h²).
+    const surface = (bandwidth: number) =>
+      run(kernelDensityTool, pointLayer([[0, 0, {}]]), { bandwidth, cellSize: bandwidth / 10 })
+        .results[0].geojson.features;
+    const distinctNorms = (cells: Feature[]) =>
+      new Set(cells.map((f) => f.properties?.["density_norm"])).size;
+    const expected = distinctNorms(surface(1));
+    for (const bandwidth of [100, 1000, 3000]) {
+      const cells = surface(bandwidth);
+      // The densest cells touch the point, so they reach almost the full height.
+      const peak = Math.max(...cells.map((f) => f.properties?.["density"] as number));
+      const height = 3 / (Math.PI * bandwidth ** 2);
+      assert.ok(peak > 0.98 * height && peak <= height, `${bandwidth} km: peak ${peak}`);
+      assert.equal(Math.max(...cells.map((f) => f.properties?.["density_norm"] as number)), 1);
+      assert.ok(distinctNorms(cells) >= expected, `${bandwidth} km: ${distinctNorms(cells)} steps`);
+    }
+  });
+
   it("errors on a non-positive bandwidth", () => {
     const layer = pointLayer([
       [0, 0, {}],
@@ -694,6 +828,184 @@ describe("kernel density", () => {
       cellSize: 0.25,
     });
     assert.ok(messages.some((m) => m.includes("must be positive")));
+  });
+});
+
+describe("kernel density grid", () => {
+  afterEach(() => setActiveEllipsoidId("earth"));
+
+  /** Density summed over the area of the cells: how many points the surface holds. */
+  function pointsInSurface(cells: Feature[]): number {
+    const toRad = Math.PI / 180;
+    const radiusKm = getActiveMeanRadiusMeters() / 1000;
+    return cells.reduce((total, cell) => {
+      const areas = cellRings(cell).map(([[west, south], , [east, north]]) => {
+        const zone = Math.sin(north * toRad) - Math.sin(south * toRad);
+        return radiusKm ** 2 * (east - west) * toRad * zone;
+      });
+      const area = areas.reduce((sum, part) => sum + part, 0);
+      return total + area * (cell.properties?.["density"] as number);
+    }, 0);
+  }
+
+  const cases: Array<[string, string, Array<[number, number]>, number]> = [
+    ["on the Moon", "moon", [[10, 20]], 20],
+    ["on Mars", "mars", [[10, 20]], 20],
+    [
+      "at high and low latitudes",
+      "earth",
+      [
+        [10, 0],
+        [10, 70],
+      ],
+      400,
+    ],
+    ["around a pole", "earth", [[10, 89]], 400],
+    ["on a pole", "earth", [[10, 90]], 400],
+    ["on the south pole", "earth", [[10, -90]], 50],
+  ];
+  for (const [name, body, coords, bandwidth] of cases) {
+    it(`covers the whole search radius of each point ${name}`, () => {
+      setActiveEllipsoidId(body);
+      const layer = pointLayer(coords.map(([lon, lat]) => [lon, lat, {}]));
+      const { results } = run(kernelDensityTool, layer, { bandwidth, cellSize: bandwidth / 10 });
+      const held = pointsInSurface(results[0].geojson.features);
+      assert.ok(Math.abs(held / coords.length - 1) < 0.03, `${held} of ${coords.length} points`);
+      const corners = results[0].geojson.features.flatMap(cellRings).flat();
+      const lons = corners.map(([lon]) => lon);
+      const north = Math.max(...corners.map(([, lat]) => lat));
+      assert.ok(north <= 90, `a cell up to latitude ${north}`);
+      assert.ok(Math.min(...lons) >= -180 && Math.max(...lons) <= 180, "a cell past ±180°");
+    });
+  }
+
+  it("is sized from the points it uses", () => {
+    const used: Array<[number, number, Record<string, unknown>]> = [
+      [10, 45, { w: 1 }],
+      [10.5, 45.2, { w: 2 }],
+    ];
+    const params = { bandwidth: 50, cellSize: 5, weightField: "w" };
+    const expected = run(kernelDensityTool, pointLayer(used), params);
+    assert.equal(expected.results.length, 1);
+    // A placeholder position, and a point without a weight on another continent.
+    const layer = pointLayer([...used, [9999, 9999, { w: 1 }], [-70, -30, { w: "n/a" }]]);
+    assert.deepEqual(run(kernelDensityTool, layer, params), expected);
+  });
+});
+
+describe("statistics across ±180°", () => {
+  /** A scatter of 40 points, 6° wide, around a longitude on the 20th parallel south. */
+  function scatter(centre: number): GeoLibreLayer {
+    return pointLayer(
+      Array.from({ length: 40 }, (_, i) => {
+        const lon = centre - 3 + ((i * 37) % 40) * 0.15;
+        const t = 1_600_000_000_000 + (i % 5) * 86_400_000;
+        return [lon > 180 ? lon - 360 : lon, -20 + ((i * 11) % 40) * 0.1, { t }];
+      }),
+    );
+  }
+  const cases: Array<[ProcessingAlgorithm, Record<string, unknown>]> = [
+    [averageNearestNeighborTool, {}],
+    [kernelDensityTool, { bandwidth: 100, cellSize: 25 }],
+    [
+      emergingHotSpotTool,
+      { timeField: "t", timeStep: 1, timeStepUnit: "days", cellSize: 100, confidence: "95" },
+    ],
+  ];
+  for (const [tool, params] of cases) {
+    it(`${tool.id} gives the result it gives anywhere else`, () => {
+      const elsewhere = run(tool, scatter(170), params);
+      const across = run(tool, scatter(180), params);
+      assert.deepEqual(across.messages, elsewhere.messages);
+      const cells = (outcome: RunOutcome) => outcome.results.flatMap((r) => r.geojson.features);
+      assert.deepEqual(
+        cells(across).map((cell) => cell.properties),
+        cells(elsewhere).map((cell) => cell.properties),
+      );
+      const lons = cells(across)
+        .flatMap(cellRings)
+        .flat()
+        .map(([lon]) => lon);
+      assert.ok(lons.every((lon) => Math.abs(lon) <= 180));
+    });
+  }
+
+  it("keeps a cell within ±180° when its west edge is just below 180°", () => {
+    for (const lon of [179.99999999999994, 179.99999999999997, 180, -180]) {
+      const layer = pointLayer(
+        [0, 1, 2].map((day) => [lon, day * 0.001, { t: 1_600_000_000_000 + day * 86_400_000 }]),
+      );
+      const { results } = run(emergingHotSpotTool, layer, {
+        timeField: "t",
+        timeStep: 1,
+        timeStepUnit: "days",
+        cellSize: 5,
+        confidence: "95",
+      });
+      const lons = results[0].geojson.features.flatMap(cellRings).flat();
+      assert.ok(
+        lons.every(([x]) => Math.abs(x) <= 180),
+        `cells of ${lon}: ${lons.map(([x]) => x).join(" ")}`,
+      );
+    }
+  });
+
+  it("takes a shape cut at ±180° as one when finding its centroid", () => {
+    const box = (west: number, east: number) => [
+      [
+        [west, 0],
+        [east, 0],
+        [east, 2],
+        [west, 2],
+        [west, 0],
+      ],
+    ];
+    const polygon = (v: number, west: number, east: number): Feature => ({
+      type: "Feature",
+      properties: { v },
+      geometry: { type: "Polygon", coordinates: box(west, east) },
+    });
+    // The centroid of the two parts is at 179.5° (-179.5° for the mirror image),
+    // next to a low value. The mean of their longitudes is 59.5°, next to a high one.
+    for (const [parts, near, far] of [
+      [
+        [box(178, 180), box(-180, -179)],
+        [178, 179],
+        [59, 60],
+      ],
+      [
+        [box(179, 180), box(-180, -178)],
+        [-179, -178],
+        [-60, -59],
+      ],
+      [
+        [box(177.1, 179.1), box(-179.5, -178.5)],
+        [178.5, 179.5],
+        [58.5, 59.5],
+      ],
+      [
+        [box(530, 532), box(-179, -177)],
+        [176, 177],
+        [-4, -3],
+      ],
+    ] as const) {
+      const layer = pointLayer([]);
+      layer.geojson = {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: { v: 10 },
+            geometry: { type: "MultiPolygon", coordinates: parts as unknown as Position[][][] },
+          },
+          polygon(0, near[0], near[1]),
+          polygon(10, far[0], far[1]),
+        ],
+      };
+      const { results } = run(localMoransITool, layer, { k: 1, permutations: 99 });
+      // High value with a low neighbor: High-Low.
+      assert.equal(results[0].geojson.features[0].properties?.["v_lisa_q"], 4);
+    }
   });
 });
 
@@ -729,6 +1041,66 @@ describe("emerging hot spot (space-time cube)", () => {
     timeStepUnit: "days",
     confidence: "95",
   };
+
+  it("sizes the cells on the active body", () => {
+    setActiveEllipsoidId("moon");
+    try {
+      const { results } = run(emergingHotSpotTool, spaceTimeLayer(), {
+        ...cubeParams,
+        cellSize: 2,
+      });
+      const [[west, south], , , [, north]] = (results[0].geojson.features[0].geometry as Polygon)
+        .coordinates[0];
+      const height = geodesicDistance([west, south], [west, north]);
+      assert.ok(Math.abs(height - 2000) < 1, `${height} m`);
+    } finally {
+      setActiveEllipsoidId("earth");
+    }
+  });
+
+  it("ends the cells at the pole", () => {
+    const layer = spaceTimeLayer();
+    for (const feature of layer.geojson!.features) {
+      const position = (feature.geometry as Point).coordinates;
+      position[1] += 89.79;
+    }
+    const { results } = run(emergingHotSpotTool, layer, { ...cubeParams, cellSize: 15 });
+    const norths = results[0].geojson.features.map(
+      (cell) => (cell.geometry as Polygon).coordinates[0][2][1],
+    );
+    assert.equal(Math.max(...norths), 90);
+  });
+
+  it("ends the cells within a full turn", () => {
+    const at = (cells: Array<[number, number]>) =>
+      pointLayer(cells.map(([lon, lat], day) => [lon, lat, { t: BASE + day * DAY_MS }]));
+    const spans = (layer: GeoLibreLayer, cellSize: number) =>
+      run(emergingHotSpotTool, layer, { ...cubeParams, cellSize }).results[0].geojson.features.map(
+        (cell) => cellRings(cell).map(([[west], [east]]) => [west, east]),
+      );
+    const nearPole: Array<[number, number]> = [
+      [0, 89.99],
+      [0, 89.995],
+      [0, 89.9999],
+    ];
+    const around = [
+      [0, 180],
+      [-180, 0],
+    ];
+    assert.deepEqual(spans(at(nearPole), 5), [around]);
+    // Longitudes past a full turn are 0, 40 and 41.
+    const unwrapped: Array<[number, number]> = [
+      [0, 0],
+      [400, 0],
+      [401, 0],
+    ];
+    const wrapped: Array<[number, number]> = [
+      [0, 0],
+      [40, 0],
+      [41, 0],
+    ];
+    assert.deepEqual(spans(at(unwrapped), 1000), spans(at(wrapped), 1000));
+  });
 
   it("builds the cube and flags a late-emerging hot spot", () => {
     const { results } = run(emergingHotSpotTool, spaceTimeLayer(), cubeParams);
@@ -803,6 +1175,185 @@ describe("emerging hot spot (space-time cube)", () => {
     assert.ok(fc.features.every((f) => (f.properties?.total as number) < 0));
   });
 
+  it("finds no pattern when every cell has the same decimal weight", () => {
+    const grid = (weights: (row: number, col: number) => number[]) => {
+      const pts: Array<[number, number, Record<string, unknown>]> = [];
+      for (let day = 0; day < 5; day++)
+        for (let row = 0; row < 5; row++)
+          for (let col = 0; col < 5; col++)
+            for (const w of weights(row, col))
+              pts.push([col * 0.05, row * 0.05, { t: BASE + day * DAY_MS, w }]);
+      return pointLayer(pts);
+    };
+    for (const layer of [
+      grid(() => [0.1]),
+      // 0.1 + 0.2 is 0.30000000000000004.
+      grid((row, col) => (row === 2 && col === 2 ? [0.1, 0.2] : [0.3])),
+    ]) {
+      const { results } = run(emergingHotSpotTool, layer, { ...cubeParams, weightField: "w" });
+      const cells = results[0].geojson.features;
+      assert.equal(cells.length, 25);
+      for (const { properties } of cells) {
+        assert.equal(properties?.pattern, "No Pattern Detected");
+        assert.equal(properties?.final_gi_z, 0);
+      }
+    }
+  });
+
+  it("keeps a hot spot that is small next to large weights", () => {
+    const run5x5 = (offset: number, corner = [offset]) => {
+      const pts: Array<[number, number, Record<string, unknown>]> = [];
+      for (let day = 0; day < 6; day++)
+        for (let row = 0; row < 5; row++)
+          for (let col = 0; col < 5; col++) {
+            const middle = Math.abs(row - 2) <= 1 && Math.abs(col - 2) <= 1;
+            for (const w of row + col === 0 ? corner : [offset + (middle ? 0.5 : 0)])
+              pts.push([col * 0.05, row * 0.05, { t: BASE + day * DAY_MS, w }]);
+          }
+      const params = { ...cubeParams, weightField: "w" };
+      const { results } = run(emergingHotSpotTool, pointLayer(pts), params);
+      return results[0].geojson.features.map((f) => f.properties?.pattern as string);
+    };
+    const patterns = run5x5(0);
+    assert.equal(patterns[12], "Persistent Hot Spot");
+    assert.deepEqual(run5x5(1e12), patterns);
+    // Here the mean of the cells is rounded too, but the middle is still found.
+    assert.equal(run5x5(1e15)[12], "Persistent Hot Spot");
+    // These cancel out exactly, so they say nothing about the other cells.
+    assert.deepEqual(run5x5(0, [1e15, 1e15, -2e15]), patterns);
+  });
+
+  it("finds the same trends when the weights of a day all shift", () => {
+    const patterns = [0, 1e6, 1e8].map((shift) => {
+      const pts: Array<[number, number, Record<string, unknown>]> = [];
+      for (let day = 0; day < 10; day++)
+        for (let cell = 0; cell < 25; cell++) {
+          const w = shift * (1 + day / 9) + ((2 * cell * cell) % 9) / 10 + (cell < 8 ? 1 : 0);
+          const lonLat = [(cell % 5) * 0.05, Math.floor(cell / 5) * 0.05] as const;
+          pts.push([...lonLat, { t: BASE + day * DAY_MS, w }]);
+        }
+      const params = { ...cubeParams, weightField: "w" };
+      const { results } = run(emergingHotSpotTool, pointLayer(pts), params);
+      return results[0].geojson.features.map((f) => f.properties?.pattern as string);
+    });
+    assert.ok(patterns[0].includes("Persistent Hot Spot"));
+    assert.deepEqual(patterns[1], patterns[0]);
+    // The weights themselves are rounded here, by more than the usual tolerance.
+    assert.deepEqual(patterns[2], patterns[0]);
+  });
+
+  it("finds no pattern when the weights of a cell cancel out", () => {
+    // 0.1 + 0.2 - 0.3 is 5.6e-17, next to cells that add up to exactly 0.
+    const pts: Array<[number, number, Record<string, unknown>]> = [];
+    for (let day = 0; day < 5; day++)
+      for (let row = 0; row < 5; row++)
+        for (let col = 0; col < 5; col++)
+          for (const w of row === 2 && col === 2 ? [0.1, 0.2, -0.3] : [0.3, -0.3])
+            pts.push([col * 0.05, row * 0.05, { t: BASE + day * DAY_MS, w }]);
+    const { results } = run(emergingHotSpotTool, pointLayer(pts), {
+      ...cubeParams,
+      weightField: "w",
+    });
+    for (const { properties } of results[0].geojson.features) {
+      assert.equal(properties?.pattern, "No Pattern Detected");
+      assert.equal(properties?.final_gi_z, 0);
+    }
+  });
+
+  it("finds no trend in a cell that is equally hot in every step", () => {
+    // Eight events a day in the middle cell and one in each of two corners. One more
+    // moves along the edge, which only changes the order the sums are added up in.
+    const pts: Array<[number, number, Record<string, unknown>]> = [];
+    for (let day = 0; day < 6; day++) {
+      const t = BASE + day * DAY_MS;
+      pts.push([0, 0, { t }], [0.4, 0.4, { t }], [0.4, 0.05 * (day + 1), { t }]);
+      for (let i = 0; i < 8; i++) pts.push([0.2, 0.2, { t }]);
+    }
+    const { results } = run(emergingHotSpotTool, pointLayer(pts), cubeParams);
+    const middle = results[0].geojson.features.find((f) => f.properties?.total === 48);
+    assert.equal(middle?.properties?.pattern, "Persistent Hot Spot");
+    assert.equal(middle?.properties?.mk_tau, 0);
+    assert.equal(middle?.properties?.mk_p, 1);
+  });
+
+  it("finds no trend in a large grid when all weights of a day are scaled", () => {
+    // Scaling a time step leaves its Gi* as it is. The corner, where the grid starts, is
+    // far from the empty cells, so the rounding of a plain sum over 160,000 cells shows.
+    const pts: Array<[number, number, Record<string, unknown>]> = [];
+    for (let day = 0; day < 10; day++) {
+      const t = BASE + day * DAY_MS;
+      const scale = 1 + 0.37 * day;
+      pts.push(
+        [0, 0, { t, w: 1000.1 * scale }],
+        [2.001, 2.001, { t, w: 500.3 * scale }],
+        [3.995, 3.995, { t, w: 0.1 * scale }],
+      );
+    }
+    const { results } = run(emergingHotSpotTool, pointLayer(pts), {
+      ...cubeParams,
+      cellSize: 1.11,
+      weightField: "w",
+    });
+    const cells = results[0].geojson.features.map((f) => f.properties);
+    assert.deepEqual(
+      cells.map((p) => p?.pattern),
+      ["Persistent Hot Spot", "Persistent Hot Spot", "No Pattern Detected"],
+    );
+    assert.deepEqual(
+      cells.map((p) => p?.mk_tau),
+      [0, 0, 0],
+    );
+  });
+
+  it("still finds the trend of a cell that gets hotter", () => {
+    const pts: Array<[number, number, Record<string, unknown>]> = [];
+    for (let day = 0; day < 6; day++) {
+      const t = BASE + day * DAY_MS;
+      for (let i = 0; i < 8; i++) pts.push([0, 0, { t }], [0.4, 0.4, { t }]);
+      for (let i = 0; i < 20 + 5 * day; i++) pts.push([0.2, 0.2, { t }]);
+    }
+    const { results } = run(emergingHotSpotTool, pointLayer(pts), cubeParams);
+    const middle = results[0].geojson.features.find((f) => f.properties?.total === 195);
+    assert.equal(middle?.properties?.pattern, "Intensifying Hot Spot");
+    assert.equal(middle?.properties?.mk_tau, 1);
+  });
+
+  it("does not lose a trend next to one very large weight", () => {
+    // The large weight squeezes the z-scores of the other cells together: the middle rises
+    // by one event a day, but its z-score by only about 1e-10.
+    const pts: Array<[number, number, Record<string, unknown>]> = [];
+    for (let day = 0; day < 6; day++) {
+      const t = BASE + day * DAY_MS;
+      pts.push([0, 0, { t, w: 1e10 }], [0.4, 0.4, { t, w: 1 }], [0.2, 0.2, { t, w: 1 + day }]);
+    }
+    const { results } = run(emergingHotSpotTool, pointLayer(pts), {
+      ...cubeParams,
+      weightField: "w",
+    });
+    const middle = results[0].geojson.features.find((f) => f.properties?.total === 21);
+    assert.equal(middle?.properties?.mk_tau, 1);
+  });
+
+  it("does not lose a trend that is made of tiny steps", () => {
+    // The z-score rises by less than the tolerance for ties each day, but by more overall.
+    const pts: Array<[number, number, Record<string, unknown>]> = [];
+    for (let day = 0; day < 6; day++) {
+      const t = BASE + day * DAY_MS;
+      pts.push(
+        [0, 0, { t, w: 8 }],
+        [0.4, 0.4, { t, w: 8 }],
+        [0.2, 0.2, { t, w: 20 + day * 2e-10 }],
+      );
+    }
+    const { results } = run(emergingHotSpotTool, pointLayer(pts), {
+      ...cubeParams,
+      weightField: "w",
+    });
+    const middle = results[0].geojson.features.find((f) => (f.properties?.total as number) > 100);
+    assert.ok((middle?.properties?.mk_tau as number) >= 0.8);
+    assert.ok((middle?.properties?.mk_p as number) < 0.05);
+  });
+
   it("counts features dropped for a missing/invalid weight in the skip tally", () => {
     const layer = spaceTimeLayer();
     // Give only some features a numeric weight; the rest are dropped as skipped.
@@ -869,6 +1420,10 @@ describe("composite score normalization", () => {
   it("gives a field with no spread the neutral 0.5", () => {
     assert.deepEqual(normalizeFieldValues([7, 7, 7], "min-max"), [0.5, 0.5, 0.5]);
     assert.deepEqual(normalizeFieldValues([7, 7, 7], "z-score"), [0.5, 0.5, 0.5]);
+    assert.deepEqual(normalizeFieldValues([0.1, 0.1, 0.1], "z-score"), [0.5, 0.5, 0.5]);
+    for (const method of ["min-max", "z-score"] as const) {
+      assert.deepEqual(normalizeFieldValues([0.3, 0.1 + 0.2], method), [0.5, 0.5]);
+    }
   });
 
   it("keeps missing values missing", () => {

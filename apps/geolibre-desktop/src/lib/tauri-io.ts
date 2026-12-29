@@ -47,6 +47,7 @@ export {
   isLoadedImageOverlay,
   isLoadedKmlSuperOverlay,
   isLoadedModel,
+  findLoadedEntry,
   isLoadedVectorLayer,
   type LoadedVectorLayer,
   type LoadedImageOverlay,
@@ -83,7 +84,9 @@ export {
   pickLocalDirectory,
   pickSavePathWithFallback,
   saveTextFileWithFallback,
+  saveTextFileWithOutcome,
   saveBinaryFileWithFallback,
+  type SaveTextFileOutcome,
 } from "./file-io/file-dialogs";
 export {
   openProjectFile,

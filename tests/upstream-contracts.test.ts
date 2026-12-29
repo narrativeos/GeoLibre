@@ -2,9 +2,18 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { LayerExtension, project } from "@deck.gl/core";
+import { GeoJsonLayer, PathLayer, ScatterplotLayer } from "@deck.gl/layers";
+import { featureCollectionToGeoArrow } from "@geolibre/core";
 import { isolateMaplibreRegistry } from "../apps/geolibre-desktop/vite-plugins/isolate-maplibre-registry";
+import { buildGeoArrowDeckLayerDescriptor } from "../packages/map/src/geoarrow-deck-layer";
 import { MAX_VECTOR_BYTES } from "../packages/plugins/src/plugins/remote-file-formats";
 import { TILER_WINDOW_SAMPLES } from "../packages/plugins/src/plugins/overviewless-raster";
+import { instantiateGeoArrowDeckLayer } from "../packages/plugins/src/plugins/shared-deck-overlay";
+import {
+  geoEditorShortcutsToRestore,
+  getGeoEditorOptions,
+} from "../packages/plugins/src/plugins/maplibre-geo-editor";
 import {
   citedSections,
   contractMessage,
@@ -69,8 +78,62 @@ function repoConstant(file: string, name: string): string {
   return match[1];
 }
 
+/** The docs/maintenance.md section for index.css's drop-zone hover overrides. */
+const DROP_ZONE_SECTION = "`maplibre-gl-vector` and `maplibre-gl-raster` — drop-zone hover colors";
+
+/**
+ * Text check that a map-control package's published scripts still name the
+ * panel and drop-zone classes index.css's hover and drag-over override
+ * selects, and still call `classList.add("dragover")`. It reads the scripts
+ * only, since the package's own stylesheet names these classes whether or not
+ * anything renders them. Finding a name in the text does not show that the
+ * drop zone is built with it: the nightly "Add Data drop zones on hover and
+ * drag-over" test in e2e/a11y-screens.spec.ts checks that.
+ *
+ * @param pkg - The upstream package.
+ * @param classes - The panel and drop-zone classes the override selects.
+ * @param workspace - Repo-relative workspace the package is resolved from.
+ */
+function assertDropZoneContract(pkg: string, classes: readonly string[], workspace = "."): void {
+  const css = readRepoFile("apps/geolibre-desktop/src/index.css");
+  const scripts = readPublishedText(pkg, { workspace, scriptsOnly: true });
+  for (const cls of classes) {
+    assert.ok(hasClassToken(css, cls), `index.css no longer selects "${cls}"; update this test`);
+    assert.ok(
+      hasClassToken(scripts, cls),
+      contractMessage(
+        pkg,
+        DROP_ZONE_SECTION,
+        `no published script names the class "${cls}"`,
+        workspace,
+      ),
+    );
+  }
+  assert.ok(
+    /classList\.add\(\s*["'`]dragover["'`]\s*\)/.test(scripts),
+    contractMessage(
+      pkg,
+      DROP_ZONE_SECTION,
+      'no published script calls classList.add("dragover")',
+      workspace,
+    ),
+  );
+}
+
 describe("maplibre-gl", () => {
   const section = "`maplibre-gl`";
+
+  it("still defines the terrain DEM methods the elevation sampler reads", () => {
+    // Internal Terrain methods, so a text check on the published bundle.
+    const text = readPublishedText("maplibre-gl", { dir: "dist" });
+    for (const name of ["getElevationAndDEMStateForLngLat", "getDrawnElevationForLngLat"]) {
+      assert.match(
+        text,
+        new RegExp(`\\b${name}\\([^)]*\\)\\{`),
+        contractMessage("maplibre-gl", section, `Terrain no longer defines ${name}`),
+      );
+    }
+  });
 
   it("still offsets the default Marker pin by DEFAULT_MARKER_OFFSET_Y", () => {
     // Text check: the offset is assigned inside the Marker constructor, which
@@ -238,6 +301,22 @@ describe("@carbonplan/zarr-layer", () => {
     for (const [token, what] of [
       ["this.minZoom = minzoom", "the constructor no longer stores `minzoom` on `this.minZoom`"],
       ["zoom >= this.minZoom", "isZoomInRange no longer reads `this.minZoom`"],
+    ]) {
+      assert.ok(
+        text.includes(token),
+        contractMessage("@carbonplan/zarr-layer", section, what, "packages/plugins"),
+      );
+    }
+  });
+
+  it("keeps the private lifecycle fields a basemap swap re-attaches it through", () => {
+    const section = "`@carbonplan/zarr-layer`: private lifecycle fields";
+    const text = readPublishedText("@carbonplan/zarr-layer", { workspace: "packages/plugins" });
+    for (const [token, what] of [
+      ["this.initPromise = this.trackInit(this._onAddAsync(", "onAdd no longer sets `initPromise`"],
+      ["this.map = map;", "onAdd no longer stores the map on `this.map`"],
+      ["this.isRemoved = true", "disposal no longer sets `isRemoved`"],
+      ["this.invalidate = () =>", "onAdd no longer installs `invalidate`"],
     ]) {
       assert.ok(
         text.includes(token),
@@ -457,9 +536,32 @@ describe("maplibre-gl-vector", () => {
       ),
     );
   });
+
+  it("still names the drop-zone classes and drag-over state index.css re-colors", () => {
+    // Text check: the panel and drop zone are built inside the control's
+    // panel code, which touches the DOM.
+    assertDropZoneContract(
+      "maplibre-gl-vector",
+      ["vector-control-panel", "vector-control-dropzone"],
+      "packages/plugins",
+    );
+  });
 });
 
 describe("maplibre-gl-lidar", () => {
+  it("still opens a tile set's tiles through the method watchLidarTileOpens wraps", async () => {
+    const { LidarControl } = await import("maplibre-gl-lidar");
+    assert.equal(
+      typeof (LidarControl.prototype as unknown as Record<string, unknown>)._openTile,
+      "function",
+      contractMessage(
+        "maplibre-gl-lidar",
+        "`maplibre-gl-lidar` (`packages/plugins/package.json`) — half checked by the compiler",
+        "LidarControl no longer has _openTile, so failed tiles go unreported",
+      ),
+    );
+  });
+
   it("still routes streamed clouds the way isStreamedLidarUrl copies", async () => {
     // loadPointCloud routes through the exported isStreamedPointCloudUrl
     // (0.22+); data-url.ts keeps a copy to stay off the lidar chunk.
@@ -473,6 +575,10 @@ describe("maplibre-gl-lidar", () => {
       "https://example.com/a.laz",
       "https://example.com/a.las",
       "https://example.com/ept.json.bak",
+      "https://example.com/tiles.vpc",
+      "https://example.com/TILES.VPC?sig=x",
+      "https://example.com/tiles.vpc#top",
+      "https://example.com/tiles.vpc.json",
     ]) {
       assert.equal(
         isStreamedLidarUrl(url),
@@ -497,6 +603,14 @@ describe("maplibre-gl-raster", () => {
         "`maplibre-gl-raster` — rasters stay out of the depth buffer",
         "the published bundle no longer sets `depthWriteEnabled: false` on raster layers",
       ),
+    );
+  });
+
+  it("still names the drop-zone classes and drag-over state index.css re-colors", () => {
+    assertDropZoneContract(
+      "maplibre-gl-raster",
+      ["mlr-control-panel", "mlr-drop-zone"],
+      "packages/plugins",
     );
   });
 });
@@ -540,6 +654,92 @@ describe("maplibre-gl-geo-editor", () => {
         "the keyboard shortcut handler is no longer registered on `document`",
       ),
     );
+  });
+
+  // The editor's tool keys preventDefault on `document`, so a tool key equal to
+  // an app bare-letter command (camera resets etc.) would swallow that command
+  // while the toolbar is open. Compare the published defaults, with GeoLibre's
+  // `toolShortcuts` overrides applied, against the app's unmodified shortcuts.
+  it("binds no enabled tool to an app bare-letter shortcut", () => {
+    const text = readPublishedText("maplibre-gl-geo-editor");
+    const section = "`maplibre-gl-geo-editor` — tool shortcut keys";
+    // Every catalog entry, with its default key when it has one. A mode missing
+    // here (rather than present with no key) means the pattern no longer fits.
+    const defaults = new Map<string, string | undefined>();
+    for (const m of text.matchAll(/\{\s*mode:\s*"(\w+)",[^{}]*\}/g)) {
+      const key = /defaultShortcut:\s*"([^"]+)"/.exec(m[0])?.[1];
+      defaults.set(m[1], key?.toLowerCase());
+    }
+    assert.ok(
+      [...defaults.values()].some(Boolean),
+      contractMessage(
+        "maplibre-gl-geo-editor",
+        section,
+        "the published bundle no longer lists `mode` / `defaultShortcut` pairs",
+      ),
+    );
+    const options = getGeoEditorOptions(null);
+    // A `null` override unbinds the tool, so it must not fall back to the default.
+    const overrides: Partial<Record<string, string | null>> = options.toolShortcuts ?? {};
+    const commands = readRepoFile(
+      "apps/geolibre-desktop/src/components/layout/toolbar/toolbar-commands.ts",
+    );
+    // Unmodified app shortcuts, in the editor's form: "r", or "shift+r" for
+    // `shift: true`. One with `shift` omitted also fires on Shift, but GeoLibre
+    // deliberately gives the shifted key to the editor so the plain key stays
+    // the app's, so it counts as the plain key only.
+    const appKeys = new Set(
+      [
+        ...commands.matchAll(
+          /shortcut:\s*\{\s*key:\s*"([a-z])"(?:,\s*shift:\s*(true|false))?\s*\}/g,
+        ),
+      ].map((m) => (m[2] === "true" ? `shift+${m[1]}` : m[1])),
+    );
+    assert.ok(appKeys.has("r") && appKeys.has("u"), "expected the camera-reset shortcuts");
+    const enabled = [...(options.drawModes ?? []), ...(options.editModes ?? [])];
+    for (const mode of enabled) {
+      assert.ok(
+        mode in overrides || defaults.has(mode),
+        contractMessage(
+          "maplibre-gl-geo-editor",
+          section,
+          `the enabled \`${mode}\` tool is missing from the parsed shortcut catalog`,
+        ),
+      );
+      const key = (mode in overrides ? overrides[mode] : defaults.get(mode))?.toLowerCase();
+      assert.ok(
+        !key || !appKeys.has(key),
+        contractMessage(
+          "maplibre-gl-geo-editor",
+          section,
+          `the \`${mode}\` tool is bound to "${key}", an app shortcut; remap it in GEO_EDITOR_OPTIONS.toolShortcuts`,
+        ),
+      );
+    }
+    // "Reset defaults" in the help panel reloads these defaults, so the
+    // onShortcutsChange handler must put each override back. The handler gets
+    // `ToolShortcutManager.getAll()`: a mode-keyed map of `normalizeShortcut`
+    // output. Check that shape on a bump; the bundle text is passed with its
+    // own casing here.
+    assert.ok(
+      /getAll\(\)\s*\{[\s\S]{0,200}?result\[mode\]\s*=\s*shortcut/.test(text),
+      contractMessage(
+        "maplibre-gl-geo-editor",
+        section,
+        "`ToolShortcutManager.getAll()` no longer returns a mode-keyed map of bindings",
+      ),
+    );
+    const rawDefaults = Object.fromEntries(
+      [...text.matchAll(/\{\s*mode:\s*"(\w+)",[^{}]*?defaultShortcut:\s*"([^"]+)"[^{}]*\}/g)].map(
+        (m) => [m[1], m[2]],
+      ),
+    );
+    const restored = geoEditorShortcutsToRestore(rawDefaults);
+    for (const [mode, override] of Object.entries(overrides)) {
+      if (override && defaults.get(mode) && appKeys.has(defaults.get(mode)!)) {
+        assert.equal(restored?.[mode as keyof typeof restored], override);
+      }
+    }
   });
 });
 
@@ -1003,6 +1203,92 @@ describe("geotiff", () => {
   });
 });
 
+describe("@deck.gl/core and @deck.gl/layers", () => {
+  it("still give the globe shader the names and the position it reads", () => {
+    const section = "`@deck.gl/core` and `@deck.gl/layers` — large layers on the globe";
+    const batch = featureCollectionToGeoArrow(
+      {
+        type: "FeatureCollection",
+        features: [
+          { type: "Feature", geometry: { type: "Point", coordinates: [10, 20] }, properties: {} },
+        ],
+      },
+      { columnar: true },
+    );
+    assert.ok(batch);
+    const layer = instantiateGeoArrowDeckLayer(
+      { core: { LayerExtension }, layers: { GeoJsonLayer, PathLayer, ScatterplotLayer } },
+      buildGeoArrowDeckLayerDescriptor("large", batch),
+    );
+    const [extension] = layer.props.extensions;
+    const { inject } = extension.getShaders.call(layer, extension) as {
+      inject: Record<string, string>;
+    };
+    const hook = "DECKGL_FILTER_GL_POSITION";
+    const shader = inject[`vs:${hook}`];
+    const module = (project as unknown as { vs: string }).vs;
+    const uniforms = [...shader.matchAll(/\bproject\.(\w+)/g)].map((match) => match[1]);
+    const constants = shader.match(/\b[A-Z][A-Z_]+\b/g) ?? [];
+    assert.ok(uniforms.length > 0 && constants.length > 0, "the globe shader reads deck.gl names");
+    for (const name of uniforms) {
+      assert.match(
+        module,
+        new RegExp(`\\b${name};`),
+        contractMessage("@deck.gl/core", section, `the project module has no "${name}" uniform`),
+      );
+    }
+    for (const name of constants) {
+      assert.match(
+        module,
+        new RegExp(`\\bconst \\w+ ${name}\\b`),
+        contractMessage("@deck.gl/core", section, `the project module has no "${name}" constant`),
+      );
+    }
+    assert.ok(
+      readPublishedText("@deck.gl/core", { dir: "dist/shaderlib" }).includes(
+        `vs:${hook}(inout vec4 position, VertexGeometry geometry)`,
+      ),
+      contractMessage("@deck.gl/core", section, `${hook} no longer takes a position and geometry`),
+    );
+    for (const dir of ["scatterplot-layer", "path-layer", "solid-polygon-layer"]) {
+      const text = readPublishedText("@deck.gl/layers", { dir: `dist/${dir}` });
+      assert.ok(
+        text.includes("geometry.position") && text.includes(`${hook}(gl_Position, geometry)`),
+        contractMessage("@deck.gl/layers", section, `${dir} no longer passes its position on`),
+      );
+    }
+  });
+});
+
+describe("@deck.gl/mesh-layers and @luma.gl/webgl", () => {
+  it("still tell the route animation when a detailed aircraft can be drawn", () => {
+    const section = "`@deck.gl/mesh-layers` and `@luma.gl/webgl` — aircraft model hand-over";
+    const scenegraph = readPublishedText("@deck.gl/mesh-layers", { dir: "dist/scenegraph-layer" });
+    assert.match(
+      scenegraph,
+      /firstDrawSignaled = true;\s*this\.props\.onFirstDraw\?\.\(\)/,
+      contractMessage("@deck.gl/mesh-layers", section, "ScenegraphLayer has no onFirstDraw call"),
+    );
+    assert.match(
+      scenegraph,
+      /_destroyScenegraphAssets\(\) \{[^}]*this\.state\.models = \[\]/,
+      contractMessage("@deck.gl/mesh-layers", section, "a dropped layer keeps its models"),
+    );
+    // A layer that deck.gl has not taken into use has no state, and must not throw.
+    const layer = new ScatterplotLayer({ id: "unused", data: [] });
+    assert.deepEqual(
+      layer.getModels(),
+      [],
+      contractMessage("@deck.gl/core", section, "getModels() of an unused layer is not empty"),
+    );
+    assert.match(
+      readPublishedText("@luma.gl/webgl", { dir: "dist/adapter/resources" }),
+      /this\.linkStatus = ["']success["']/,
+      contractMessage("@luma.gl/webgl", section, 'pipelines no longer reach linkStatus "success"'),
+    );
+  });
+});
+
 describe("maplibre-gl-splat and maplibre-three-plugin", () => {
   const splatSection = "`maplibre-gl-splat` (`packages/plugins/package.json`)";
   const maplibreSection = "`maplibre-gl`";
@@ -1042,6 +1328,34 @@ describe("maplibre-gl-splat and maplibre-three-plugin", () => {
       text,
       /addEventListener\("input"/,
       message("placement inputs no longer listen for `input` events"),
+    );
+  });
+});
+
+describe("@fontsource-variable/vazirmatn", () => {
+  it("still ships the arabic subset with the unicode-range copied into index.css", () => {
+    const pkg = "@fontsource-variable/vazirmatn";
+    const section = "`@fontsource-variable/vazirmatn` (`apps/geolibre-desktop/package.json`)";
+    const file = "files/vazirmatn-arabic-wght-normal.woff2";
+    const rangeIn = (css: string): string[] | undefined =>
+      css
+        .split("@font-face")
+        .find((block) => block.includes(file))
+        ?.match(/unicode-range:([^;]+);/)?.[1]
+        .split(",")
+        .map((range) => range.trim());
+
+    const shipped = rangeIn(readPackageFile(pkg, "wght.css"));
+    const copied = rangeIn(readRepoFile("apps/geolibre-desktop/src/index.css"));
+    assert.ok(shipped, contractMessage(pkg, section, `wght.css no longer declares ${file}`));
+    assert.ok(
+      existsSync(path.join(packageDir(pkg), file)),
+      contractMessage(pkg, section, `${file} is no longer published`),
+    );
+    assert.deepEqual(
+      copied,
+      shipped,
+      contractMessage(pkg, section, "the arabic unicode-range differs from the copy in index.css"),
     );
   });
 });

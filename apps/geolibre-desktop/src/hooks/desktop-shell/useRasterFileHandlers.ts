@@ -1,4 +1,4 @@
-import { useAppStore } from "@geolibre/core";
+import { parseCrsTransformMetadata, useAppStore } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
 import {
   addRasterToMap,
@@ -9,20 +9,20 @@ import {
   setUnrestorableRasterHandler,
   type NonTiledRasterRequest,
 } from "@geolibre/plugins/maplibre-raster";
-import {
-  convertGeoTiffToCog,
-  exceedsBrowserCogConversionLimit,
-  geoTiffSampleCount,
-  isTiff,
-  LARGE_BROWSER_COG_CONVERSION_SAMPLES,
-  readGeoTiffInfo,
-} from "@geolibre/processing";
 import type { TFunction } from "i18next";
 import { useEffect, useRef, type RefObject } from "react";
 import { dismissNotification, notify, useNotificationStore } from "../../lib/notify";
 import { notifyUnrestorableRasters } from "../../lib/local-raster-notices";
 import { startProjectImportSession } from "../../lib/project-import-session";
+import {
+  attachCrsTransformMetadata,
+  consumePendingRasterCrsTransform,
+  extractEvaluableRasterCrs,
+  peekPendingRasterCrsTransform,
+} from "../../lib/raster-crs-guard";
+import { readRasterInfo } from "../../lib/raster-info";
 import { isTauri, pickLocalRasterFiles, readRasterFileAtPath } from "../../lib/tauri-io";
+import { confirmCrsTransformPlacement } from "../useCrsTransformWarning";
 import { createAppAPI } from "../usePlugins";
 
 /**
@@ -102,9 +102,20 @@ export function useRasterFileHandlers(
         ) {
           // Declined: the striped layer can never draw, so do not leave it
           // behind as an empty row in the Layers panel.
+          consumePendingRasterCrsTransform(layerId);
           dismiss();
           return;
         }
+        // Before the read, so a missing converter fails without a full download.
+        const {
+          convertGeoTiffToCog,
+          exceedsBrowserCogConversionLimit,
+          geoTiffSampleCount,
+          isTiff,
+          LARGE_BROWSER_COG_CONVERSION_SAMPLES,
+          readGeoTiffInfo,
+        } = await import("@geolibre/processing");
+        controller.signal.throwIfAborted();
         // Read the source bytes in their own try so a failure to obtain them
         // reports a read/download problem rather than the misleading "could not
         // convert" message below, which assumes a conversion was attempted. For
@@ -166,11 +177,69 @@ export function useRasterFileHandlers(
           if (!window.confirm(message)) {
             // A striped layer can never draw, so declining drops it. A
             // confirmed (overview-less) one still draws zoomed in: keep it.
-            if (!confirmed) dismiss();
+            if (!confirmed) {
+              consumePendingRasterCrsTransform(layerId);
+              dismiss();
+            }
             return;
           }
         }
         controller.signal.throwIfAborted();
+        const preConvertLayer = useAppStore.getState().layers.find((layer) => layer.id === layerId);
+        let verifiedCrsRecord =
+          (preConvertLayer ? parseCrsTransformMetadata(preConvertLayer.metadata) : null) ??
+          peekPendingRasterCrsTransform(layerId);
+        let recheckedCrs = false;
+        // For remote sources, verify the downloaded bytes still match the CRS
+        // approved during pre-placement header inspection before transferring them.
+        if (bytesAreRemote) {
+          let bytesUrl: string | null = null;
+          let downloadedCrs: string | null = null;
+          try {
+            bytesUrl = URL.createObjectURL(new Blob([bytes as BlobPart], { type: "image/tiff" }));
+            const downloadedInfo = await readRasterInfo(bytesUrl);
+            controller.signal.throwIfAborted();
+            downloadedCrs = extractEvaluableRasterCrs(downloadedInfo);
+          } catch (inspectError) {
+            if (controller.signal.aborted) throw inspectError;
+            // Only header inspection is best-effort; if it fails, keep the prior record.
+          } finally {
+            if (bytesUrl) URL.revokeObjectURL(bytesUrl);
+          }
+          // Run confirmation OUTSIDE the best-effort catch so evaluation/prompt
+          // failures fail closed rather than silently reusing a stale approval.
+          if (
+            downloadedCrs &&
+            (!verifiedCrsRecord ||
+              downloadedCrs.trim().toUpperCase() !==
+                verifiedCrsRecord.sourceCrs.trim().toUpperCase())
+          ) {
+            let recheck: Awaited<ReturnType<typeof confirmCrsTransformPlacement>>;
+            try {
+              recheck = await confirmCrsTransformPlacement(downloadedCrs, {
+                layerName: name,
+                signal: controller.signal,
+              });
+            } catch (confirmError) {
+              if (controller.signal.aborted) throw confirmError;
+              if (!confirmed) {
+                consumePendingRasterCrsTransform(layerId);
+                dismiss();
+              }
+              throw confirmError;
+            }
+            controller.signal.throwIfAborted();
+            if (!recheck.proceed) {
+              if (!confirmed) {
+                consumePendingRasterCrsTransform(layerId);
+                dismiss();
+              }
+              return;
+            }
+            verifiedCrsRecord = recheck.record;
+            recheckedCrs = true;
+          }
+        }
         notice = notify.info(translateRef.current("raster.cogConverting", { name }), {
           durationMs: null,
           pinned: true,
@@ -191,19 +260,30 @@ export function useRasterFileHandlers(
         notice = undefined;
         // The user may have removed the source layer while it converted; adding
         // the result would bring back a layer they just deleted.
-        if (!useAppStore.getState().layers.some((layer) => layer.id === layerId)) return;
+        const sourceLayer = useAppStore.getState().layers.find((layer) => layer.id === layerId);
+        if (!sourceLayer) {
+          consumePendingRasterCrsTransform(layerId);
+          return;
+        }
+        const inheritedCrsRecord = recheckedCrs
+          ? verifiedCrsRecord
+          : (verifiedCrsRecord ??
+            parseCrsTransformMetadata(sourceLayer.metadata) ??
+            peekPendingRasterCrsTransform(layerId));
         // The cast is required: TS types Uint8Array as Uint8Array<ArrayBufferLike>,
         // which is not directly assignable to BlobPart's ArrayBufferView.
         const file = new File([cog as BlobPart], name, {
           type: "image/tiff",
         });
-        await addRasterToMap(createAppAPI(mapControllerRef), file, {
+        const replacementId = await addRasterToMap(createAppAPI(mapControllerRef), file, {
           name,
           signal: controller.signal,
         });
         // A replaced project may reuse the original raster's id, so the
         // dismissal below must not run against it.
         controller.signal.throwIfAborted();
+        consumePendingRasterCrsTransform(layerId);
+        attachCrsTransformMetadata(replacementId, inheritedCrsRecord);
         // Drop the failed layer only after the replacement is fully loaded, so
         // any failure above (conversion or re-add) leaves the original errored
         // layer (and its message) in place.
@@ -224,10 +304,27 @@ export function useRasterFileHandlers(
     // zoomed well in. Say why, and offer the conversion when the browser can
     // hold it; otherwise point at the desktop GDAL tools.
     const noticeCleanups = new Set<() => void>();
-    setOverviewlessRasterHandler((request) => {
+    let disposed = false;
+    setOverviewlessRasterHandler(async (request) => {
+      // Started before the import, so a project opened while it loads counts as
+      // a replacement and drops the notice.
+      const session = startProjectImportSession();
+      // The warning matters more than the conversion offer: without the
+      // library it still shows, pointing at the GDAL tools.
+      const processing = await import("@geolibre/processing").catch((error: unknown) => {
+        console.error("[GeoLibre] Failed to load the COG conversion tools", error);
+        return null;
+      });
+      const layerGone = () => !useAppStore.getState().layers.some((l) => l.id === request.layerId);
+      if (disposed || session.signal.aborted || layerGone()) {
+        session.dispose();
+        return;
+      }
       const t = translateRef.current;
       const convertible =
-        !request.bytesAreRemote && !exceedsBrowserCogConversionLimit(geoTiffSampleCount(request));
+        processing != null &&
+        !request.bytesAreRemote &&
+        !processing.exceedsBrowserCogConversionLimit(processing.geoTiffSampleCount(request));
       const id = notify.warning(t("raster.overviewlessNotice", { name: request.name }), {
         description: t(
           convertible ? "raster.overviewlessConvertHint" : "raster.overviewlessGdalHint",
@@ -246,8 +343,6 @@ export function useRasterFileHandlers(
       // The notice stays until dismissed, so tie it to its layer: once the
       // layer leaves the project, or another project opens (which may reuse
       // the id), its button would act on a revoked blob URL or the wrong layer.
-      const session = startProjectImportSession();
-      const layerGone = () => !useAppStore.getState().layers.some((l) => l.id === request.layerId);
       const noticeGone = () =>
         !useNotificationStore.getState().notifications.some((n) => n.id === id);
       const unsubscribers: Array<() => void> = [];
@@ -268,7 +363,23 @@ export function useRasterFileHandlers(
       noticeCleanups.add(cleanup);
       check();
     });
+    // Drop pending CRS records if an errored raster layer is deleted by the user.
+    let prevLayers = useAppStore.getState().layers;
+    let prevLayerIds = new Set(prevLayers.map((layer) => layer.id));
+    const unsubscribePendingCrs = useAppStore.subscribe((state) => {
+      if (state.layers === prevLayers) return;
+      prevLayers = state.layers;
+      const nextLayerIds = new Set(state.layers.map((layer) => layer.id));
+      for (const prevId of prevLayerIds) {
+        if (!nextLayerIds.has(prevId)) {
+          consumePendingRasterCrsTransform(prevId);
+        }
+      }
+      prevLayerIds = nextLayerIds;
+    });
     return () => {
+      disposed = true;
+      unsubscribePendingCrs();
       setNonTiledRasterHandler(null);
       setOverviewlessRasterHandler(null);
       for (const cleanup of noticeCleanups) cleanup();

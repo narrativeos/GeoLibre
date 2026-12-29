@@ -18,16 +18,27 @@ from ._constants import (
 from .credentials import (
     _CREDENTIAL_FIELD_NAMES,
     _CREDENTIAL_URL_PARAMS,
+    _EMBEDDED_URL_RE,
+    _GEOJSON_DATA_KEYS,
+    _GEOJSON_PAYLOAD_TYPES,
     _HEADER_FIELD_NAMES,
     _HEADER_REFERENCE_ONLY,
     _LAYER_CREDENTIAL_FIELDS,
     _MAX_REDACT_DEPTH,
+    _STANDALONE_URL_SCHEME_RE,
+    _WHITESPACE_OR_ANGLE_RE,
     PUBLISHABLE_PLUGIN_SETTINGS,
+    _is_coordinate_tree,
+    _is_geojson_payload,
     _normalize_credential_name,
+    _preserve_layer_geojson_payload,
     _publishable_plugin_settings,
     _redact_config,
+    _redact_layer_config_field,
     _redact_model_graph,
+    _redact_single_url,
     _redact_url,
+    _split_unbalanced_trailing_parens,
     _sweep_layer_credentials,
     redact_app_parameter,
     redact_credentials,
@@ -60,6 +71,30 @@ from .fetch import (
     _is_public_ip,
     _PublicOnlyRedirectHandler,
     load_featurecollection,
+)
+from .interactive import (
+    _ISO_DAY_RE,
+    BIVARIATE_GRID_SIZES,
+    BIVARIATE_METHODS,
+    BIVARIATE_PALETTE_4X4,
+    BIVARIATE_PALETTE_IDS,
+    BIVARIATE_PALETTES_3X3,
+    LAYER_DERIVATION_KINDS,
+    QUICK_FILTER_DATE_KINDS,
+    QUICK_FILTER_KINDS,
+    QUICK_FILTER_TEXT_OPERATORS,
+    VECTOR_TOOL_LAYER_PARAM_KEYS,
+    _compute_bivariate_breaks,
+    _finite_bound,
+    _lerp_finite,
+    _normalize_string_list,
+    _normalize_string_mapping,
+    _to_strict_finite,
+    _validate_iso_day,
+    build_bivariate_style,
+    coerce_quick_filter,
+    layer_derivation,
+    quick_filter,
 )
 from .layers import (
     DEFAULT_LAYER_STYLE,
@@ -154,9 +189,11 @@ from .popups import (
     POPUP_FIELD_KINDS,
     POPUP_IMAGE_HEIGHT_RANGE,
     POPUP_MAX_WIDTH_RANGE,
+    POPUP_RANK_ORDERS,
     _assert_tooltip_can_render,
     _coerce_popup_field,
     _normalize_key,
+    _popup_boolean,
     _popup_pixel_size,
     apply_tooltip,
     normalize_hex_color,
@@ -167,9 +204,12 @@ from .popups import (
 from .raster import (
     _ASSET_BAND_REFERENCE,
     _DATE_ONLY,
+    _DATETIME_BOUND_ERROR,
+    _RFC3339_DATETIME,
     PLANETARY_COMPUTER_SOURCE_KIND,
     _finite_number,
     _format_number,
+    _is_zarr_selector_value,
     _planetary_computer_datetime,
     _resolve_bounds,
     cog_layer,
@@ -216,6 +256,8 @@ from .services import (
     _ARCGIS_STYLE_LIMIT,
     _ENCODE_URI_SAFE,
     _EPSG_CODE,
+    _WFS_OPERATION_KEYS,
+    _WFS_VERSION_PATTERNS,
     _WMS_GETMAP_KEYS,
     ARCGIS_SERVICES,
     WMS_CRS,
@@ -228,6 +270,7 @@ from .services import (
     _normalize_wms_version,
     _read_public_arcgis_json,
     _refuse_non_json_number,
+    _resolve_wfs_version,
     arcgis_layer,
     arcgis_vector_tile_layer,
     wfs_getfeature_url,
@@ -280,6 +323,16 @@ from .styles import (
 )
 
 PROJECT_VERSION: str = _PROJECT_CONSTANTS["PROJECT_VERSION"]
+
+#: Canonical GeoLibre layer types, loaded from ``project-constants.json``
+#: (synced with ``packages/core/src/project-constants.json``).
+LAYER_TYPES: tuple[str, ...] = tuple(_PROJECT_CONSTANTS["LAYER_TYPES"])
+
+#: Layer types that support vector styling in MCP preview surfaces, loaded
+#: from ``project-constants.json`` (shared with ``@geolibre/core``).
+PREVIEW_VECTOR_STYLE_TYPES: frozenset[str] = frozenset(
+    _PROJECT_CONSTANTS["PREVIEW_VECTOR_STYLE_TYPES"]
+)
 
 
 # Loaded from project-constants.json (synced with packages/core/src/project-constants.json).

@@ -1,10 +1,17 @@
 import { useAppStore } from "@geolibre/core";
 import type { MapDiagnosticEvent } from "@geolibre/map";
+import { onLidarTileFailure } from "@geolibre/plugins/lidar-tiles";
 import type { TFunction } from "i18next";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { appendDiagnostic, observeNetworkResponses } from "../../lib/diagnostics";
 import { createLayerFailureNotifier } from "../../lib/layer-failure-notifier";
 import { mapDiagnosticLevel } from "../../lib/map-error-notification";
+import {
+  claimOfflineSourceDiagnostic,
+  isOfflineNetworkMapEvent,
+  markOfflineMapUnavailable,
+} from "../../lib/offline-map-status";
+import { notify } from "../../lib/notify";
 
 /**
  * Route map-engine diagnostic events and tile responses to Diagnostics and to
@@ -37,8 +44,50 @@ export function useMapDiagnosticEvents(t: TFunction): (event: MapDiagnosticEvent
       observeNetworkResponses((response) => layerFailureNotifier.handleNetworkResponse(response)),
     [layerFailureNotifier],
   );
+  // A point cloud tile set opens its tiles as the map reaches them. One notice per layer, kept up
+  // to date with how many have failed; the library logs each tile's address to Diagnostics.
+  useEffect(
+    () =>
+      onLidarTileFailure(({ layerId, layerName, failed, total }) => {
+        const translate = translateRef.current;
+        const message =
+          total === undefined
+            ? translate("notifications.lidarTilesFailedNoTotal", { name: layerName, count: failed })
+            : translate("notifications.lidarTilesFailed", {
+                name: layerName,
+                count: failed,
+                total,
+              });
+        notify.warning(message, {
+          description: translate("notifications.lidarTilesFailedHint"),
+          dedupeKey: `lidar-tiles:${layerId}`,
+          durationMs: null,
+        });
+      }),
+    [],
+  );
   return useCallback(
     (event: MapDiagnosticEvent) => {
+      // While offline, panning outside cached coverage fails many tile fetches
+      // in quick succession. Mark the unavailable-area state and coalesce to
+      // one warning per source instead of flooding Diagnostics and error toasts
+      // (issue #4140).
+      if (isOfflineNetworkMapEvent(event, undefined, useAppStore.getState().layers)) {
+        markOfflineMapUnavailable();
+        const sourceKey = event.layerId ?? event.source ?? "__basemap__";
+        if (claimOfflineSourceDiagnostic(sourceKey)) {
+          appendDiagnostic({
+            category: "map",
+            level: "warning",
+            message: translateRef.current("diagnostics.offlineTilesUnavailable"),
+            detail: event.detail,
+            source: event.source,
+            status: event.status,
+            url: event.url,
+          });
+        }
+        return;
+      }
       const record = appendDiagnostic({
         category: "map",
         level: mapDiagnosticLevel(event),

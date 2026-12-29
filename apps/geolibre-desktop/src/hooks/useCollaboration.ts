@@ -14,10 +14,20 @@ import {
   type CollaborationPresence,
   type GeoLibreProject,
 } from "@geolibre/core";
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
+import type {
+  FeatureConflict,
+  FeatureConflictResolution,
+  FeatureConflictResolutionResult,
+} from "@geolibre/collab-core";
 import type { MapEngine } from "@geolibre/map";
 import i18n from "../i18n";
+import {
+  computeProjectPeerDiff,
+  resolvePresenterCameraSync,
+  type ProjectPeerDiff,
+} from "../lib/collab-presence";
 import {
   buildCollaborationSnapshot,
   buildProjectEgressSnapshot,
@@ -32,13 +42,17 @@ import {
   sessionWsUrl,
 } from "../lib/collab-client";
 import {
+  CRDT_BINARY_FEATURE,
   CRDT_FEATURE,
   type CommentMutationAction,
   type ServerMessage,
   participantCanEditLayer,
 } from "../lib/collab-protocol";
 import { CollabDocSync, type CrdtModule } from "../lib/collab-doc-sync";
-import { mergeInboundCollaborationProject } from "../lib/collaboration-project";
+import {
+  mergeInboundCollaborationProject,
+  preserveLocalCollaborationRasters,
+} from "../lib/collaboration-project";
 import { createViewOnlyNotice, notifyLayerLockedRejection } from "../lib/collab-local-edits";
 
 const SNAPSHOT_DEBOUNCE_MS = 250;
@@ -88,6 +102,19 @@ export interface CollaborationApi {
   setFollowHost: (enabled: boolean) => void;
   sendChat: (text: string, coordinate?: { lng: number; lat: number } | null) => boolean;
   sendCommentMutation: (action: CommentMutationAction) => boolean;
+  lastPeerDiff?: ProjectPeerDiff | null;
+  clearPeerDiff?: () => void;
+  /** Unresolved feature-level concurrent-edit conflicts in the live session (#4184). */
+  featureConflicts?: FeatureConflict[];
+  /** Whether the conflict resolution dialog is open (#4184). */
+  conflictsDialogOpen?: boolean;
+  setConflictsDialogOpen?: (open: boolean) => void;
+  /** Apply an explicit user resolution choice for a feature conflict (#4184). */
+  resolveFeatureConflict?: (
+    layerId: string,
+    featureKey: string,
+    resolution: FeatureConflictResolution,
+  ) => FeatureConflictResolutionResult;
 }
 
 export function useCollaboration(
@@ -116,6 +143,7 @@ export function useCollaboration(
   const crdtRef = useRef<CrdtModule | null>(null);
   const docSyncRef = useRef<CollabDocSync | null>(null);
   const crdtActiveRef = useRef(false);
+  const crdtBinaryActiveRef = useRef(false);
   const delegateInstalledRef = useRef(false);
   // A local edit not yet written to the document: one scheduled behind the
   // debounce, or a snapshot still being built. Remote applies wait for it, or
@@ -143,6 +171,11 @@ export function useCollaboration(
   } | null>(null);
   const collaborationActive = useAppStore((state) => state.collaboration.isActive);
   const primaryRenderer = useAppStore((state) => state.primaryRenderer);
+  const [lastPeerDiff, setLastPeerDiff] = useState<ProjectPeerDiff | null>(null);
+  const clearPeerDiff = useCallback(() => setLastPeerDiff(null), []);
+  const [featureConflicts, setFeatureConflicts] = useState<FeatureConflict[]>([]);
+  const [conflictsDialogOpen, setConflictsDialogOpen] = useState(false);
+  const notifiedConflictIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(
     () => () => {
@@ -244,6 +277,7 @@ export function useCollaboration(
       return;
     }
     lastContentRef.current = content;
+    baseProjectRef.current = project;
     revRef.current += 1;
     connRef.current?.send({ type: "snapshot", project, rev: revRef.current });
   };
@@ -275,14 +309,16 @@ export function useCollaboration(
   const createDocSync = (crdt: CrdtModule): CollabDocSync => {
     const docSync = new CollabDocSync(crdt, {
       send: (message) => connRef.current?.send(message) ?? false,
-      applyProject: (project, initial) => {
+      sendBinary: (data) => connRef.current?.sendBinary(data) ?? false,
+      useBinary: () => crdtBinaryActiveRef.current,
+      applyProject: (project, initial, localHistoryOnly) => {
         if (docSyncRef.current !== docSync) return;
         try {
           assertImportedDocumentCopiesAvailable(
             project.layers,
             useAppStore.getState().nativeDocumentCopyError,
           );
-          applyRemoteSnapshot(project, initial);
+          applyRemoteSnapshot(project, initial, localHistoryOnly);
         } catch (error) {
           failSession(error);
         }
@@ -306,6 +342,36 @@ export function useCollaboration(
       isLocalPending: () =>
         localPendingRef.current.scheduled || localPendingRef.current.running > 0,
       onHistoryChange: () => notifyHistoryDelegateChanged(),
+      getAuthor: () => {
+        const c = useAppStore.getState().collaboration;
+        if (!c.clientId) return null;
+        return {
+          clientId: c.clientId,
+          displayName: c.selfName,
+          color: c.selfColor || "#2563eb",
+        };
+      },
+      onConflictsChange: (conflicts) => {
+        if (docSyncRef.current !== docSync) return;
+        setFeatureConflicts(conflicts);
+        const activeIds = new Set(conflicts.map((c) => c.id));
+        let hasNew = false;
+        for (const id of activeIds) {
+          if (!notifiedConflictIdsRef.current.has(id)) {
+            hasNew = true;
+            notifiedConflictIdsRef.current.add(id);
+          }
+        }
+        for (const id of Array.from(notifiedConflictIdsRef.current)) {
+          if (!activeIds.has(id)) notifiedConflictIdsRef.current.delete(id);
+        }
+        if (hasNew && conflicts.length > 0) {
+          notify.warning(
+            i18n.t("collaborate.conflictsDetectedToast", { count: conflicts.length }),
+            { dedupeKey: "collab-feature-conflicts" },
+          );
+        }
+      },
     });
     return docSync;
   };
@@ -320,16 +386,24 @@ export function useCollaboration(
     }, 200);
   };
 
-  const applyRemoteSnapshot = (project: GeoLibreProject, initial: boolean): void => {
+  const applyRemoteSnapshot = (
+    project: GeoLibreProject,
+    initial: boolean,
+    localHistoryOnly = false,
+  ): void => {
     applyingRemoteRef.current = true;
     try {
-      writeRemoteSnapshot(project, initial);
+      writeRemoteSnapshot(project, initial, localHistoryOnly);
     } finally {
       applyingRemoteRef.current = false;
     }
   };
 
-  const writeRemoteSnapshot = (project: GeoLibreProject, initial: boolean): void => {
+  const writeRemoteSnapshot = (
+    project: GeoLibreProject,
+    initial: boolean,
+    localHistoryOnly = false,
+  ): void => {
     const state = useAppStore.getState();
     const localView = mapControllerRef.current?.readView() ?? state.mapView;
     const merged = mergeInboundCollaborationProject(project, localView, state.projectPlugins);
@@ -338,15 +412,26 @@ export function useCollaboration(
     // asking. A deployment block still applies, on the join and on every later
     // snapshot (see docs/deployment-policy.md#regional-basemaps).
     if (initial) {
-      useAppStore.getState().loadProject(merged, null, {
+      setLastPeerDiff(null);
+      // A reconnect also starts from the session's project, which never carries
+      // this participant's embedded rasters.
+      const joined = {
+        ...merged,
+        layers: preserveLocalCollaborationRasters(merged.layers, state.layers, false),
+      };
+      useAppStore.getState().loadProject(joined, null, {
         rememberRecent: false,
         presenting: false,
         trustBasemap: true,
       });
     } else {
+      if (baseProjectRef.current && !localHistoryOnly) {
+        const peerDiff = computeProjectPeerDiff(baseProjectRef.current, merged);
+        if (peerDiff.hasChanges) setLastPeerDiff(peerDiff);
+      }
       const applied = applyProjectToStore(merged);
-      applied.layers = applied.layers.map((layer) =>
-        rebaseImportedDocumentLayer(layer, state.nativeDocumentCopyRoot),
+      applied.layers = preserveLocalCollaborationRasters(applied.layers, state.layers).map(
+        (layer) => rebaseImportedDocumentLayer(layer, state.nativeDocumentCopyRoot),
       );
       const gated = gateRegionalBasemap(
         applied.basemapStyleUrl,
@@ -410,6 +495,8 @@ export function useCollaboration(
         }
         const docSync = docSyncRef.current;
         crdtActiveRef.current = !!docSync && (message.features ?? []).includes(CRDT_FEATURE);
+        crdtBinaryActiveRef.current =
+          crdtActiveRef.current && (message.features ?? []).includes(CRDT_BINARY_FEATURE);
         if (crdtActiveRef.current && docSync) {
           // Per-user undo: the store's snapshot history would revert peers'
           // edits too, so undo/redo go to this participant's CRDT history.
@@ -423,15 +510,27 @@ export function useCollaboration(
           docSync.start();
         } else {
           // Snapshot fallback (e.g. a reconnect landed on an older relay):
-          // the store's own history applies again.
+          // tear down any prior CRDT document, clear CRDT conflict UI state,
+          // and let the store's own history apply again.
+          if (docSyncRef.current) {
+            docSyncRef.current.destroy();
+            docSyncRef.current = null;
+          }
+          setFeatureConflicts([]);
+          setConflictsDialogOpen(false);
+          notifiedConflictIdsRef.current.clear();
           releaseHistoryDelegate();
           if (message.snapshot) applyRemoteSnapshot(message.snapshot, true);
           else if (message.role === "host") void sendSnapshot();
         }
         if (message.role === "guest" && useAppStore.getState().collaboration.followHost) {
           const host = message.participants.find((participant) => participant.role === "host");
-          const hostView = host ? message.presence[host.clientId]?.view : null;
-          if (hostView) mapControllerRef.current?.applyView(hostView);
+          const sync = resolvePresenterCameraSync(
+            host?.clientId ?? null,
+            useAppStore.getState().collaboration.presence,
+            message.clientId,
+          );
+          if (sync) void mapControllerRef.current?.applyView(sync.view);
         }
         const pending = pendingConnectRef.current;
         pendingConnectRef.current = null;
@@ -454,8 +553,13 @@ export function useCollaboration(
           view: message.view,
         };
         store.updateCollaborationPresence(message.clientId, presence);
-        if (collab.followHost && participant?.role === "host" && message.view) {
-          mapControllerRef.current?.applyView(message.view);
+        if (collab.followHost && participant?.role === "host") {
+          const sync = resolvePresenterCameraSync(
+            message.clientId,
+            useAppStore.getState().collaboration.presence,
+            selfIdRef.current ?? "",
+          );
+          if (sync) void mapControllerRef.current?.applyView(sync.view);
         }
         break;
       }
@@ -589,7 +693,7 @@ export function useCollaboration(
         hostToken,
         inviteToken,
         ...(identity ? { identityToken: identity } : {}),
-        ...(docSyncRef.current ? { features: [CRDT_FEATURE] } : {}),
+        ...(docSyncRef.current ? { features: [CRDT_FEATURE, CRDT_BINARY_FEATURE] } : {}),
       });
       joinSentRef.current = true;
     };
@@ -721,6 +825,12 @@ export function useCollaboration(
       const conn = new CollabConnection(sessionWsUrl(baseUrl!, normalizedCode), {
         onOpen: () => {
           if (connRef.current !== conn) return;
+          // If an earlier reconnect downgraded to snapshots and tore down the
+          // inactive docSync, prepare a fresh instance so this reconnect can
+          // advertise and re-negotiate CRDT (activated only on a CRDT welcome).
+          if (!docSyncRef.current && crdtRef.current) {
+            docSyncRef.current = createDocSync(crdtRef.current);
+          }
           attach(displayName, color, hostToken, options?.inviteToken, options?.identityToken);
         },
         onMessage: (msg) => {
@@ -760,6 +870,10 @@ export function useCollaboration(
             failSession(error);
           }
         },
+        onBinaryMessage: (data) => {
+          if (connRef.current !== conn) return;
+          if (crdtActiveRef.current) docSyncRef.current?.handleBinary(data);
+        },
         onClose: (reconnecting) => {
           if (connRef.current && connRef.current !== conn) return;
           teardownRef.current?.();
@@ -788,6 +902,7 @@ export function useCollaboration(
       docSyncRef.current = null;
     }
     crdtActiveRef.current = false;
+    crdtBinaryActiveRef.current = false;
     releaseHistoryDelegate();
     presenceTeardownRef.current?.();
     presenceTeardownRef.current = null;
@@ -801,6 +916,10 @@ export function useCollaboration(
     connRef.current?.close();
     connRef.current = null;
     selfIdRef.current = null;
+    setLastPeerDiff(null);
+    setFeatureConflicts([]);
+    setConflictsDialogOpen(false);
+    notifiedConflictIdsRef.current.clear();
     if (restoreTimerRef.current) {
       clearTimeout(restoreTimerRef.current);
       restoreTimerRef.current = null;
@@ -893,10 +1012,40 @@ export function useCollaboration(
     store.setCollaboration({ followHost: enabled });
     if (!enabled) return;
     const host = store.collaboration.participants.find((p) => p.role === "host");
-    const view = host ? store.collaboration.presence[host.clientId]?.view : null;
-    if (view) mapControllerRef.current?.applyView(view);
+    const sync = resolvePresenterCameraSync(
+      host?.clientId ?? null,
+      store.collaboration.presence,
+      store.collaboration.clientId ?? "",
+    );
+    if (sync) void mapControllerRef.current?.applyView(sync.view);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const resolveFeatureConflict = useCallback(
+    (
+      layerId: string,
+      featureKey: string,
+      resolution: FeatureConflictResolution,
+    ): FeatureConflictResolutionResult => {
+      if (!canEditLayer(layerId)) {
+        return { resolved: false, reason: "invalid-choice" };
+      }
+      const docSync = docSyncRef.current;
+      if (!crdtActiveRef.current || !docSync) return { resolved: false, reason: "not-found" };
+      const result = docSync.resolveFeatureConflict(layerId, featureKey, resolution);
+      if (!result.resolved && result.reason === "already-resolved") {
+        notify.info(i18n.t("collaborate.conflictsAlreadyResolved"), {
+          dedupeKey: `collab-conflict-resolved-${layerId}-${featureKey}`,
+        });
+      } else if (!result.resolved && result.reason === "stale") {
+        notify.info(i18n.t("collaborate.conflictsUpdatedRetry"), {
+          dedupeKey: `collab-conflict-stale-${layerId}-${featureKey}`,
+        });
+      }
+      return result;
+    },
+    [canEditLayer],
+  );
 
   return {
     enabled,
@@ -916,5 +1065,11 @@ export function useCollaboration(
     setFollowHost,
     sendChat,
     sendCommentMutation,
+    lastPeerDiff,
+    clearPeerDiff,
+    featureConflicts,
+    conflictsDialogOpen,
+    setConflictsDialogOpen,
+    resolveFeatureConflict,
   };
 }

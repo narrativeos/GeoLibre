@@ -3,8 +3,11 @@ import { Button, Input, cn } from "@geolibre/ui";
 import { Eye, EyeOff, Lock, Plus, Trash2, TriangleAlert, Unlock } from "lucide-react";
 import { useMemo, type ComponentType, type ReactElement, type RefObject } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import { credentialStorageLocation } from "../../../lib/credential-store";
-import { projectCredentialsInKeychain } from "../../../lib/project-credentials";
+import { useCredentialStorageLocation } from "../../../lib/credential-store";
+import {
+  projectCredentialsInKeychain,
+  projectCredentialsStoredLocally,
+} from "../../../lib/project-credentials";
 import { supportsShareOAuth, useShareOAuthStore } from "../../../lib/share-oauth";
 import { resolveShareHost, shareHostLabel } from "../../../lib/share-geolibre";
 import { CredentialStorageNotice } from "../CredentialStorageNotice";
@@ -31,6 +34,7 @@ const SettingsTrans = Trans as ComponentType<SettingsTransProps>;
 
 const mapboxTokenComponents: TransComponents = {
   tokenLink: (
+    // eslint-disable-next-line jsx-a11y/control-has-associated-label -- react-i18next Trans injects localized link text
     <a
       className="underline"
       href="https://account.mapbox.com/access-tokens/"
@@ -42,6 +46,7 @@ const mapboxTokenComponents: TransComponents = {
 
 const arcgisKeyComponents: TransComponents = {
   keyLink: (
+    // eslint-disable-next-line jsx-a11y/control-has-associated-label -- react-i18next Trans injects localized link text
     <a
       className="underline"
       href="https://developers.arcgis.com/documentation/security-and-authentication/api-key-authentication/"
@@ -53,6 +58,7 @@ const arcgisKeyComponents: TransComponents = {
 
 const cesiumTokenComponents: TransComponents = {
   tokenLink: (
+    // eslint-disable-next-line jsx-a11y/control-has-associated-label -- react-i18next Trans injects localized link text
     <a
       className="underline"
       href="https://ion.cesium.com/tokens"
@@ -107,10 +113,14 @@ export function EnvironmentSection({
   const shareBaseUrl = shareHostState.baseUrl;
   const shareHost = shareHostLabel();
   const shareSettingsUrl = shareBaseUrl ? `${shareBaseUrl}/settings` : null;
-  const keychainStorage = credentialStorageLocation() === "keychain";
+  const credentialLocation = useCredentialStorageLocation();
+  const keychainStorage = credentialLocation === "keychain";
+  const sessionStorageOnly = credentialLocation === "session";
   const projectKeychainWritable = projectCredentialsInKeychain();
+  const projectLocalWritable = projectCredentialsStoredLocally();
   const shareTokenComponents: TransComponents = {
     tokenLink: (
+      // eslint-disable-next-line jsx-a11y/control-has-associated-label -- react-i18next Trans injects localized link text
       <a
         className="underline"
         href={shareSettingsUrl ?? undefined}
@@ -222,7 +232,9 @@ export function EnvironmentSection({
               {t(
                 keychainStorage
                   ? "settings.env.tokenStorageNoteKeychain"
-                  : "settings.env.tokenStorageNote",
+                  : sessionStorageOnly
+                    ? "settings.env.tokenStorageNoteSession"
+                    : "settings.env.tokenStorageNote",
                 { shareHost },
               )}
             </p>
@@ -252,7 +264,9 @@ export function EnvironmentSection({
           {t(
             keychainStorage
               ? "settings.env.cesiumTokenStorageNoteKeychain"
-              : "settings.env.cesiumTokenStorageNote",
+              : sessionStorageOnly
+                ? "settings.env.cesiumTokenStorageNoteSession"
+                : "settings.env.cesiumTokenStorageNote",
           )}
         </p>
       </div>
@@ -282,7 +296,9 @@ export function EnvironmentSection({
           {t(
             keychainStorage
               ? "settings.env.mapboxTokenStorageNoteKeychain"
-              : "settings.env.mapboxTokenStorageNote",
+              : sessionStorageOnly
+                ? "settings.env.mapboxTokenStorageNoteSession"
+                : "settings.env.mapboxTokenStorageNote",
           )}
         </p>
       </div>
@@ -312,7 +328,9 @@ export function EnvironmentSection({
           {t(
             keychainStorage
               ? "settings.env.arcgisKeyStorageNoteKeychain"
-              : "settings.env.arcgisKeyStorageNote",
+              : sessionStorageOnly
+                ? "settings.env.arcgisKeyStorageNoteSession"
+                : "settings.env.arcgisKeyStorageNote",
           )}
         </p>
       </div>
@@ -337,7 +355,11 @@ export function EnvironmentSection({
             ? t("settings.env.secretsWarningKeychain")
             : keychainStorage
               ? t("settings.env.secretsWarningUnavailable")
-              : t("settings.env.secretsWarning")}
+              : sessionStorageOnly
+                ? t("settings.env.secretsWarningSession")
+                : projectLocalWritable
+                  ? t("settings.env.secretsWarningBrowser")
+                  : t("settings.env.secretsWarning")}
         </span>
       </div>
       <p className="text-xs text-muted-foreground">{t("settings.env.headerReferenceHint")}</p>

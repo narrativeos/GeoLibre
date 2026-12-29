@@ -94,12 +94,19 @@ Deployment protections remain the operator's responsibility:
   Suppress authorization request query strings, callback `Location` headers,
   and callback request query strings at the web ingress in proxy, WAF, and
   load-balancer logs.
-- **A request-size limit.** The server rejects a body over
-  `GEOLIBRE_MAX_REQUEST_BYTES` (default six times the project limit plus
-  1 KiB): an oversized declared `Content-Length` before reading the body, and a
-  chunked or HTTP/2 body as soon as the streamed bytes cross the ceiling.
-  Capping request size at the proxy as well keeps oversized uploads off the
-  application workers entirely.
+- **A request-size limit.** When `GEOLIBRE_MAX_REQUEST_BYTES` is unset,
+  non-upload routes (including JSON API, auth, and SCIM provisioning endpoints)
+  default to 2 MiB, project uploads (`POST /api/projects`,
+  `PUT /api/projects/{id}/content`) allow six times
+  `GEOLIBRE_MAX_PROJECT_BYTES` plus 1 KiB, thumbnail uploads
+  (`PUT /api/projects/{id}/thumbnail`, `PUT /api/groups/{id}/thumbnail`) allow
+  `GEOLIBRE_MAX_THUMBNAIL_BYTES` plus 1 KiB, and broker proxy `POST` routes
+  allow at least the broker request body limit. Setting
+  `GEOLIBRE_MAX_REQUEST_BYTES` overrides all routes globally. An oversized
+  declared `Content-Length` is refused before reading the body, and a chunked
+  or HTTP/2 body is cut off with `413` as soon as the streamed bytes cross the
+  ceiling. Capping request size at the proxy as well keeps oversized uploads
+  off the application workers entirely.
 - **The secret encryption key.** Set `GEOLIBRE_SECRET_KEYS` (comma-separated
   Fernet keys; see `backend/geolibre_server_api/README.md`) before configuring
   organization single sign-on or upgrading a server that has account TOTP MFA
@@ -548,17 +555,29 @@ duration. Password length is never below 8.
   sign-in after the upgrade.
 - **Administrator re-authentication:** when the organization sets
   `adminReauthSeconds`, administrator mutations (organization settings,
-  members, invitations, security policy) from a credential whose sign-in is
-  older than that return `401 {"error":"reauthentication_required"}` with
+  members, invitations, security policy, and administrator-privileged
+  mutations, publications, or transfers of organization projects) from a
+  credential whose sign-in is older than that return
+  `401 {"error":"reauthentication_required"}` with
   `WWW-Authenticate: Bearer error="insufficient_user_authentication",
-  max_age="<seconds>"` (RFC 9470). Sign in again to continue. Reads are not
-  affected.
+  max_age="<seconds>"` (RFC 9470). Sign in again to continue. Reads and
+  ordinary member/creator edits are not affected.
 - **Administrator IP allowlist:** when `adminIpAllowlist` is non-empty, every
-  administrator route of that organization from an address outside it returns
-  `403 administrative access is not allowed from this network`. The client
+  administrator route of that organization and every direct project or group
+  action relying on administrator authority (such as managing, publishing,
+  transferring, or reading another member's private organization project, or
+  publishing publicly under a restricted `publicSharingPolicy` or sharing with
+  external groups) from an address outside it returns
+  `403 administrative access is not allowed from this network`. Multi-item
+  listings (`GET /api/organizations/{id}/projects`,
+  `GET /api/projects?shared_with_me=true`, `GET /api/shares`) still return
+  `200` with administrator-only items omitted so ordinary member and creator
+  access is preserved, and on a password-protected or expired share link of
+  another member's project an excluded administrator does not receive the
+  manager bypass (receiving `401` or `410` like a non-manager). The client
   address is the direct peer unless the peer is listed in
-  `GEOLIBRE_TRUSTED_PROXIES` (comma-separated IPs or CIDRs); then the
-  rightmost untrusted `X-Forwarded-For` entry is used.
+  `GEOLIBRE_TRUSTED_PROXIES` (comma-separated IPs or CIDRs); then the rightmost
+  untrusted `X-Forwarded-For` entry is used.
 
 ### `POST /api/account/password`
 
@@ -1735,6 +1754,8 @@ Policies are validated strictly against `schema/deployment.schema.json` (version
   or fragment strings are rejected with `422` (for example,
   `geolens.url: "http://geolens.internal"` and
   `plugins.registryUrl: "http://plugins.internal/registry.json"` are rejected).
+- `layerLibrary.url` follows the same rules, and also accepts a URL relative to
+  the app such as `/layers/library.json`.
 - Catalog numeric field values must be finite and, when integral, within the
   JavaScript safe-integer range (`±(2^53 - 1)`).
 

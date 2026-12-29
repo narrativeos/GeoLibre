@@ -1,20 +1,20 @@
-import bbox from "@turf/bbox";
 import centroid from "@turf/centroid";
-import { featureCollection, polygon as turfPolygon } from "@turf/helpers";
+import { feature as turfFeature, featureCollection } from "@turf/helpers";
 import type { Feature, FeatureCollection, Geometry, MultiPolygon, Polygon } from "geojson";
 import {
-  centralAngle,
   geodesicDistance,
   geodesicRadiusBounds,
   isLonLat,
   latLonBoxArea,
   withinGeodesicDistance,
 } from "@geolibre/core/geodesic";
+import { UnitSphereKdTree, chordSqToCentralAngle } from "./spatial-index";
 import {
-  computeGeoArrowBBox,
+  antimeridianAwareBbox,
   getActiveEllipsoid,
   getActiveMeanRadiusMeters,
-  horizontalBbox,
+  partLongitudeIntervals,
+  shortestLongitudeExtent,
   type GeoLibreLayer,
 } from "@geolibre/core/worker-safe";
 import {
@@ -27,6 +27,7 @@ import {
   materializeSourceFeatures,
   readGeoArrowNumericColumn,
   resolveLayerVectorSource,
+  partTurns,
   type LayerVectorSource,
 } from "./geoarrow-input";
 import type {
@@ -77,6 +78,14 @@ function activeMeanRadiusKm(): number {
   return getActiveMeanRadiusMeters() / 1000;
 }
 
+/**
+ * Kilometres per degree of latitude on the project's active body, on the same
+ * sphere the haversine helper uses.
+ */
+function kmPerDegreeLat(): number {
+  return (activeMeanRadiusKm() * Math.PI) / 180;
+}
+
 const WEIGHTS_TYPE_OPTIONS = [
   { value: "knn", label: "K nearest neighbors" },
   { value: "distance", label: "Distance band" },
@@ -98,6 +107,45 @@ function haversineKm(lon1: number, lat1: number, lon2: number, lat2: number): nu
   return 2 * activeMeanRadiusKm() * Math.asin(Math.min(1, Math.sqrt(a)));
 }
 
+/**
+ * Change the longitudes in place to lie on the shortest arc that holds them
+ * all, so points on both sides of ±180° lie next to each other in a grid. The
+ * arc may end past 180°. Points that don't get closer that way keep their
+ * longitude.
+ */
+function joinAcrossAntimeridian(points: Array<{ lon: number }>): void {
+  const arc = shortestLongitudeExtent(points.map(({ lon }): [number, number] => [lon, lon]));
+  if (!arc) return;
+  for (const point of points) {
+    // The margin keeps a point at the start of the arc there when rounding puts it just before.
+    point.lon -= 360 * Math.floor((point.lon - arc[0] + 1e-9) / 360);
+  }
+}
+
+/** A grid cell with its longitudes within ±180°, in two parts if it lies across it. */
+function cellGeometry(
+  west: number,
+  south: number,
+  east: number,
+  north: number,
+): Polygon | MultiPolygon {
+  const ring = (from: number, to: number) => [
+    [
+      [from, south],
+      [to, south],
+      [to, north],
+      [from, north],
+      [from, south],
+    ],
+  ];
+  const turn = 360 * Math.floor((west + 180) / 360);
+  // Just below 180° the sum above rounds up to a full turn.
+  const start = Math.max(-180, west - turn);
+  const end = east - turn;
+  if (end <= 180) return { type: "Polygon", coordinates: ring(start, end) };
+  return { type: "MultiPolygon", coordinates: [ring(start, 180), ring(-180, end - 360)] };
+}
+
 /** Standard-normal CDF via an Abramowitz-Stegun erf approximation. */
 function normalCdf(z: number): number {
   const t = 1 / (1 + (0.3275911 * Math.abs(z)) / Math.SQRT2);
@@ -116,18 +164,45 @@ function twoSidedP(z: number): number {
 }
 
 /**
+ * Relative spread of equal values that were computed in different ways: 0.3 and 0.1 + 0.2.
+ * It reaches 1 at about 5.6e14, so whole numbers up to there always stay different.
+ */
+const EQUAL_VALUES_TOLERANCE = 8 * Number.EPSILON;
+
+/**
+ * Whether the values are all equal, apart from a few rounding steps. True when
+ * there are none.
+ *
+ * Their variance does not tell: the mean of a hundred values of 0.1 is not 0.1
+ * but 0.09999999999999998, so each of them is one (tiny) standard deviation above
+ * it, and all of them come out as a hot spot.
+ */
+function allEqual(values: ArrayLike<number>): boolean {
+  let min = Infinity;
+  let max = -Infinity;
+  for (let i = 0; i < values.length; i++) {
+    if (values[i] < min) min = values[i];
+    if (values[i] > max) max = values[i];
+  }
+  return max - min <= EQUAL_VALUES_TOLERANCE * Math.max(Math.abs(min), Math.abs(max));
+}
+
+/**
  * Area-weighted centroid of a polygon or multipolygon in lon/lat, holes
  * subtracted: the planar centroid GeoDa and PySAL use. Null when the area is
  * zero. Turf's `centroid` is the mean of the vertices, which a finely drawn
  * stretch of boundary pulls toward itself: kilometres off for an irregular
  * municipality, sometimes outside it, so its neighbors would be the wrong ones.
+ * Parts on both sides of ±180° count as next to each other, not as on opposite
+ * sides of the map, which would put the centroid near 0°.
  */
 function polygonCentroid(geometry: Polygon | MultiPolygon): [number, number] | null {
   const polygons = geometry.type === "Polygon" ? [geometry.coordinates] : geometry.coordinates;
+  const turns = polygons.length > 1 ? partTurns(partLongitudeIntervals(geometry)) : null;
   let totalArea = 0;
   let weightedX = 0;
   let weightedY = 0;
-  for (const rings of polygons) {
+  for (const [part, rings] of polygons.entries()) {
     // Each part sums relative to its own first vertex, which keeps precision for
     // small parts: raw lon/lat products round away most of their area.
     const [originX, originY] = rings[0][0];
@@ -159,11 +234,12 @@ function polygonCentroid(geometry: Polygon | MultiPolygon): [number, number] | n
     });
     // Parts combine by area: a part's area times its centroid, back in lon/lat.
     totalArea += signedArea;
-    weightedX += originX * signedArea + sumX;
+    weightedX += (originX + (turns?.[part] ?? 0)) * signedArea + sumX;
     weightedY += originY * signedArea + sumY;
   }
   if (!(Math.abs(totalArea) > 0)) return null;
-  const point: [number, number] = [weightedX / totalArea, weightedY / totalArea];
+  const lon = weightedX / totalArea;
+  const point: [number, number] = [turns && lon > 180 ? lon - 360 : lon, weightedY / totalArea];
   return Number.isFinite(point[0]) && Number.isFinite(point[1]) ? point : null;
 }
 
@@ -281,14 +357,56 @@ function collectNumericSampleFromSource(
 }
 
 /**
+ * Compute a padded squared 3D chord bound on the unit sphere for a maximum
+ * central angle. Padding linear chord length rather than squared chord avoids
+ * inflating short (centimeter-scale) searches while still absorbing trig and
+ * ellipsoid rounding errors across all scales.
+ */
+function paddedSearchChordSq(maxAngleRad: number): number {
+  if (maxAngleRad >= Math.PI) return 4.0001;
+  const angle = Math.max(0, maxAngleRad);
+  const chord = 2 * Math.sin(angle * 0.5);
+  const padded = chord * (1 + 1e-9) + 1e-13;
+  // Allow floating-point headroom above 4 so near-antipodal unit-sphere
+  // embeddings (whose squared chord can round slightly past 4) reach exact checks.
+  return Math.min(4.0001, padded * padded);
+}
+
+/**
+ * Prepare normalized coordinates in `[-180, 180] x [-90, 90]` for unit-sphere
+ * KD-tree indexing while keeping original coordinates for exact geodesic checks.
+ *
+ * Returns `null` when any coordinate has an extreme unwrapped longitude
+ * (`|lon| > 3600`) or out-of-range latitude (`|lat| > 90`) where floating-point
+ * reduction could lose sub-degree precision relative to `paddedSearchChordSq`,
+ * signaling callers to fall back to the exact direct scan.
+ */
+function prepareIndexCoords(coords: readonly [number, number][]): [number, number][] | null {
+  let needsNormalization = false;
+  for (let i = 0; i < coords.length; i += 1) {
+    const [lon, lat] = coords[i];
+    if (Math.abs(lon) > 3600 || Math.abs(lat) > 90) return null;
+    if (lon < -180 || lon > 180) needsNormalization = true;
+  }
+  if (!needsNormalization) return coords as [number, number][];
+  const normalized: [number, number][] = new Array(coords.length);
+  for (let i = 0; i < coords.length; i += 1) {
+    const [lon, lat] = coords[i];
+    const wrapped = lon < -180 || lon > 180 ? lon - Math.round(lon / 360) * 360 : lon;
+    normalized[i] = [wrapped, lat];
+  }
+  return normalized;
+}
+
+/**
  * Neighbor index lists for a set of points (excludes self), by geodesic
  * distance on the active body's ellipsoid.
  *
- * The geodesic costs about twenty haversines, so each pair is first bounded
- * from its central angle ({@link geodesicRadiusBounds}) and the geodesic is
- * computed only where the bounds cannot decide. The result is the same as
- * measuring every pair. The positions must pass `isLonLat`, as those from
- * `featureCoords` do, so that every distance and bound is finite.
+ * Uses a 3D unit-sphere KD-tree ({@link UnitSphereKdTree}) combined with
+ * central-angle ellipsoid bounds ({@link geodesicRadiusBounds}) to prune
+ * distant pairs before measuring exact ellipsoidal distances, preserving
+ * deterministic index-order tie-breaking. The positions must pass `isLonLat`,
+ * as those from `featureCoords` do, so every distance and bound is finite.
  */
 export function buildNeighbors(
   coords: [number, number][],
@@ -301,77 +419,122 @@ export function buildNeighbors(
   const bounds = geodesicRadiusBounds(ellipsoid);
   const { min, max } = bounds;
   const thresholdM = thresholdKm * 1000;
-  const angles = new Float64Array(n);
-  // The k smallest upper bounds of a row, kept sorted; one buffer for all rows.
   const kk = Math.max(0, Math.min(Math.trunc(k), n - 1));
   if (type === "knn" && kk === 0) {
     return Array.from({ length: n }, () => []);
   }
-  const smallest = new Float64Array(kk);
-  const neighbors: number[][] = [];
-  for (let i = 0; i < n; i++) {
-    for (let j = 0; j < n; j++) angles[j] = j === i ? 0 : centralAngle(coords[i], coords[j]);
+  if (n <= 1) {
+    return Array.from({ length: n }, () => []);
+  }
+  const indexCoords = prepareIndexCoords(coords);
+  if (!indexCoords) {
+    const direct: number[][] = [];
     if (type === "distance") {
+      for (let i = 0; i < n; i += 1) {
+        const within: number[] = [];
+        for (let j = 0; j < n; j += 1) {
+          if (i === j) continue;
+          if (withinGeodesicDistance(coords[i], coords[j], thresholdM, ellipsoid, bounds)) {
+            within.push(j);
+          }
+        }
+        direct.push(within);
+      }
+      return direct;
+    }
+    for (let i = 0; i < n; i += 1) {
+      const candidates: { j: number; d: number }[] = [];
+      for (let j = 0; j < n; j += 1) {
+        if (i === j) continue;
+        candidates.push({ j, d: geodesicDistance(coords[i], coords[j], ellipsoid) });
+      }
+      candidates.sort((a, b) => a.d - b.d || a.j - b.j);
+      direct.push(candidates.slice(0, kk).map((e) => e.j));
+    }
+    return direct;
+  }
+  const tree = new UnitSphereKdTree(indexCoords);
+  const neighbors: number[][] = [];
+
+  if (type === "distance") {
+    const maxAngle = thresholdM <= 0 ? 0 : thresholdM / min;
+    const maxChordSq = paddedSearchChordSq(maxAngle);
+    for (let i = 0; i < n; i++) {
+      const candidateIndices = tree.withinChordSq(i, maxChordSq, i);
+      candidateIndices.sort((a, b) => a - b);
       const within: number[] = [];
-      for (let j = 0; j < n; j++) {
-        if (j === i) continue;
-        if (withinGeodesicDistance(coords[i], coords[j], thresholdM, ellipsoid, bounds, angles[j]))
+      for (const j of candidateIndices) {
+        if (withinGeodesicDistance(coords[i], coords[j], thresholdM, ellipsoid, bounds)) {
           within.push(j);
+        }
       }
       neighbors.push(within);
-      continue;
     }
-    // The k nearest are all within the k-th smallest upper bound, so only the
-    // points whose lower bound reaches it need their geodesic distance.
-    // An insertion into the k smallest is O(k), so a row costs O(n k), not a
-    // full sort of its n - 1 bounds.
-    let count = 0;
-    for (let j = 0; j < n; j++) {
-      if (j === i) continue;
-      const upper = angles[j] * max;
-      if (count === kk && upper >= smallest[kk - 1]) continue;
-      let at = count < kk ? count++ : kk - 1;
-      while (at > 0 && smallest[at - 1] > upper) {
-        smallest[at] = smallest[at - 1];
-        at--;
-      }
-      smallest[at] = upper;
-    }
-    const cutoff = smallest[kk - 1];
+    return neighbors;
+  }
+
+  for (let i = 0; i < n; i++) {
+    // The k-th smallest central angle gives an exact upper bound `cutoff` on
+    // the k-th smallest ellipsoidal distance. Every point that can belong to
+    // (or tie with) the true geodesic k-NN must have central angle <= cutoff / min.
+    const kthChordSq = tree.kthNearestChordSq(i, kk, i);
+    const kthAngle = chordSqToCentralAngle(kthChordSq);
+    const cutoff = kthAngle * max;
+    const maxAngle = cutoff / min;
+    const searchChordSq = paddedSearchChordSq(maxAngle);
+    const candidateIndices = tree.withinChordSq(i, searchChordSq, i);
     const candidates: { j: number; d: number }[] = [];
-    for (let j = 0; j < n; j++) {
-      if (j === i || angles[j] * min > cutoff) continue;
-      candidates.push({ j, d: geodesicDistance(coords[i], coords[j], ellipsoid) });
+    for (const j of candidateIndices) {
+      candidates.push({
+        j,
+        d: geodesicDistance(coords[i], coords[j], ellipsoid),
+      });
     }
-    // Stable sort, so ties keep index order as when every pair is measured.
-    candidates.sort((a, b) => a.d - b.d);
-    neighbors.push(candidates.slice(0, k).map((e) => e.j));
+    // Sort by exact ellipsoidal distance with deterministic index-order tie-breaking.
+    candidates.sort((a, b) => a.d - b.d || a.j - b.j);
+    neighbors.push(candidates.slice(0, kk).map((e) => e.j));
   }
   return neighbors;
 }
 
 /**
  * Mean geodesic distance in metres from each point to its nearest neighbor,
- * with the same central-angle bounds as {@link buildNeighbors}: a point is
- * measured only if its lower bound can beat the nearest upper bound and the
- * nearest distance found so far.
+ * accelerated by a 3D unit-sphere KD-tree with exact ellipsoidal verification.
  */
 export function meanNearestNeighborDistance(coords: [number, number][]): number {
   const n = coords.length;
+  if (n === 0) return NaN;
+  if (n === 1) return Infinity;
   const ellipsoid = getActiveEllipsoid();
+  const indexCoords = prepareIndexCoords(coords);
+  if (!indexCoords) {
+    let sum = 0;
+    for (let i = 0; i < n; i += 1) {
+      let nearest = Infinity;
+      for (let j = 0; j < n; j += 1) {
+        if (i === j) continue;
+        const d = geodesicDistance(coords[i], coords[j], ellipsoid);
+        if (d < nearest) nearest = d;
+      }
+      sum += nearest;
+    }
+    return sum / n;
+  }
   const { min, max } = geodesicRadiusBounds(ellipsoid);
-  const angles = new Float64Array(n);
+  const tree = new UnitSphereKdTree(indexCoords);
   let sum = 0;
   for (let i = 0; i < n; i++) {
-    let bestUpper = Infinity;
-    for (let j = 0; j < n; j++) {
-      if (j === i) continue;
-      angles[j] = centralAngle(coords[i], coords[j]);
-      if (angles[j] * max < bestUpper) bestUpper = angles[j] * max;
+    const nearestChordSq = tree.kthNearestChordSq(i, 1, i);
+    if (!Number.isFinite(nearestChordSq)) {
+      sum += Infinity;
+      continue;
     }
+    const bestUpper = chordSqToCentralAngle(nearestChordSq) * max;
+    const maxAngle = bestUpper / min;
+    const searchChordSq = paddedSearchChordSq(maxAngle);
+    const candidateIndices = tree.withinChordSq(i, searchChordSq, i);
     let nearest = Infinity;
-    for (let j = 0; j < n; j++) {
-      if (j === i || angles[j] * min > Math.min(bestUpper, nearest)) continue;
+    for (const j of candidateIndices) {
       const d = geodesicDistance(coords[i], coords[j], ellipsoid);
       if (d < nearest) nearest = d;
     }
@@ -453,6 +616,36 @@ function readWeightsParams(ctx: ProcessingContext): {
   return { type, k, threshold, permutations };
 }
 
+// -- permutation tests -------------------------------------------------------
+
+/**
+ * Largest gap between two permuted Moran's I values that still counts as equal.
+ * I is dimensionless (products of deviations over their mean square), so one
+ * absolute tolerance serves every field, and rounding in the sums stays far below
+ * it. A value this close to the mean has an I of 0 in practice, so it ties too.
+ * Otherwise the sign of the rounding error would pick the side of each permutation.
+ */
+const PERMUTATION_TIE_TOLERANCE = 1e-9;
+
+/**
+ * Pseudo p value of an observed statistic: the share of permutations that are at
+ * least as large, or at least as small, whichever are fewer.
+ *
+ * A permutation that gives the observed value again counts on both sides. With
+ * counts or 0/1 data most of them do, and leaving them out of the lower tail
+ * would give the most ordinary value the smallest p there is.
+ */
+function permutationPValue(observed: number, permutations: number, permuted: () => number): number {
+  let atLeast = 0;
+  let atMost = 0;
+  for (let p = 0; p < permutations; p++) {
+    const value = permuted();
+    if (value >= observed - PERMUTATION_TIE_TOLERANCE) atLeast++;
+    if (value <= observed + PERMUTATION_TIE_TOLERANCE) atMost++;
+  }
+  return (Math.min(atLeast, atMost) + 1) / (permutations + 1);
+}
+
 // -- Global Moran's I --------------------------------------------------------
 
 export const globalMoransITool: ProcessingAlgorithm = {
@@ -499,7 +692,7 @@ export const globalMoransITool: ProcessingAlgorithm = {
     const mean = sample.values.reduce((a, b) => a + b, 0) / n;
     const z = sample.values.map((v) => v - mean);
     const m2 = z.reduce((acc, zi) => acc + zi * zi, 0);
-    if (m2 === 0) {
+    if (allEqual(sample.values) || m2 === 0) {
       ctx.log("Error: the value field is constant; Moran's I is undefined.");
       return;
     }
@@ -531,15 +724,11 @@ export const globalMoransITool: ProcessingAlgorithm = {
     // Standard (unconditional) permutation test: freely shuffle all values and
     // recompute I. (The conditional variant — holding z_i fixed — is used for
     // the per-feature local statistic below.)
-    let ge = 0;
     const permValues = z.slice();
-    for (let p = 0; p < permutations; p++) {
+    const pSim = permutationPValue(observed, permutations, () => {
       shuffle(permValues);
-      if (moran(permValues) >= observed) ge++;
-    }
-    let larger = ge;
-    if (permutations - larger < larger) larger = permutations - larger;
-    const pSim = (larger + 1) / (permutations + 1);
+      return moran(permValues);
+    });
     const pattern =
       pSim > 0.05
         ? "no significant spatial autocorrelation"
@@ -608,7 +797,7 @@ export const localMoransITool: ProcessingAlgorithm = {
     const mean = sample.values.reduce((a, b) => a + b, 0) / n;
     const z = sample.values.map((v) => v - mean);
     const m2 = z.reduce((acc, zi) => acc + zi * zi, 0) / n;
-    if (m2 === 0) {
+    if (allEqual(sample.values) || m2 === 0) {
       ctx.log("Error: the value field is constant; LISA is undefined.");
       return;
     }
@@ -636,9 +825,8 @@ export const localMoransITool: ProcessingAlgorithm = {
       // Conditional permutation of the neighbor set.
       pool.length = 0;
       for (let j = 0; j < n; j++) if (j !== i) pool.push(j);
-      let ge = 0;
       const deg = nb.length;
-      for (let p = 0; p < permutations; p++) {
+      const pSim = permutationPValue(localI, permutations, () => {
         // Partial Fisher-Yates: draw `deg` indices from the pool.
         let permLagSum = 0;
         for (let s = 0; s < deg; s++) {
@@ -646,12 +834,8 @@ export const localMoransITool: ProcessingAlgorithm = {
           [pool[s], pool[r]] = [pool[r], pool[s]];
           permLagSum += z[pool[s]];
         }
-        const permI = (z[i] / m2) * (permLagSum / deg);
-        if (permI >= localI) ge++;
-      }
-      let larger = ge;
-      if (permutations - larger < larger) larger = permutations - larger;
-      const pSim = (larger + 1) / (permutations + 1);
+        return (z[i] / m2) * (permLagSum / deg);
+      });
 
       const quadrant = z[i] > 0 ? (lag > 0 ? 1 : 4) : lag > 0 ? 2 : 3;
       const isSig = pSim <= 0.05;
@@ -726,7 +910,7 @@ export const getisOrdTool: ProcessingAlgorithm = {
     const mean = x.reduce((a, b) => a + b, 0) / n;
     const variance = x.reduce((acc, v) => acc + (v - mean) ** 2, 0) / n;
     const s = Math.sqrt(variance);
-    if (s === 0) {
+    if (allEqual(x) || s === 0) {
       ctx.log("Error: the value field is constant; Gi* is undefined.");
       return;
     }
@@ -825,11 +1009,18 @@ export const averageNearestNeighborTool: ProcessingAlgorithm = {
 
     // Study area = bounding-box area (m²) of the input extent, over the features
     // measured above, so one left out by `featureCoords` cannot stretch it.
-    const extentBox = source.geoarrow
-      ? geoArrowSubsetBBox(source.geoarrow, locatedIndices)
-      : horizontalBbox(
-          bbox(featureCollection(locatedIndices.map((i) => source.geojson!.features[i]))),
-        );
+    // A layer on both sides of ±180° gets the box across it, not one around the
+    // globe, which would make any points look clustered.
+    let extentBox = source.geoarrow ? geoArrowSubsetBBox(source.geoarrow, locatedIndices) : null;
+    if (!extentBox || extentBox[2] - extentBox[0] > 180) {
+      extentBox = antimeridianAwareBbox(
+        featureCollection(
+          source.geojson
+            ? locatedIndices.map((i) => source.geojson!.features[i])
+            : materializeSourceFeatures(source, locatedIndices),
+        ),
+      );
+    }
     if (!extentBox) {
       ctx.log("Error: the layer has no usable extent.");
       return;
@@ -966,32 +1157,49 @@ export const kernelDensityTool: ProcessingAlgorithm = {
       return;
     }
 
-    // Build a grid over the point extent, padded by one bandwidth so the
-    // kernel tails near the edges are represented.
-    const extentBox = source.geoarrow
-      ? computeGeoArrowBBox(source.geoarrow)
-      : horizontalBbox(bbox(source.geojson!));
-    if (!extentBox) {
-      ctx.log("Error: the layer has no usable extent.");
-      return;
+    joinAcrossAntimeridian(points);
+
+    // Build a grid over the extent of the points used, so one left out above
+    // cannot stretch it, padded by one bandwidth so the kernel tails near the
+    // edges are represented.
+    let west = Infinity;
+    let south = Infinity;
+    let east = -Infinity;
+    let north = -Infinity;
+    for (const { lon, lat } of points) {
+      if (lon < west) west = lon;
+      if (lon > east) east = lon;
+      if (lat < south) south = lat;
+      if (lat > north) north = lat;
     }
-    const [west, south, east, north] = extentBox;
-    const midLat = (south + north) / 2;
-    const kmPerDegLat = 111.32;
-    const kmPerDegLon = 111.32 * Math.cos((midLat * Math.PI) / 180) || 1e-6;
-    const padLon = bandwidth / kmPerDegLon;
+    const toRad = Math.PI / 180;
+    const kmPerDegLat = kmPerDegreeLat();
     const padLat = bandwidth / kmPerDegLat;
+    // A circle spans the most degrees of longitude around the point nearest a
+    // pole: asin(sin r / cos lat) to each side, or all of them once it holds the
+    // pole.
+    const poleward = Math.max(Math.abs(south), Math.abs(north));
+    const padLon =
+      poleward + padLat < 90
+        ? Math.asin(Math.min(1, Math.sin(padLat * toRad) / Math.cos(poleward * toRad))) / toRad
+        : 180;
     const minLon = west - padLon;
-    const maxLon = east + padLon;
-    const minLat = south - padLat;
-    const maxLat = north + padLat;
+    const maxLon = Math.min(east + padLon, minLon + 360);
+    const minLat = Math.max(south - padLat, -90);
+    const maxLat = Math.min(north + padLat, 90);
+    // Every row has the width a cell takes at the grid's middle latitude, so cells
+    // are narrower on the ground toward a pole. That latitude stays below 90° even
+    // for a point on a pole, so the width is finite.
+    const kmPerDegLon = kmPerDegLat * Math.cos(((minLat + maxLat) / 2) * toRad);
     const cellLon = cellSize / kmPerDegLon;
     const cellLat = cellSize / kmPerDegLat;
     const cols = Math.max(1, Math.ceil((maxLon - minLon) / cellLon));
     const rows = Math.max(1, Math.ceil((maxLat - minLat) / cellLat));
     if (cols * rows > MAX_KDE_CELLS) {
       ctx.log(
-        `Error: ${cols}×${rows} = ${cols * rows} cells exceeds the ${MAX_KDE_CELLS}-cell limit. Increase the cell size or reduce the bandwidth.`,
+        `Error: ${cols}×${rows} = ${
+          cols * rows
+        } cells exceeds the ${MAX_KDE_CELLS}-cell limit. Increase the cell size or reduce the bandwidth.`,
       );
       return;
     }
@@ -1003,11 +1211,12 @@ export const kernelDensityTool: ProcessingAlgorithm = {
     let maxDensity = 0;
     for (let r = 0; r < rows; r++) {
       const cellSouth = minLat + r * cellLat;
-      const cellNorth = cellSouth + cellLat;
+      const cellNorth = Math.min(cellSouth + cellLat, 90);
       const centerLat = (cellSouth + cellNorth) / 2;
       for (let c = 0; c < cols; c++) {
         const cellWest = minLon + c * cellLon;
-        const cellEast = cellWest + cellLon;
+        // A grid around a pole ends where it began, not on top of its first column.
+        const cellEast = Math.min(cellWest + cellLon, minLon + 360);
         const centerLon = (cellWest + cellEast) / 2;
         let density = 0;
         for (const point of points) {
@@ -1019,18 +1228,7 @@ export const kernelDensityTool: ProcessingAlgorithm = {
         if (density <= 0) continue;
         if (density > maxDensity) maxDensity = density;
         cells.push(
-          turfPolygon(
-            [
-              [
-                [cellWest, cellSouth],
-                [cellEast, cellSouth],
-                [cellEast, cellNorth],
-                [cellWest, cellNorth],
-                [cellWest, cellSouth],
-              ],
-            ],
-            { density },
-          ),
+          turfFeature(cellGeometry(cellWest, cellSouth, cellEast, cellNorth), { density }),
         );
       }
     }
@@ -1039,11 +1237,14 @@ export const kernelDensityTool: ProcessingAlgorithm = {
       ctx.log("No density produced — every cell is empty. Increase the bandwidth.");
       return;
     }
-    // Add a normalized 0..1 density for easy styling.
+    // Add a normalized 0..1 density for easy styling. It comes from the unrounded
+    // density, which keeps significant digits rather than decimals: a density per
+    // km² gets tiny as the bandwidth grows (1e-6 for one point at 1000 km), so a
+    // fixed number of decimals would leave a few steps, or 0.
     for (const cell of cells) {
       const props = cell.properties as Record<string, number>;
-      props.density = Number(props.density.toFixed(6));
       props.density_norm = Number((props.density / maxDensity).toFixed(6));
+      props.density = Number(props.density.toPrecision(6));
     }
 
     ctx.log(
@@ -1169,6 +1370,51 @@ interface MannKendall {
   tau: number;
   z: number;
   p: number;
+}
+
+/**
+ * Largest gap between two Gi* z-scores that still counts as equal. A cell that is
+ * just as hot in two steps gets the same z-score, but the sums behind it round
+ * differently when the other events lie in other cells. That noise stays below 1e-11
+ * in the largest cube. A wider gap would hide real rises next to one very large weight,
+ * which makes all z-scores close to each other.
+ */
+const Z_SCORE_TIE_TOLERANCE = 1e-11;
+
+/**
+ * The rank of each value, from 0. Values share a rank when they are at most
+ * `tolerance` (an absolute difference) above the lowest value with that rank.
+ */
+function denseRanks(values: number[], tolerance: number): number[] {
+  const order = values.map((_, index) => index).sort((a, b) => values[a] - values[b]);
+  const ranks = new Array<number>(values.length).fill(0);
+  let rank = 0;
+  let lowest = values[order[0]];
+  for (const index of order) {
+    if (values[index] - lowest > tolerance) {
+      rank++;
+      lowest = values[index];
+    }
+    ranks[index] = rank;
+  }
+  return ranks;
+}
+
+/**
+ * Sum of `term(value)` over the values, with Kahan's compensation. A plain sum
+ * loses a little with every addition: over a hundred thousand cells that is
+ * enough to move a Gi* z-score by more than {@link Z_SCORE_TIE_TOLERANCE}.
+ */
+function compensatedSum(values: ArrayLike<number>, term: (value: number) => number): number {
+  let sum = 0;
+  let lost = 0;
+  for (let i = 0; i < values.length; i++) {
+    const next = term(values[i]) - lost;
+    const total = sum + next;
+    lost = total - sum - next;
+    sum = total;
+  }
+  return sum;
 }
 
 /**
@@ -1430,7 +1676,9 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
     }
     if (events.length > MAX_STCUBE_POINTS) {
       ctx.log(
-        `Error: ${events.length} timed points exceeds the ${MAX_STCUBE_POINTS.toLocaleString()}-point limit; filter or split the layer first.`,
+        `Error: ${
+          events.length
+        } timed points exceeds the ${MAX_STCUBE_POINTS.toLocaleString()}-point limit; filter or split the layer first.`,
       );
       return;
     }
@@ -1440,6 +1688,8 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
       );
       return;
     }
+
+    joinAcrossAntimeridian(events);
 
     // Spatial extent → fishnet dimensions (km→degrees via the mid-latitude).
     let minLon = Infinity;
@@ -1467,8 +1717,8 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
       return;
     }
     const midLat = (minLat + maxLat) / 2;
-    const kmPerDegLat = 111.32;
-    const kmPerDegLon = 111.32 * Math.cos((midLat * Math.PI) / 180) || 1e-6;
+    const kmPerDegLat = kmPerDegreeLat();
+    const kmPerDegLon = kmPerDegLat * Math.cos((midLat * Math.PI) / 180) || 1e-6;
     const cellLon = cellSizeKm / kmPerDegLon;
     const cellLat = cellSizeKm / kmPerDegLat;
     const cols = Math.max(1, Math.ceil((maxLon - minLon) / cellLon));
@@ -1496,19 +1746,28 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
     const nCells = cols * rows;
     if (nCells * timeSteps > MAX_STCUBE_BINS) {
       ctx.log(
-        `Error: ${cols}×${rows} cells × ${timeSteps} time steps = ${(nCells * timeSteps).toLocaleString()} bins exceeds the ${MAX_STCUBE_BINS.toLocaleString()}-bin limit. Increase the cell size or the time-step interval.`,
+        `Error: ${cols}×${rows} cells × ${timeSteps} time steps = ${(
+          nCells * timeSteps
+        ).toLocaleString()} bins exceeds the ${MAX_STCUBE_BINS.toLocaleString()}-bin limit. Increase the cell size or the time-step interval.`,
       );
       return;
     }
 
     if (mergedTrailing) {
       ctx.log(
-        `Merged a partial final time step (${Math.round(trailingFraction * 100)}% of a step) into the previous one so a short tail is not analyzed as a full step.`,
+        `Merged a partial final time step (${Math.round(
+          trailingFraction * 100,
+        )}% of a step) into the previous one so a short tail is not analyzed as a full step.`,
       );
     }
 
     // Aggregate events into the cube: cube[step][cell] = summed count/weight.
     const cube: Float64Array[] = Array.from({ length: timeSteps }, () => new Float64Array(nCells));
+    // How far rounding can put each of these totals from the true one.
+    const rounding: Float64Array[] = Array.from(
+      { length: timeSteps },
+      () => new Float64Array(nCells),
+    );
     const cellTotal = new Float64Array(nCells);
     // Presence is tracked separately from the summed weight: with a signed
     // weight field (a delta, an anomaly) a cell's events can sum to zero or a
@@ -1520,23 +1779,43 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
       const row = Math.min(rows - 1, Math.max(0, Math.floor((e.lat - minLat) / cellLat)));
       const cell = row * cols + col;
       const step = Math.min(timeSteps - 1, Math.max(0, Math.floor((e.time - minTime) / stepMs)));
-      cube[step][cell] += e.weight;
+      const before = cube[step][cell];
+      const after = before + e.weight;
+      cube[step][cell] = after;
+      // A weight is rounded when it is read, and a sum when it is stored, except that
+      // adding to 0 is exact. Each step is off by at most half a unit in the last place.
+      const rounded = Math.abs(e.weight) + (before === 0 ? 0 : Math.abs(after));
+      rounding[step][cell] += (Number.EPSILON / 2) * rounded;
       cellTotal[cell] += e.weight;
       cellHasEvent[cell] = 1;
     }
 
     // Queen-contiguity neighbor offsets on the fishnet (self added in the loop).
     const gi = Array.from({ length: timeSteps }, () => new Float64Array(nCells));
+    // How far the rounding of the totals can move the z-scores of a cell.
+    const zRounding = new Float64Array(nCells);
     for (let s = 0; s < timeSteps; s++) {
       const slice = cube[s];
+      // Constant slice (e.g. all empty) → z = 0 everywhere. It is constant when one
+      // number is within the rounding of every total.
+      let low = -Infinity;
+      let high = Infinity;
+      let largest = 0;
+      for (let i = 0; i < nCells; i++) {
+        largest = Math.max(largest, rounding[s][i]);
+        low = Math.max(low, slice[i] - rounding[s][i]);
+        high = Math.min(high, slice[i] + rounding[s][i]);
+      }
+      if (low <= high) continue;
+      // Gi* doesn't change when all values shift by the same number. Around 0 the sums
+      // below lose nothing when the values are large and close together. The subtraction
+      // itself rounds by a share of the range of the values, which is far below a tie.
+      const shift = slice[0];
+      for (let i = 0; i < nCells; i++) slice[i] -= shift;
       // Gi* uses every cell in the study area, so mean/std cover empty cells too.
-      let sum = 0;
-      for (let i = 0; i < nCells; i++) sum += slice[i];
-      const mean = sum / nCells;
-      let sq = 0;
-      for (let i = 0; i < nCells; i++) sq += (slice[i] - mean) ** 2;
-      const std = Math.sqrt(sq / nCells);
-      if (std === 0) continue; // constant slice (e.g. all empty) → z = 0 everywhere
+      const mean = compensatedSum(slice, (value) => value) / nCells;
+      const std = Math.sqrt(compensatedSum(slice, (value) => (value - mean) ** 2) / nCells);
+      if (std === 0) continue; // the squares of tiny weights can underflow to 0
       for (let row = 0; row < rows; row++) {
         for (let col = 0; col < cols; col++) {
           const i = row * cols + col;
@@ -1553,7 +1832,13 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
             }
           }
           const denom = std * Math.sqrt((nCells * w - w * w) / (nCells - 1));
-          gi[s][i] = denom > 0 ? (localSum - mean * w) / denom : 0;
+          if (!(denom > 0)) continue;
+          const z = (localSum - mean * w) / denom;
+          gi[s][i] = z;
+          // The local sum and the mean of w cells can each be off by w times the largest
+          // rounding, and the standard deviation by that rounding.
+          const error = (2 * w * largest) / denom + (Math.abs(z) * largest) / std;
+          zRounding[i] = Math.max(zRounding[i], error);
         }
       }
     }
@@ -1568,35 +1853,27 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
         if (!cellHasEvent[i]) continue;
         const zSeries: number[] = [];
         for (let s = 0; s < timeSteps; s++) zSeries.push(gi[s][i]);
-        const mk = mannKendall(zSeries);
+        // Both of two z-scores can be off.
+        const tolerance = Math.max(Z_SCORE_TIE_TOLERANCE, 2 * zRounding[i]);
+        const mk = mannKendall(denseRanks(zSeries, tolerance));
         const { pattern, bin } = emergingPattern(zSeries, crit, mk, alpha);
         patternCounts.set(pattern, (patternCounts.get(pattern) ?? 0) + 1);
         const cellWest = minLon + col * cellLon;
-        const cellEast = cellWest + cellLon;
+        // Near a pole a cell can come out wider than a full turn.
+        const cellEast = Math.min(cellWest + cellLon, minLon + 360);
         const cellSouth = minLat + row * cellLat;
-        const cellNorth = cellSouth + cellLat;
+        const cellNorth = Math.min(cellSouth + cellLat, 90);
         cells.push(
-          turfPolygon(
-            [
-              [
-                [cellWest, cellSouth],
-                [cellEast, cellSouth],
-                [cellEast, cellNorth],
-                [cellWest, cellNorth],
-                [cellWest, cellSouth],
-              ],
-            ],
-            {
-              pattern,
-              pattern_bin: bin,
-              total: Number(cellTotal[i].toFixed(4)),
-              time_steps: timeSteps,
-              mk_tau: Number(mk.tau.toFixed(4)),
-              mk_z: Number(mk.z.toFixed(4)),
-              mk_p: Number(mk.p.toFixed(4)),
-              final_gi_z: Number(zSeries[timeSteps - 1].toFixed(4)),
-            },
-          ),
+          turfFeature(cellGeometry(cellWest, cellSouth, cellEast, cellNorth), {
+            pattern,
+            pattern_bin: bin,
+            total: Number(cellTotal[i].toFixed(4)),
+            time_steps: timeSteps,
+            mk_tau: Number(mk.tau.toFixed(4)),
+            mk_z: Number(mk.z.toFixed(4)),
+            mk_p: Number(mk.p.toFixed(4)),
+            final_gi_z: Number(zSeries[timeSteps - 1].toFixed(4)),
+          }),
         );
       }
     }
@@ -1730,7 +2007,7 @@ export function normalizeFieldValues(
     const variance = present.reduce((acc, value) => acc + (value - mean) ** 2, 0) / n;
     const sd = Math.sqrt(variance);
     normalized =
-      sd === 0
+      allEqual(present) || sd === 0
         ? values.map((value) => (value === null ? null : 0.5))
         : values.map((value) => (value === null ? null : normalCdf((value - mean) / sd)));
   } else {
@@ -1744,10 +2021,9 @@ export function normalizeFieldValues(
       if (value < min) min = value;
       if (value > max) max = value;
     }
-    normalized =
-      max === min
-        ? values.map((value) => (value === null ? null : 0.5))
-        : values.map((value) => (value === null ? null : (value - min) / (max - min)));
+    normalized = allEqual(present)
+      ? values.map((value) => (value === null ? null : 0.5))
+      : values.map((value) => (value === null ? null : (value - min) / (max - min)));
   }
   if (direction === "lower") {
     return normalized.map((value) => (value === null ? null : 1 - value));
@@ -2276,7 +2552,12 @@ const MODEL_FIELD_PARAMS = [
     required: true,
     geometryFilter: ["point" as const, "polygon" as const],
   },
-  { id: "dependent", label: "Dependent variable", type: "field" as const, required: true },
+  {
+    id: "dependent",
+    label: "Dependent variable",
+    type: "field" as const,
+    required: true,
+  },
   {
     id: "explanatory",
     label: "Explanatory fields",
@@ -2335,7 +2616,9 @@ export const olsRegressionTool: ProcessingAlgorithm = {
     }
     if (n <= explanatory.length + 1) {
       ctx.log(
-        `Error: need more than ${explanatory.length + 1} features with numeric values in every model field (found ${n}).`,
+        `Error: need more than ${
+          explanatory.length + 1
+        } features with numeric values in every model field (found ${n}).`,
       );
       return;
     }
@@ -2351,7 +2634,10 @@ export const olsRegressionTool: ProcessingAlgorithm = {
     );
     names.forEach((name, j) => {
       ctx.log(
-        `  ${pad(name, 18)}${pad(fmt(fit.coefficients[j]), 14)}${pad(fmt(fit.standardErrors[j]), 14)}${pad(fmt(fit.tValues[j], 4), 12)}${fmt(fit.pValues[j], 4)}`,
+        `  ${pad(name, 18)}${pad(fmt(fit.coefficients[j]), 14)}${pad(
+          fmt(fit.standardErrors[j]),
+          14,
+        )}${pad(fmt(fit.tValues[j], 4), 12)}${fmt(fit.pValues[j], 4)}`,
       );
     });
     ctx.log(`  R²: ${fmt(fit.r2, 4)}   Adjusted R²: ${fmt(fit.adjR2, 4)}`);
@@ -2359,11 +2645,16 @@ export const olsRegressionTool: ProcessingAlgorithm = {
       `  F(${fit.k - 1}, ${n - fit.k}): ${fmt(fit.fStatistic, 4)}   p: ${fmt(fit.fPValue, 4)}`,
     );
     ctx.log(
-      `  Log-likelihood: ${fmt(fit.logLikelihood, 3)}   AIC: ${fmt(fit.aic, 3)}   AICc: ${fmt(fit.aicc, 3)}   σ: ${fmt(Math.sqrt(fit.sigma2), 4)}`,
+      `  Log-likelihood: ${fmt(fit.logLikelihood, 3)}   AIC: ${fmt(
+        fit.aic,
+        3,
+      )}   AICc: ${fmt(fit.aicc, 3)}   σ: ${fmt(Math.sqrt(fit.sigma2), 4)}`,
     );
     if (n < source.featureCount) {
       ctx.log(
-        `  ${source.featureCount - n} feature(s) without numeric values in every field were left out.`,
+        `  ${
+          source.featureCount - n
+        } feature(s) without numeric values in every field were left out.`,
       );
     }
     const out = withModelFieldsFromSource(source, sample.indices, (row) => ({
@@ -2423,7 +2714,9 @@ export const gwrTool: ProcessingAlgorithm = {
     const n = sample.y.length;
     if (n < source.featureCount)
       ctx.log(
-        `Skipped ${source.featureCount - n} feature(s) without a location or numeric values in every model field.`,
+        `Skipped ${
+          source.featureCount - n
+        } feature(s) without a location or numeric values in every model field.`,
       );
     const k = explanatory.length + 1;
     if (n > MAX_GWR_FEATURES) {
@@ -2432,7 +2725,9 @@ export const gwrTool: ProcessingAlgorithm = {
     }
     if (n < k + 3) {
       ctx.log(
-        `Error: need at least ${k + 3} features with numeric values in every model field (found ${n}).`,
+        `Error: need at least ${
+          k + 3
+        } features with numeric values in every model field (found ${n}).`,
       );
       return;
     }
@@ -2461,7 +2756,9 @@ export const gwrTool: ProcessingAlgorithm = {
       }
       bandwidth = found.bandwidth;
       ctx.log(
-        `Bandwidth by AICc golden-section search: ${adaptive ? `${bandwidth} neighbors` : `${fmt(bandwidth, 1)} m`} (${found.evaluations} fits).`,
+        `Bandwidth by AICc golden-section search: ${
+          adaptive ? `${bandwidth} neighbors` : `${fmt(bandwidth, 1)} m`
+        } (${found.evaluations} fits).`,
       );
     }
     const fit = gwr(sample.x, sample.y, dm, bandwidth, options, true);
@@ -2475,24 +2772,34 @@ export const gwrTool: ProcessingAlgorithm = {
     const names = ["intercept", ...explanatory];
     ctx.log(`GWR: ${dependent} ~ ${explanatory.join(" + ")} (n=${n}, ${kernel} kernel)`);
     ctx.log(
-      `  Bandwidth: ${adaptive ? `${bandwidth} neighbors (adaptive)` : `${fmt(bandwidth, 1)} m (fixed)`}`,
+      `  Bandwidth: ${
+        adaptive ? `${bandwidth} neighbors (adaptive)` : `${fmt(bandwidth, 1)} m (fixed)`
+      }`,
     );
     ctx.log(
       `  R²: ${fmt(fit.r2, 4)}   Adjusted R²: ${fmt(fit.adjR2, 4)}   AICc: ${fmt(fit.aicc, 3)}`,
     );
     ctx.log(
-      `  Effective parameters tr(S): ${fmt(fit.traceS, 3)}   σ: ${fmt(Math.sqrt(fit.sigma2), 4)}   RSS: ${fmt(fit.rss, 4)}`,
+      `  Effective parameters tr(S): ${fmt(fit.traceS, 3)}   σ: ${fmt(
+        Math.sqrt(fit.sigma2),
+        4,
+      )}   RSS: ${fmt(fit.rss, 4)}`,
     );
     if (global) {
       ctx.log(
-        `  Global OLS AICc: ${fmt(global.aicc, 3)} (${fit.aicc < global.aicc - 3 ? "GWR fits better" : "no clear improvement over OLS"})`,
+        `  Global OLS AICc: ${fmt(global.aicc, 3)} (${
+          fit.aicc < global.aicc - 3 ? "GWR fits better" : "no clear improvement over OLS"
+        })`,
       );
     }
     ctx.log(`  ${pad("Local coefficient", 20)}${pad("Min", 12)}${pad("Median", 12)}Max`);
     names.forEach((name, j) => {
       const sorted = fit.coefficients.map((b) => b[j]).sort((a, b) => a - b);
       ctx.log(
-        `  ${pad(name, 20)}${pad(fmt(sorted[0], 4), 12)}${pad(fmt(sorted[Math.floor(sorted.length / 2)], 4), 12)}${fmt(sorted[sorted.length - 1], 4)}`,
+        `  ${pad(name, 20)}${pad(fmt(sorted[0], 4), 12)}${pad(
+          fmt(sorted[Math.floor(sorted.length / 2)], 4),
+          12,
+        )}${fmt(sorted[sorted.length - 1], 4)}`,
       );
     });
     const usedNames = new Set(["gwr_pred", "gwr_resid", "gwr_std_resid", "gwr_local_r2"]);
@@ -2850,7 +3157,10 @@ export const krigingDiagnosticsTool: ProcessingAlgorithm = {
       return;
     }
     ctx.log(
-      `Empirical semivariogram of "${field}" (n=${n}, ${lags} lags to ${fmt(empirical.maxLag, 1)} m):`,
+      `Empirical semivariogram of "${field}" (n=${n}, ${lags} lags to ${fmt(
+        empirical.maxLag,
+        1,
+      )} m):`,
     );
     ctx.log(`  ${pad("Lag (m)", 14)}${pad("Semivariance", 16)}Pairs`);
     for (const bin of empirical.bins) {
@@ -2864,7 +3174,10 @@ export const krigingDiagnosticsTool: ProcessingAlgorithm = {
     const models = choice === "compare" ? VARIOGRAM_MODELS : [choice as VariogramModel];
     let best: { fit: VariogramFit; cv: KrigingCrossValidation } | null = null;
     ctx.log(
-      `  ${pad("Model", 13)}${pad("Nugget", 12)}${pad("Partial sill", 14)}${pad("Range (m)", 12)}${pad("ME", 11)}${pad("RMSE", 11)}RMSSE`,
+      `  ${pad("Model", 13)}${pad("Nugget", 12)}${pad("Partial sill", 14)}${pad(
+        "Range (m)",
+        12,
+      )}${pad("ME", 11)}${pad("RMSE", 11)}RMSSE`,
     );
     for (const model of models) {
       if (ctx.signal?.aborted) return;
@@ -2884,7 +3197,13 @@ export const krigingDiagnosticsTool: ProcessingAlgorithm = {
         continue;
       }
       ctx.log(
-        `  ${pad(model, 13)}${pad(fmt(fit.nugget, 4), 12)}${pad(fmt(fit.sill, 4), 14)}${pad(fmt(fit.range, 1), 12)}${pad(fmt(cv.meanError, 4), 11)}${pad(fmt(cv.rmse, 4), 11)}${fmt(cv.rmsse, 3)}`,
+        `  ${pad(model, 13)}${pad(fmt(fit.nugget, 4), 12)}${pad(
+          fmt(fit.sill, 4),
+          14,
+        )}${pad(fmt(fit.range, 1), 12)}${pad(fmt(cv.meanError, 4), 11)}${pad(
+          fmt(cv.rmse, 4),
+          11,
+        )}${fmt(cv.rmsse, 3)}`,
       );
       if (!best || cv.rmse < best.cv.rmse) best = { fit, cv };
     }
@@ -2894,7 +3213,13 @@ export const krigingDiagnosticsTool: ProcessingAlgorithm = {
     }
     const { fit, cv } = best;
     ctx.log(
-      `Leave-one-out cross-validation (${fit.model}): mean error ${fmt(cv.meanError, 4)}, RMSE ${fmt(cv.rmse, 4)}, mean standardized error ${fmt(cv.meanStandardizedError, 4)}, RMSSE ${fmt(cv.rmsse, 3)}, r ${fmt(cv.correlation, 3)}.`,
+      `Leave-one-out cross-validation (${fit.model}): mean error ${fmt(
+        cv.meanError,
+        4,
+      )}, RMSE ${fmt(cv.rmse, 4)}, mean standardized error ${fmt(
+        cv.meanStandardizedError,
+        4,
+      )}, RMSSE ${fmt(cv.rmsse, 3)}, r ${fmt(cv.correlation, 3)}.`,
     );
     ctx.log(
       "  Mean error near 0 means unbiased; RMSSE near 1 means the kriging variance is realistic (above 1: underestimated, below 1: overestimated).",

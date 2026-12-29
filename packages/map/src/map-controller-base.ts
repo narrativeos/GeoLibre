@@ -14,20 +14,43 @@ import {
   clusterLayerId,
   fillExtrusionLayerId,
   fillLayerId,
+  generatorSourceId,
   heatmapLayerId,
   highlightCircleLayerId,
   highlightFillLayerId,
   highlightLineLayerId,
+  invertedSourceId,
   labelLayerId,
   lineLayerId,
   markerLayerId,
   sourceId,
   textLayerId,
 } from "./geojson-loader";
-import { BASEMAP_LABEL_KEY, clearLayerLabels, publishLayerLabels } from "./layer-labels";
-import { mbtilesStyleLayerIds, vectorTileStyleLayerIds } from "./layer-sync";
+import {
+  BASEMAP_LABEL_KEY,
+  clearLayerLabels,
+  publishLayerLabels,
+  styleLayerLabel,
+} from "./layer-labels";
+import {
+  externalExtrusionLayerId,
+  mbtilesStyleLayerIds,
+  vectorTileStyleLayerIds,
+} from "./layer-sync";
+import { getExternalNativeLayerIds, getRegisteredSymbolStackIds } from "./layer-sync-common";
+import { pmtilesDrawnLayerIds } from "./layer-sync-external-tiles";
+import { pmtilesLineDecorationLayerIds } from "./pmtiles-layer";
+import {
+  generatorArrowLayerId,
+  generatorCircleLayerId,
+  generatorFillLayerId,
+  generatorLineLayerId,
+  invertedFillLayerId,
+  lineDecorationLayerId,
+} from "./style-layer-ids";
 import { EDGE_LENGTH_LAYER_ID } from "./edge-lengths";
 import type { ResolvedMapCrs } from "./active-map-crs";
+import type { GeoArrowDeckLayerDescriptor, GeoArrowDeckOverlayHost } from "./geoarrow-deck-layer";
 import {
   MAPLIBRE_CAPABILITIES,
   type BuiltInMapControl,
@@ -95,12 +118,34 @@ export class MapControllerBase {
       zoom: number | undefined;
       firstNativeLayerId: string | undefined;
       lastNativeLayerId: string | undefined;
+      renderedViaGeoArrowDeck?: boolean;
+      filterMask?: Uint8Array;
     }
   >();
+
+  /** Optional per-controller deck.gl host override for binary GeoArrow rendering. */
+  protected geoArrowDeckHost: GeoArrowDeckOverlayHost | null = null;
+
+  /** Per-layer linked-brush visibility masks (`Uint8Array`) for binary GeoArrow layers. */
+  protected readonly geoArrowFilterMasks = new Map<string, Uint8Array>();
+
+  /** Store layer IDs currently routed through the binary GeoArrow deck.gl overlay. */
+  protected readonly geoArrowDeckLayerIds = new Set<string>();
+
+  /** Latest bottom-to-top binary GeoArrow deck.gl layer descriptors published to the host. */
+  protected geoArrowDeckDescriptors: GeoArrowDeckLayerDescriptor[] = [];
 
   protected syncedMapInstance: maplibregl.Map | null = null;
 
   protected styleReady = false;
+
+  /**
+   * Whether this controller owns the global plugin paint/deck bridges.
+   * Secondary panes and overview maps set this to `false` so their per-pane
+   * visibility and opacity overrides never mutate the primary map's plugin
+   * controls (such as Zarr).
+   */
+  protected allowExternalBridge = true;
 
   protected resetLayerSyncCache(): void {
     this.syncedLayerSnapshots.clear();
@@ -170,8 +215,13 @@ export class MapControllerBase {
     // basemap's visibility (re-showing a hidden heatmap, #1882). Reuse
     // getLayerSourceIds so this stays in step with the rest of the controller:
     // it also covers the singular `metadata.sourceId` some registrations use.
+    // Shapes derived from a layer's features have sources of their own.
     const userSourceIds = new Set(
-      this.syncedLayers.flatMap((layer) => this.getLayerSourceIds(layer)),
+      this.syncedLayers.flatMap((layer) => [
+        ...this.getLayerSourceIds(layer),
+        generatorSourceId(layer.id),
+        invertedSourceId(layer.id),
+      ]),
     );
     const nonBasemapStyleLayerIds = new Set(NON_BASEMAP_STYLE_LAYER_IDS);
 
@@ -235,42 +285,89 @@ export class MapControllerBase {
     name: string;
     layer: GeoLibreLayer;
   }> {
-    if (!this.map) return [];
+    const map = this.map;
+    if (!map) return [];
 
-    const existingStyleLayers = this.getCandidateStyleLayers(layer).filter(({ id }) =>
-      this.map?.getLayer(id),
+    // Keyed by id, because an archive's own layers usually come up twice.
+    const suffixes = new Map(
+      [
+        ...this.getCandidateStyleLayers(layer),
+        ...pmtilesDrawnLayerIds(layer).map((id) => ({ id, suffix: id.split("-").pop() })),
+        ...this.getCompanionStyleLayers(map, layer),
+      ]
+        .filter(({ id }) => map.getLayer(id))
+        .map(({ id, suffix }) => [id, suffix] as const),
     );
-    return existingStyleLayers.map(({ id, suffix }) => ({
+    return [...suffixes].map(([id, suffix]) => ({
       id,
-      name: existingStyleLayers.length > 1 && suffix ? `${layer.name} ${suffix}` : layer.name,
+      name: styleLayerLabel(layer, suffix, suffixes.size),
       layer,
     }));
   }
 
-  protected getBeforeStyleLayerId(layers: GeoLibreLayer[], layerIndex: number): string | undefined {
-    if (!this.map) return undefined;
+  /**
+   * The style layers a style option adds beside a layer's own: an inverted fill,
+   * line decorations, generated geometry, extruded plugin polygons, and the passes
+   * of a symbol stack. `getCandidateStyleLayers` leaves them out because it feeds
+   * identify and the layer control. They still need a name, for the Layer Swipe
+   * panel, which goes by the style layers on the map.
+   */
+  private getCompanionStyleLayers(
+    map: maplibregl.Map,
+    layer: GeoLibreLayer,
+  ): Array<{ id: string; suffix?: string }> {
+    const companions: Array<{ id: string; suffix?: string }> = [];
+    const isGeoJsonLike =
+      (layer.type === "geojson" || layer.type === "streaming") &&
+      layer.metadata.externalNativeLayer !== true &&
+      !(Array.isArray(layer.metadata.nativeLayerIds) && layer.metadata.nativeLayerIds.length > 0);
+    const hasLineDecoration =
+      Boolean(layer.style.lineDecoration) && layer.style.lineDecoration !== "none";
 
-    const styleLayerIds =
-      this.map.getLayersOrder?.() ?? (this.map.getStyle().layers ?? []).map(({ id }) => id);
-    for (const layer of layers.slice(layerIndex + 1)) {
-      const candidateIds = new Set(this.getCandidateStyleLayers(layer).map(({ id }) => id));
-      // A logical layer can render through several MapLibre style layers. KML
-      // icon points, for example, use a symbol companion plus a fallback
-      // circle for features without icons. Anchor beneath whichever companion
-      // is currently lowest in the real style order so the inserted layer
-      // cannot split that logical layer in two.
-      const bottommostId = styleLayerIds.find((id) => candidateIds.has(id));
-      if (bottommostId) return bottommostId;
+    if (isGeoJsonLike && !layer.style.extrusionEnabled) {
+      if (layer.style.invertedFillEnabled) {
+        companions.push({ id: invertedFillLayerId(layer.id), suffix: "fill-inverted" });
+      }
+      if (hasLineDecoration) {
+        companions.push({ id: lineDecorationLayerId(layer.id), suffix: "line-decoration" });
+      }
+      if (layer.style.geometryGenerator && layer.style.geometryGenerator !== "none") {
+        companions.push(
+          { id: generatorFillLayerId(layer.id), suffix: "generator-fill" },
+          { id: generatorLineLayerId(layer.id), suffix: "generator-line" },
+          { id: generatorCircleLayerId(layer.id), suffix: "generator-circle" },
+          { id: generatorArrowLayerId(layer.id), suffix: "generator-arrow" },
+        );
+      }
     }
 
-    if (layerIndex >= 0) {
-      return this.getExternalBeforeStyleLayerId(layers[layerIndex]);
+    if (layer.type === "pmtiles" && hasLineDecoration && !layer.style.extrusionEnabled) {
+      for (const id of pmtilesLineDecorationLayerIds(layer)) {
+        companions.push({ id, suffix: "line-decoration" });
+      }
     }
 
-    return undefined;
+    if (layer.style.extrusionEnabled) {
+      for (const id of new Set([
+        ...getExternalNativeLayerIds(layer),
+        ...pmtilesDrawnLayerIds(layer),
+      ])) {
+        companions.push({ id: externalExtrusionLayerId(id), suffix: "extrusion" });
+      }
+    }
+
+    // `<layer id>__stack_<position>_<kind>`: casing, stroke, glow, fill or hatch.
+    for (const id of getRegisteredSymbolStackIds(map, layer.id) ?? []) {
+      companions.push({
+        id,
+        suffix: nativeLayerSuffix(id.slice(id.lastIndexOf("_") + 1)),
+      });
+    }
+
+    return companions;
   }
 
-  private getExternalBeforeStyleLayerId(layer: GeoLibreLayer | undefined): string | undefined {
+  protected getExternalBeforeStyleLayerId(layer: GeoLibreLayer | undefined): string | undefined {
     if (!this.map || !layer?.beforeId) return undefined;
     if (this.getCandidateStyleLayers(layer).some(({ id }) => id === layer.beforeId)) {
       return undefined;
@@ -297,7 +394,7 @@ export class MapControllerBase {
       return candidates;
     }
 
-    if (layer.type === "geojson") {
+    if (layer.type === "geojson" || layer.type === "streaming") {
       return [
         { id: fillExtrusionLayerId(layer.id), suffix: "Extrusions" },
         { id: fillLayerId(layer.id), suffix: "Polygons" },

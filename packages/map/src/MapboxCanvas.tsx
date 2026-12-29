@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import {
   applyGroupEffects,
+  applySecondaryPaneOverrides,
   createPointerElevationResolver,
   DEFAULT_BASEMAP,
   effectiveLayerRenderState,
@@ -22,6 +23,7 @@ import {
 } from "@geolibre/core";
 import type { MapEventOf, StyleSpecification } from "mapbox-gl";
 import type { MapEngine } from "./map-engine";
+import { notifyMapDisplayCrsChange } from "./active-map-crs";
 import { applySelectionHighlight, resolveHighlightIds, selectionFitKey } from "./map-selection";
 import {
   createIdentifyPopupState,
@@ -283,14 +285,16 @@ export function MapboxCanvas({
               !previous ||
               next.layers !== previous.layers ||
               next.layerGroups !== previous.layerGroups ||
-              targetPane?.layerVisibility !== previousPane?.layerVisibility
+              next.mapLayout.syncLayers !== previous.mapLayout.syncLayers ||
+              targetPane?.layerVisibility !== previousPane?.layerVisibility ||
+              targetPane?.layerStyles !== previousPane?.layerStyles ||
+              targetPane?.layerFilters !== previousPane?.layerFilters
             ) {
-              const layers = targetPane
-                ? next.layers.map((layer) => ({
-                    ...layer,
-                    visible: targetPane.layerVisibility[layer.id] ?? layer.visible,
-                  }))
-                : next.layers;
+              const layers = applySecondaryPaneOverrides(
+                next.layers,
+                targetPane,
+                Boolean(next.mapLayout.syncLayers),
+              );
               current.syncLayers(applyGroupEffects(layers, next.layerGroups));
             }
             if (
@@ -1071,6 +1075,7 @@ export function MapboxCanvas({
               fieldVisibility: layer.fieldVisibility,
               feature,
               zoom: map.getZoom(),
+              rank: { layer, labels: identifyAllLabelsRef.current.rank },
             },
           );
           const editRow = createIdentifyEditActionsElement(
@@ -1106,7 +1111,10 @@ export function MapboxCanvas({
         });
         const handleLoad = () => {
           if (cancelled) return;
-          if (engineRef) engineRef.current = current;
+          if (engineRef) {
+            engineRef.current = current;
+            notifyMapDisplayCrsChange();
+          }
           if (!viewId) useAppStore.getState().setCameraAltitude(current.readCameraAltitude());
           readyCallback.current?.();
         };
