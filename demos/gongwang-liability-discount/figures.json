@@ -8,6 +8,7 @@
       "title": "工亡赔偿两臂对比 · 省级折价率 choropleth",
       "subtitle": "经公臂 998 件 + 不经公臂 9 件 = 1007 件；折价率 = 实赔金额元 ÷ 法定基线元（红＝协议吃得多，蓝＝协议超法定）",
       "source": "数据：工亡语料 1007 件（2013–2025）· 省界 DataV GeoAtlas · 法定基线 OpenLawData 参数表 v1.1.0 · 金额单位：元 · 自然断点 7 档",
+      "hideLayerIds": ["province-case-counts"],
       "legend": { "fromLayer": "province-discount-choropleth", "title": "折价率中位数（分省）" }
     },
     {
@@ -29,6 +30,20 @@
       "focus": { "center": [113.5, 16.5], "zoom": 6.3 },
       "openPopup": true,
       "legend": { "fromLayer": "data-quality-annotation", "title": "注记针（数据质量注记，点开后选中高亮）" }
+    },
+    {
+      "id": "province-case-counts",
+      "preset": "report-a4-portrait-1600",
+      "mode": "map",
+      "title": "工亡语料 · 省级案例数量分布（1007 件）",
+      "subtitle": "圆面积 ∝ 语料件数 · 30 省共 1002 件上图；省unknown 5 件省域不明不上图；海南 0 件无圆 · 折价率底图见全图",
+      "source": "数据：工亡语料 1007 件（2013–2025）· 省界 DataV GeoAtlas · 圆半径 2.4·√件数 px · 金额单位：元",
+      "legend": { "title": "语料件数（件）", "color": "#111827", "sizeSteps": [
+        { "value": 5, "label": "5 件" },
+        { "value": 20, "label": "20 件" },
+        { "value": 50, "label": "50 件" },
+        { "value": 100, "label": "100 件" }
+      ] }
     }
   ]
 }

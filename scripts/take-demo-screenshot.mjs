@@ -200,6 +200,22 @@ async function composeFigure(page, { preset, figure, legendHtml }) {
  *  single-symbol legend from its fillColor. */
 function legendFromProject(project, legendSpec) {
   if (!legendSpec) return "";
+  // A proportional-symbol legend is not a step expression: figures.json states
+  // the size steps and the script draws them to scale (circle r ∝ √value).
+  if (Array.isArray(legendSpec.sizeSteps)) {
+    const color = legendSpec.color || "#111827";
+    const circles = legendSpec.sizeSteps
+      .map((s) => {
+        const r = Math.max(4, 2.6 * Math.sqrt(s.value));
+        return `<div style="text-align:center;font-size:12px;color:#111827;">
+          <svg width="${2 * r + 4}" height="${2 * r + 4}"><circle cx="${r + 2}" cy="${r + 2}" r="${r}" fill="${color}" fill-opacity="0.55" stroke="${color}" stroke-width="1.5"/></svg>
+          <div style="margin-top:6px;">${esc(s.label)}</div>
+        </div>`;
+      })
+      .join("");
+    return `<div style="background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:10px 14px;display:inline-block;"><div style="font-size:12px;font-weight:600;color:#111827;margin-bottom:8px;">${esc(legendSpec.title ?? "符号尺寸")}</div>
+      <div style="display:flex;gap:16px;align-items:flex-end;justify-content:center;">${circles}</div></div>`;
+  }
   const layer = project.layers.find((l) => l.id === legendSpec.fromLayer);
   const swatch = (color, label) =>
     `<span style="display:inline-block;width:14px;height:14px;background:${color};border:1px solid #9ca3af;vertical-align:-2px;margin-right:5px;"></span>` +
@@ -317,6 +333,20 @@ async function takeFigure(browser, base, projectPath, figure) {
       }
       if (figure.openPopup && figure.legend?.fromLayer) {
         override.interaction = { identify: [figure.legend.fromLayer] };
+      }
+      // Per-figure layer visibility: the 件数 symbol layer must stay out of the
+      // 折价率 figure and vice versa — each figure composes the page it asks
+      // for while the saved project keeps every layer on.
+      const toggles = [
+        ...(Array.isArray(figure.hideLayerIds) ? figure.hideLayerIds.map((id) => [id, false]) : []),
+        ...(Array.isArray(figure.showLayerIds) ? figure.showLayerIds.map((id) => [id, true]) : []),
+      ];
+      if (toggles.length) {
+        for (const [id, visible] of toggles) {
+          const layer = project.layers.find((l) => l.id === id);
+          if (layer) layer.visible = visible;
+        }
+        override.layers = project.layers;
       }
       projectOverride = Object.keys(override).length ? override : null;
       const url = `${base}/?url=${base}/${projectPath}`;
