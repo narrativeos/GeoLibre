@@ -2,7 +2,7 @@
 
 # Gallery
 
-106 interactive maps built from public open data, grouped by theme.
+107 interactive maps built from public open data, grouped by theme.
 Each is a single `.geolibre.json` project authored with the
 [Python package](python.md) and shared on share.geolibre.app: choropleths,
 heatmaps, clusters, great-circle flows, 3D extrusions, before-and-after swipes,
@@ -14,6 +14,8 @@ Every project is tagged with its theme, its features (`time-slider`, `swipe`,
 `3d`, `heatmap`, `clusters`, `imagery`), and
 [`open-data`](https://share.geolibre.app/explore?tag=open-data),
 so you can filter the gallery on share.geolibre.app by tag.
+
+1 demo is repository-local: the links open the in-repo `.geolibre` project and screenshot under `demos/` instead of a share.geolibre.app upload — download the project file and open it in GeoLibre (web or desktop) to explore it.
 
 [Browse the Official Demos collection](https://share.geolibre.app/giswqs/collections/official-demos){ .md-button .md-button--primary }
 [Watch the video tutorial](https://youtu.be/2r5OhvEa3AA){ .md-button }
@@ -468,7 +470,7 @@ Jump to a theme: [Health](#health) · [Natural hazards](#natural-hazards) · [Cl
 
 ## Society and economy
 
-13 projects · [Filter by the `society-economy` tag](https://share.geolibre.app/explore?tag=society-economy)
+14 projects · [Filter by the `society-economy` tag](https://share.geolibre.app/explore?tag=society-economy)
 
 <table>
   <tr>
@@ -521,11 +523,11 @@ Jump to a theme: [Health](#health) · [Natural hazards](#natural-hazards) · [Cl
   </tr>
   <tr>
     <td width="50%"><a href="https://share.geolibre.app/giswqs/inflation-2000-2025"><img src="https://assets.geolibre.app/images/inflation-2000-2025.webp" alt="GeoLibre map: Inflation, 2000–2025" loading="lazy"></a></td>
-    <td width="50%"></td>
+    <td width="50%"><a href="../demos/gongwang-liability-discount/gongwang-liability-discount.geolibre.json"><img src="../demos/gongwang-liability-discount/gongwang-liability-discount.png" alt="GeoLibre map: China work-injury death settlements: discount-rate map" loading="lazy"></a></td>
   </tr>
   <tr>
     <td align="center"><b><a href="https://share.geolibre.app/giswqs/inflation-2000-2025">Inflation, 2000–2025</a></b><br>Economy · Consumer price inflation by country on a time slider<br><small>Data: World Bank (IMF)</small></td>
-    <td></td>
+    <td align="center"><b><a href="../demos/gongwang-liability-discount/gongwang-liability-discount.geolibre.json">China work-injury death settlements: discount-rate map</a></b><br>Labor &amp; social security · Province choropleth of settlement-to-statutory discount rates for 1007 工亡 cases (998 经公臂 via court/arbitration, 9 不经公臂 private settlements) — repository-local channel, no share upload<br><small>Data: 工亡语料 1007 件 · DataV 省界</small></td>
   </tr>
 </table>
 

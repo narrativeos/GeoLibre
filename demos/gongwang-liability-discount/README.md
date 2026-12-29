@@ -8,6 +8,7 @@
 | 文件 | 内容 |
 | --- | --- |
 | `gongwang-liability-discount.geolibre.json` | 项目文件（题眼图层 + 隐藏图表数据层 + 数据质量注记针 + 2 个 Dashboard 条形图 widget）。在 GeoLibre web/桌面端直接打开即可。 |
+| `gongwang-liability-discount.png` | gallery 截图，`scripts/take-demo-screenshot.mjs` 本地生成（playwright + 构建产物预览服务），供 demo-gallery.json 本地通道条目引用。 |
 | `china-province-discount.geojson` | 省级切片：30 省（+海南 0 件 + 南海诸岛底图参考）× 件数 / 折价率中位数均值 / 三档折价率件数 / 四档金额带件数 / 程序五类 / 不经公臂件数 / 年度范围。单位一律元。 |
 | `discount-bimodal-bands.geojson` | 折价率 7 档区间 + 金额带 4 档的件数与折价率中位数（经公臂 998 件），供 Dashboard 直方图/条形图；点坐标只是占位，图层默认隐藏。 |
 
