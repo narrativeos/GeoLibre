@@ -7,7 +7,7 @@
       "mode": "map",
       "title": "工亡赔偿两臂对比 · 省级折价率 choropleth",
       "subtitle": "经公臂 998 件 + 不经公臂 9 件 = 1007 件；折价率 = 实赔金额元 ÷ 法定基线元（红＝协议吃得多，蓝＝协议超法定）",
-      "source": "数据：工亡语料 1007 件（2013–2025）· 省界 DataV GeoAtlas · 法定基线 OpenLawData 参数表 v1.0.0 · 金额单位：元 · 自然断点 7 档",
+      "source": "数据：工亡语料 1007 件（2013–2025）· 省界 DataV GeoAtlas · 法定基线 OpenLawData 参数表 v1.1.0 · 金额单位：元 · 自然断点 7 档",
       "legend": { "fromLayer": "province-discount-choropleth", "title": "折价率中位数（分省）" }
     },
     {

@@ -239,7 +239,7 @@ function chartHtml(geojsonPath) {
   const bands = rows.filter((r) => String(r["分组"]).startsWith("金额带"));
   const maxCount = Math.max(...rows.map((r) => r["件数"]));
   const maxRate = Math.max(...rows.map((r) => r["折价率中位"] ?? 0));
-  const BAR_AREA = 340; // px, identical across columns so baselines align
+  const BAR_AREA = 300; // px, identical across columns so baselines align
   const col = (r, color, valueKey, max, fmtV) => {
     const shown = fmtV(r[valueKey]);
     const h = Math.max(1.5, (Number(shown) / max) * 100);
@@ -262,7 +262,7 @@ function chartHtml(geojsonPath) {
       </div>
     </div>`;
   return `
-<div style="display:flex;gap:36px;align-items:flex-start;width:100%;">
+<div style="display:flex;flex-direction:column;gap:30px;align-items:stretch;width:100%;">
   ${panel("折价率 7 档区间 · 件数（双峰）", "经公臂 998 件；<0.3 与 ≥1.2 两峰", bins, "#f59e0b", "件数", maxCount, (v) => String(v))}
   ${panel("各区间 / 金额带 · 折价率中位数", "金额带越低协议折价越狠；实赔与基线单位：元", bands, "#2563eb", "折价率中位", maxRate, (v) => Number(v).toFixed(3))}
 </div>`;
@@ -276,7 +276,7 @@ async function composeChartFigure(page, { figure, legendHtml }) {
     <div style="font-size:24px;font-weight:700;color:#111827;line-height:1.3;">${esc(figure.title)}</div>
     ${figure.subtitle ? `<div style="font-size:13px;color:#4b5563;margin-top:6px;line-height:1.4;">${esc(figure.subtitle)}</div>` : ""}
   </div>
-  <div style="flex:1 1 auto;display:flex;align-items:center;margin:20px 0;">${figure.chartHtml}</div>
+  <div style="flex:1 1 auto;display:flex;align-items:center;margin:16px 0;">${figure.chartHtml}</div>
   <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:24px;border-top:1px solid #e5e7eb;padding-top:10px;">
     <div>${legendHtml ?? ""}</div>
     <div style="font-size:11px;color:#6b7280;line-height:1.4;text-align:right;flex:1 1 auto;">${esc(figure.source)}</div>
