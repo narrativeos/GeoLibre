@@ -11,6 +11,11 @@
 //
 // Screenshots live at https://assets.geolibre.app/images/<slug>.webp (added to
 // opengeos/geolibre-assets); live projects at share.geolibre.app/<owner>/<slug>.
+// A demo entry may instead pin the local channel: optional `projectPath` and
+// `imagePath` are repo-root-relative paths (e.g. a demos/<slug>/ directory) and
+// the generator links `../<path>` — a GitHub blob page from docs/gallery.md on
+// GitHub, and /demos/... on the mkdocs site once pages.yml copies demos/ into
+// site/. Screenshot those with scripts/take-demo-screenshot.mjs.
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -25,8 +30,14 @@ const TEASER_END = "<!-- demo-gallery-teaser:end -->";
 
 const escapeHtml = (text) =>
   text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-const projectUrl = (demo) => `https://share.geolibre.app/${data.owner}/${demo.slug}`;
-const imageUrl = (demo) => `https://assets.geolibre.app/images/${demo.slug}.webp`;
+const projectUrl = (demo) =>
+  demo.projectPath
+    ? `../${demo.projectPath}`
+    : `https://share.geolibre.app/${data.owner}/${demo.slug}`;
+const imageUrl = (demo) =>
+  demo.imagePath
+    ? `../${demo.imagePath}`
+    : `https://assets.geolibre.app/images/${demo.slug}.webp`;
 const tagUrl = (tag) => `https://share.geolibre.app/explore?tag=${tag}`;
 const anchor = (title) =>
   title
@@ -67,6 +78,13 @@ function table(demos) {
 
 function renderGallery() {
   const counts = new Map(data.themes.map((t) => [t.tag, 0]));
+  const localCount = data.demos.filter((d) => d.projectPath).length;
+  const localNote = localCount
+    ? `\n\n${localCount} ${localCount === 1 ? "demo is" : "demos are"} repository-local: ` +
+      "the links open the in-repo \`.geolibre\` project and screenshot under " +
+      "\`demos/\` instead of a share.geolibre.app upload — download the project " +
+      "file and open it in GeoLibre (web or desktop) to explore it."
+    : "";
   for (const demo of data.demos) {
     if (!counts.has(demo.theme)) throw new Error(`${demo.slug}: unknown theme ${demo.theme}`);
     counts.set(demo.theme, counts.get(demo.theme) + 1);
@@ -96,7 +114,7 @@ on share.geolibre.app to make it your own.
 Every project is tagged with its theme, its features (\`time-slider\`, \`swipe\`,
 \`3d\`, \`heatmap\`, \`clusters\`, \`imagery\`), and
 [\`open-data\`](${tagUrl("open-data")}),
-so you can filter the gallery on share.geolibre.app by tag.
+so you can filter the gallery on share.geolibre.app by tag.${localNote}
 
 [Browse the Official Demos collection](${data.collection}){ .md-button .md-button--primary }
 [Watch the video tutorial](https://youtu.be/2r5OhvEa3AA){ .md-button }

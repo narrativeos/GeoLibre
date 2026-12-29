@@ -1014,6 +1014,17 @@
       "topic": "Oceans",
       "caption": "494 months of global SST streamed from a cloud-native Zarr store; press Play",
       "source": "NOAA PSL OISST V2 via Source Cooperative"
+    },
+    {
+      "number": 107,
+      "slug": "gongwang-liability-discount",
+      "title": "China work-injury death settlements: discount-rate map",
+      "theme": "society-economy",
+      "topic": "Labor & social security",
+      "caption": "Province choropleth of settlement-to-statutory discount rates for 1007 工亡 cases (998 经公臂 via court/arbitration, 9 不经公臂 private settlements) — repository-local channel, no share upload",
+      "source": "工亡语料 1007 件 · DataV 省界",
+      "projectPath": "demos/gongwang-liability-discount/gongwang-liability-discount.geolibre.json",
+      "imagePath": "demos/gongwang-liability-discount/gongwang-liability-discount.png"
     }
   ]
 }
