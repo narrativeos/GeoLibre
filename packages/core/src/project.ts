@@ -507,7 +507,9 @@ export type ParseProjectResult =
 
 function buildParsedProject(data: Partial<GeoLibreProject>): GeoLibreProject {
   // Support both camelCase (external tools) and lowercase (GeoLibre standard) field names
-  const rawKnowledgeGraph = (data as any).knowledgeGraph ?? data.knowledgegraph;
+  const rawKnowledgeGraph =
+    (data as { knowledgeGraph?: GeoLibreProject["knowledgegraph"] }).knowledgeGraph ??
+    data.knowledgegraph;
   const layerGroups = normalizeLayerGroups(data.layerGroups);
   const validGroupIds = new Set(layerGroups.map((g) => g.id));
   const rawLayers = Array.isArray(data.layers)

@@ -84,9 +84,9 @@ export function KnowledgeGraphMapLinks({
       if (geom.type === "Point") {
         lng = geom.coordinates[0];
         lat = geom.coordinates[1];
-      } else if (geom.type === "MultiPoint" && (geom as any).coordinates?.length > 0) {
-        lng = (geom as any).coordinates[0][0];
-        lat = (geom as any).coordinates[0][1];
+      } else if (geom.type === "MultiPoint" && geom.coordinates?.length > 0) {
+        lng = geom.coordinates[0][0];
+        lat = geom.coordinates[0][1];
       } else {
         // For other geometries, use bounding box
         const bounds = feature?.bbox as [number, number, number, number] | undefined;

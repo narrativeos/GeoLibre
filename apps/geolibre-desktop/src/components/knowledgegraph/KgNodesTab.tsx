@@ -158,7 +158,7 @@ export function KgNodesTab({ draft, onChange, mapControllerRef, onEditGeoRefs }:
             <div key={category} className="mb-3">
               <button
                 type="button"
-                className="flex items-center gap-2 w-full text-left py-1 hover:bg-muted/50 rounded px-1"
+                className="flex items-center gap-2 w-full text-start py-1 hover:bg-muted/50 rounded px-1"
                 onClick={() => toggleCategory(category)}
               >
                 {isCollapsed ? (
@@ -193,7 +193,7 @@ export function KgNodesTab({ draft, onChange, mapControllerRef, onEditGeoRefs }:
                         <div className="flex items-center justify-between py-0.5 px-1 rounded hover:bg-muted/50 group">
                           <button
                             type="button"
-                            className="text-xs text-left flex-1 truncate"
+                            className="text-xs text-start flex-1 truncate"
                             onClick={() => setExpandedId(node.id)}
                           >
                             <span className="font-medium">{node.label}</span>

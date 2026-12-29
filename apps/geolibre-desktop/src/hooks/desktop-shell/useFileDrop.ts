@@ -14,6 +14,7 @@ import {
 import { listFileHandlers } from "@geolibre/plugins/runtime";
 import { prepareRasterControl } from "@geolibre/plugins/maplibre-raster";
 import type { TFunction } from "i18next";
+import type { DragDropEvent } from "@tauri-apps/api/webview";
 import {
   type Dispatch,
   type DragEvent,
@@ -554,7 +555,7 @@ export function useFileDrop({
         };
 
         const [unlistenEnter, unlistenOver, unlistenDrop, unlistenLeave] = await Promise.all([
-          webview.listen("tauri://drag-enter", (event: any) => {
+          webview.listen<Extract<DragDropEvent, { type: "enter" }>>("tauri://drag-enter", (event) => {
             void handleDragDrop({
               payload: {
                 type: "enter",
@@ -563,12 +564,12 @@ export function useFileDrop({
               },
             });
           }),
-          webview.listen("tauri://drag-over", (event: any) => {
+          webview.listen<Extract<DragDropEvent, { type: "over" }>>("tauri://drag-over", (event) => {
             void handleDragDrop({
               payload: { type: "over", position: event.payload.position },
             });
           }),
-          webview.listen("tauri://drag-drop", (event: any) => {
+          webview.listen<Extract<DragDropEvent, { type: "drop" }>>("tauri://drag-drop", (event) => {
             void handleDragDrop({
               payload: {
                 type: "drop",
@@ -577,7 +578,7 @@ export function useFileDrop({
               },
             });
           }),
-          webview.listen("tauri://drag-leave", (event: any) => {
+          webview.listen<Extract<DragDropEvent, { type: "leave" }>>("tauri://drag-leave", (event) => {
             void handleDragDrop({ payload: { type: "leave" } });
           }),
         ]);

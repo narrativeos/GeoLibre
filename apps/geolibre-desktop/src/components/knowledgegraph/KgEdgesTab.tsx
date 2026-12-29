@@ -116,7 +116,15 @@ export function KgEdgesTab({ draft, onChange, onAddEdge }: KgEdgesTabProps) {
                 ) : (
                   <div
                     className="flex items-center justify-between py-1 px-2 rounded hover:bg-muted/50 group cursor-pointer"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => setExpandedId(edge.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setExpandedId(edge.id);
+                      }
+                    }}
                   >
                     <div className="flex items-center gap-2 flex-1 min-w-0">
                       <span className="text-xs font-medium truncate">

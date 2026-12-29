@@ -129,7 +129,7 @@ export function KgEdgeBuilder({ open, onClose, nodes, onCreate }: KgEdgeBuilderP
                   <button
                     key={node.id}
                     type="button"
-                    className={`w-full text-left px-2 py-1 text-xs hover:bg-muted transition-colors ${
+                    className={`w-full text-start px-2 py-1 text-xs hover:bg-muted transition-colors ${
                       sourceId === node.id
                         ? "bg-primary/10 border-l-2 border-primary font-medium"
                         : targetId === node.id
@@ -139,7 +139,7 @@ export function KgEdgeBuilder({ open, onClose, nodes, onCreate }: KgEdgeBuilderP
                     onClick={() => setSourceId(node.id)}
                   >
                     {node.label}
-                    <span className="text-[10px] text-muted-foreground ml-1">
+                    <span className="text-[10px] text-muted-foreground ms-1">
                       ({node.category})
                     </span>
                   </button>
@@ -160,7 +160,7 @@ export function KgEdgeBuilder({ open, onClose, nodes, onCreate }: KgEdgeBuilderP
                   <button
                     key={node.id}
                     type="button"
-                    className={`w-full text-left px-2 py-1 text-xs hover:bg-muted transition-colors ${
+                    className={`w-full text-start px-2 py-1 text-xs hover:bg-muted transition-colors ${
                       targetId === node.id
                         ? "bg-primary/10 border-l-2 border-primary font-medium"
                         : sourceId === node.id
@@ -170,7 +170,7 @@ export function KgEdgeBuilder({ open, onClose, nodes, onCreate }: KgEdgeBuilderP
                     onClick={() => setTargetId(node.id)}
                   >
                     {node.label}
-                    <span className="text-[10px] text-muted-foreground ml-1">
+                    <span className="text-[10px] text-muted-foreground ms-1">
                       ({node.category})
                     </span>
                   </button>

@@ -16,7 +16,7 @@ import {
 import type { MapEngine } from "@geolibre/map";
 import { Button, ScrollArea } from "@geolibre/ui";
 import { GripHorizontal, GripVertical, Network, X, ChevronUp, ChevronDown, Link, Link2Off } from "lucide-react";
-import { Graph } from "@antv/g6";
+import { Graph, type EdgeData, type IElementEvent, type IViewportEvent, type NodeData } from "@antv/g6";
 import { KnowledgeGraphMapLinks } from "./KnowledgeGraphMapLinks";
 import { clamp } from "../../lib/clamp";
 import { PANEL_RESIZE_END_EVENT, PANEL_RESIZE_START_EVENT } from "../../lib/panel-resize";
@@ -72,6 +72,49 @@ const CATEGORY_SHAPES: Record<string, string> = {
   CONCEPT: 'hexagon',
   ARTIFACT: 'triangle',
   TIME: 'star',
+};
+
+/**
+ * G6 v5 forwards the element datum to style/layout callbacks, but its public
+ * typings do not describe the custom fields this graph feeds in (`label`,
+ * `category`, `frequency`, `source`, `target`). Those fields may live at the
+ * datum's top level or under `data` depending on which mapping produced the
+ * datum, so read them through these typed accessors instead of `any`.
+ */
+function datumValue(datum: NodeData | EdgeData | undefined, key: string): unknown {
+  const rec = datum as ({ data?: Record<string, unknown> } & Record<string, unknown>) | undefined;
+  return rec?.data?.[key] || rec?.[key];
+}
+
+function datumString(datum: NodeData | EdgeData | undefined, key: string): string | undefined {
+  const value = datumValue(datum, key);
+  return typeof value === "string" ? value : undefined;
+}
+
+function datumNumber(datum: NodeData | EdgeData | undefined, key: string): number | undefined {
+  const value = datumValue(datum, key);
+  return typeof value === "number" ? value : undefined;
+}
+
+/**
+ * Internal G6 v5 element handles and accessors KnowledgeGraphViz reaches for.
+ * `getNodes`/`getEdges`/`findById` are not on the public `Graph` type yet, so
+ * describe them locally instead of `any`.
+ */
+interface KgGraphElement {
+  getId?: () => string | undefined;
+  cfg?: { data?: { id?: string }; id?: string; source?: string; target?: string };
+  getAttributes?: () => { x?: number; y?: number } | undefined;
+  attrs?: { x?: number; y?: number };
+  getData?: () => { id?: string; source?: string; target?: string } | undefined;
+  updateStyle?: (style: Record<string, string | number>) => void;
+}
+
+type KgGraphInternals = Graph & {
+  getNodes?: () => KgGraphElement[];
+  getEdges?: () => KgGraphElement[];
+  findById?: (id: string) => KgGraphElement | undefined;
+  getElementByID?: (id: string) => KgGraphElement | undefined;
 };
 
 /** Manual-resize clamps (px). */
@@ -309,7 +352,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
       isSplitterDraggingRef.current = false;
       // Re-fit once after the drag so the graph settles into the final size
       // without re-fitting on every pointermove (which feels jumpy).
-      if (graphRef.current) graphRef.current.fitView();
+      if (graphRef.current) void graphRef.current.fitView();
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
@@ -432,35 +475,35 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           height,
           data: graphData,
           node: {
-            type: (d: any) => {
-              const cat = d?.data?.category || d?.category;
-              return CATEGORY_SHAPES[cat] || 'circle';
+            type: (d: NodeData) => {
+              const cat = datumString(d, 'category');
+              return (cat && CATEGORY_SHAPES[cat]) || 'circle';
             },
             style: {
-              fill: (d: any) => {
-                const nodeId = d?.data?.id || d?.id;
+              fill: (d: NodeData) => {
+                const nodeId = datumString(d, 'id');
                 const kgNode = nodeId ? nodeMap.get(nodeId) : undefined;
                 return getNodeColor(kgNode, colors);
               },
-              stroke: (d: any) => {
-                const freq = d?.data?.frequency || d?.frequency || 1;
+              stroke: (d: NodeData) => {
+                const freq = datumNumber(d, 'frequency') || 1;
                 return freq > 10 ? '#333' : '#fff';
               },
-              lineWidth: (d: any) => {
-                const freq = d?.data?.frequency || d?.frequency || 1;
+              lineWidth: (d: NodeData) => {
+                const freq = datumNumber(d, 'frequency') || 1;
                 return freq > 10 ? 2 : 1;
               },
-              radius: (d: any) => {
-                const freq = d?.data?.frequency || d?.frequency || 1;
+              radius: (d: NodeData) => {
+                const freq = datumNumber(d, 'frequency') || 1;
                 return Math.max(4, Math.min(15, Math.log(freq + 1) * 5));
               },
               // G6 v5 label properties (from BaseNodeStyleProps)
               label: true,
-              labelText: (d: any) => {
-                return d?.data?.label || d?.data?.id || d?.label || '';
+              labelText: (d: NodeData) => {
+                return datumString(d, 'label') || datumString(d, 'id') || '';
               },
-              labelFontSize: (d: any) => {
-                const freq = d?.data?.frequency || d?.frequency || 0;
+              labelFontSize: (d: NodeData) => {
+                const freq = datumNumber(d, 'frequency') || 0;
                 return freq > 20 ? 11 : 9;
               },
               labelFill: '#000',
@@ -472,9 +515,9 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           edge: {
             type: 'line',
             style: {
-              stroke: (d: any) => {
-                const source = d?.data?.source;
-                const target = d?.data?.target;
+              stroke: (d: EdgeData) => {
+                const source = datumString(d, 'source');
+                const target = datumString(d, 'target');
                 const sourceNode = displayedNodes.find(n => n.id === source);
                 const targetNode = displayedNodes.find(n => n.id === target);
                 if ((sourceNode?.frequency || 0) > 5 && (targetNode?.frequency || 0) > 5) {
@@ -482,9 +525,9 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                 }
                 return '#ccc';
               },
-              lineWidth: (d: any) => {
-                const source = d?.data?.source;
-                const target = d?.data?.target;
+              lineWidth: (d: EdgeData) => {
+                const source = datumString(d, 'source');
+                const target = datumString(d, 'target');
                 const sourceNode = displayedNodes.find(n => n.id === source);
                 const targetNode = displayedNodes.find(n => n.id === target);
                 if ((sourceNode?.frequency || 0) > 5 && (targetNode?.frequency || 0) > 5) {
@@ -498,14 +541,14 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           layout: {
             type: 'd3-force',
             collide: {
-              radius: (d: any) => {
-                const freq = d?.data?.frequency || d?.frequency || 1;
+              radius: (d: NodeData) => {
+                const freq = datumNumber(d, 'frequency') || 1;
                 return Math.max(8, Math.min(25, Math.log(freq + 1) * 5));
               },
             },
-            linkDistance: (d: any) => {
-              const source = d?.data?.source;
-              const target = d?.data?.target;
+            linkDistance: (d: NodeData) => {
+              const source = datumString(d, 'source');
+              const target = datumString(d, 'target');
               const sourceNode = displayedNodes.find(n => n.id === source);
               const targetNode = displayedNodes.find(n => n.id === target);
               const avgFreq = (((sourceNode?.frequency || 0) + 1) + ((targetNode?.frequency || 0) + 1)) / 2;
@@ -524,12 +567,19 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
           ],
         });
 
-        graph.render();
+        void graph.render().catch((err: unknown) => {
+          // Headless/no-canvas environments (e.g. tests) can fail the async
+          // first render after the constructor succeeded; log like the sync path.
+          console.error('Knowledge graph render failed:', err);
+        });
 
-        graph.on('node:click', (e: any) => {
-          const nodeId = e.target?.getId?.() || e.target?.attr?.('id');
-          const kgNode = nodeMap.get(nodeId);
-          if (kgNode) {
+        graph.on('node:click', (e: IElementEvent) => {
+          const target = e.target as
+            | { getId?: () => string | undefined; attr?: (name: string) => unknown }
+            | undefined;
+          const nodeId = target?.getId?.() || (target?.attr?.('id') as string | undefined);
+          const kgNode = nodeId ? nodeMap.get(nodeId) : undefined;
+          if (kgNode && nodeId) {
             setSelectedNodeId(nodeId);
             setKgSelectedNodeId(nodeId);
             if (kgNode.geoRefs && kgNode.geoRefs.length > 0 && kgNode.geoRefs[0].location) {
@@ -553,13 +603,13 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
         // After layout, capture node positions for map linking
         graph.on('afterlayout', () => {
           zoomLevelRef.current = 1;
-          (graph as any).draw?.();
+          const internals = graph as KgGraphInternals | null;
+          if (internals) void internals.draw();
 
           // Capture node screen positions from G6 internal model
           const positions = new Map<string, { x: number; y: number }>();
-          const g = graph as any;
-          const nodes = g.getNodes?.() || [];
-          nodes.forEach((node: any) => {
+          const nodes = internals?.getNodes?.() || [];
+          nodes.forEach((node) => {
             const id = node.getId?.() || node.cfg?.data?.id;
             if (id) {
               const attrs = node.getAttributes?.() || node.attrs || {};
@@ -572,14 +622,14 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
         });
 
         // Zoom-based dynamic label visibility via style functions + draw()
-        const handleZoom = (e: any) => {
+        const handleZoom = (e: IViewportEvent) => {
           if (!graph) return;
           const zoomFromEvent = e?.data?.scale;
           if (zoomFromEvent != null) {
             zoomLevelRef.current = zoomFromEvent;
           }
           // Force G6 to re-render so style functions re-evaluate with new zoom
-          (graph as any).draw?.();
+          void graph.draw();
         };
 
         // G6 v5 fires 'aftertransform' on zoom
@@ -606,17 +656,18 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
         graphRef.current = null;
       }
     };
-  }, [knowledgegraph, displayedNodes, displayedEdges, colors, nodeMap, mapControllerRef]);
+  }, [knowledgegraph, displayedNodes, displayedEdges, colors, nodeMap, mapControllerRef, setKgSelectedNodeId]);
 
-  // Update selection highlight (G6 v5 has incomplete TS types, use any)
+  // Update selection highlight (G6 v5 has incomplete TS types for the internal
+  // element handles, so use a local structural type)
   useEffect(() => {
-    const graph = graphRef.current as any;
+    const graph = graphRef.current as KgGraphInternals | null;
     if (!graph) return;
 
     // Clear all highlights - reset all nodes and edges
     const nodes = graph.getNodes?.() || [];
-    nodes.forEach((node: any) => {
-      const model = node.getData?.() || node.cfg || {};
+    nodes.forEach((node) => {
+      const model: { id?: string; source?: string; target?: string } = node.getData?.() || node.cfg || {};
       const nodeId = model?.id;
       const kgNode = nodeId ? nodeMap.get(nodeId) : undefined;
       const color = getNodeColor(kgNode, colors);
@@ -631,7 +682,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
     });
 
     const edges = graph.getEdges?.() || [];
-    edges.forEach((edge: any) => {
+    edges.forEach((edge) => {
       edge.updateStyle?.({
         stroke: '#a0a0a0',
         lineWidth: 1,
@@ -654,15 +705,15 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
       // Highlight connected edges and nodes
       const connectedNodeIds = new Set<string>();
       connectedNodeIds.add(selectedNodeId);
-      edges.forEach((edge: any) => {
-        const model = edge.getData?.() || edge.cfg || {};
+      edges.forEach((edge) => {
+        const model: { id?: string; source?: string; target?: string } = edge.getData?.() || edge.cfg || {};
         if (model.source === selectedNodeId || model.target === selectedNodeId) {
           edge.updateStyle?.({
             stroke: '#5470c6',
             lineWidth: 2,
           });
-          connectedNodeIds.add(model.source);
-          connectedNodeIds.add(model.target);
+          if (model.source) connectedNodeIds.add(model.source);
+          if (model.target) connectedNodeIds.add(model.target);
         }
       });
 
@@ -683,9 +734,9 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
   // splitter's pointerup re-fits once.
   useEffect(() => {
     if (graphRef.current) {
-      graphRef.current.resize();
+      void graphRef.current.resize();
       if (!isSplitterDraggingRef.current) {
-        graphRef.current.fitView();
+        void graphRef.current.fitView();
       }
     }
   }, [panelWidth, panelHeight, graphHeight]);
@@ -751,6 +802,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
             variant="ghost"
             size="sm"
             className="h-6 w-6 p-0"
+            aria-label={t('common.close', 'Close')}
             onClick={(e) => {
               e.stopPropagation();
               handleClose();
@@ -772,7 +824,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
             />
 
             {/* Legend */}
-            <div className="absolute top-2 left-2 bg-background/80 backdrop-blur-sm rounded-md p-2 text-[10px]">
+            <div className="absolute top-2 start-2 bg-background/80 backdrop-blur-sm rounded-md p-2 text-[10px]">
               {Object.entries(nodesByCategory).map(([category]) => {
                 const shape = CATEGORY_SHAPES[category] || 'circle';
                 const color = colors[category] || "#888";
@@ -880,7 +932,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                   <span className="text-[10px] text-muted-foreground">
                     ({selectedNode.category})
                   </span>
-                  <span className="text-[10px] text-muted-foreground ml-auto">
+                  <span className="text-[10px] text-muted-foreground ms-auto">
                     ×{selectedNode.frequency}
                   </span>
                 </div>
@@ -902,7 +954,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                       return (
                         <button
                           key={edge.id}
-                          className="text-[10px] text-left w-full p-0.5 rounded hover:bg-muted truncate"
+                          className="text-[10px] text-start w-full p-0.5 rounded hover:bg-muted truncate"
                           onClick={() => setSelectedNodeId(otherId)}
                         >
                           <span className="text-muted-foreground">{edge.type}</span>: {edge.label}
@@ -920,7 +972,7 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
                   return (
                     <button
                       key={node.id}
-                      className="text-[11px] text-left w-full p-1 rounded hover:bg-muted truncate flex items-center gap-1"
+                      className="text-[11px] text-start w-full p-1 rounded hover:bg-muted truncate flex items-center gap-1"
                       onClick={() => {
                         setSelectedNodeId(node.id);
                         if (geoLocation) {
@@ -951,14 +1003,14 @@ export function KnowledgeGraphViz({ mapControllerRef }: KnowledgeGraphVizProps) 
       )}
 
       {/* Resize handles: 4 edges + 4 corners (bounding-box model) */}
-      <div className="absolute top-0 bottom-0 left-0 w-1 cursor-ew-resize" style={{ zIndex: 200 }} onPointerDown={handleResizeStart("left")} title={t('knowledgeGraph.resizeWidth', 'Drag to resize width')} />
-      <div className="absolute top-0 bottom-0 right-0 w-1 cursor-ew-resize" style={{ zIndex: 200 }} onPointerDown={handleResizeStart("right")} title={t('knowledgeGraph.resizeWidth', 'Drag to resize width')} />
-      <div className="absolute top-0 left-0 right-0 h-1 cursor-ns-resize" style={{ zIndex: 200 }} onPointerDown={handleResizeStart("top")} title={t('knowledgeGraph.resizeHeight', 'Drag to resize height')} />
-      <div className="absolute bottom-0 left-0 right-0 h-1 cursor-ns-resize" style={{ zIndex: 200 }} onPointerDown={handleResizeStart("bottom")} title={t('knowledgeGraph.resizeHeight', 'Drag to resize height')} />
-      <div className="absolute top-0 left-0 w-3 h-3 cursor-nwse-resize" style={{ zIndex: 200 }} onPointerDown={handleResizeStart("top-left")} title={t('knowledgeGraph.resizeCorner', 'Drag corner to resize')} />
-      <div className="absolute top-0 right-0 w-3 h-3 cursor-nesw-resize" style={{ zIndex: 200 }} onPointerDown={handleResizeStart("top-right")} title={t('knowledgeGraph.resizeCorner', 'Drag corner to resize')} />
-      <div className="absolute bottom-0 left-0 w-3 h-3 cursor-nesw-resize" style={{ zIndex: 200 }} onPointerDown={handleResizeStart("bottom-left")} title={t('knowledgeGraph.resizeCorner', 'Drag corner to resize')} />
-      <div className="absolute bottom-0 right-0 w-3 h-3 cursor-nwse-resize" style={{ zIndex: 200 }} onPointerDown={handleResizeStart("bottom-right")} title={t('knowledgeGraph.resizeCorner', 'Drag corner to resize')} />
+      <div className="absolute top-0 bottom-0 start-0 w-1 cursor-ew-resize" style={{ zIndex: 200 }} onPointerDown={handleResizeStart("left")} title={t('knowledgeGraph.resizeWidth', 'Drag to resize width')} />
+      <div className="absolute top-0 bottom-0 end-0 w-1 cursor-ew-resize" style={{ zIndex: 200 }} onPointerDown={handleResizeStart("right")} title={t('knowledgeGraph.resizeWidth', 'Drag to resize width')} />
+      <div className="absolute top-0 start-0 end-0 h-1 cursor-ns-resize" style={{ zIndex: 200 }} onPointerDown={handleResizeStart("top")} title={t('knowledgeGraph.resizeHeight', 'Drag to resize height')} />
+      <div className="absolute bottom-0 start-0 end-0 h-1 cursor-ns-resize" style={{ zIndex: 200 }} onPointerDown={handleResizeStart("bottom")} title={t('knowledgeGraph.resizeHeight', 'Drag to resize height')} />
+      <div className="absolute top-0 start-0 w-3 h-3 cursor-nwse-resize" style={{ zIndex: 200 }} onPointerDown={handleResizeStart("top-left")} title={t('knowledgeGraph.resizeCorner', 'Drag corner to resize')} />
+      <div className="absolute top-0 end-0 w-3 h-3 cursor-nesw-resize" style={{ zIndex: 200 }} onPointerDown={handleResizeStart("top-right")} title={t('knowledgeGraph.resizeCorner', 'Drag corner to resize')} />
+      <div className="absolute bottom-0 start-0 w-3 h-3 cursor-nesw-resize" style={{ zIndex: 200 }} onPointerDown={handleResizeStart("bottom-left")} title={t('knowledgeGraph.resizeCorner', 'Drag corner to resize')} />
+      <div className="absolute bottom-0 end-0 w-3 h-3 cursor-nwse-resize" style={{ zIndex: 200 }} onPointerDown={handleResizeStart("bottom-right")} title={t('knowledgeGraph.resizeCorner', 'Drag corner to resize')} />
 
       {/* Map link overlay (rendered inside the panel so it has access to refs) */}
       {kgMapLinkEnabled && (
